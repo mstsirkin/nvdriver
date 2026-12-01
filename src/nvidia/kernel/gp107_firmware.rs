@@ -17,6 +17,7 @@ extern "C" {
     fn nv_rs_pci_bus_master(pci: *mut c_void, enabled: bool) -> i32;
     fn nv_rs_pci_bar1_map(pci: *mut c_void, offset: u64, bytes: u64) -> i32;
     fn nv_rs_pci_bar1_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
+    fn nv_rs_pci_bar1_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_pci_bar1_unmap(pci: *mut c_void);
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_os_schedule_tick();
@@ -1024,6 +1025,10 @@ impl ScratchChannel {
     }
 
     fn publish(&self, guard: &mut LockedGpuRegisters) -> Result<(), i32> {
+        self.publish_instance(guard, self.instance)
+    }
+
+    fn publish_instance(&self, guard: &mut LockedGpuRegisters, instance: u64) -> Result<(), i32> {
         use nv_rs_core::gpu::gr_golden::inst_block_word_vidmem;
 
         let control = 0x800000 + self.chid * 8;
@@ -1032,7 +1037,7 @@ impl ScratchChannel {
         masked_write(guard, 0x2630, 1 << self.runlist, 0)?;
         let _ = guard.read(0x2630)?;
         self.note_fifo_state(guard, 0x4c47_0070)?;
-        guard.write(control, inst_block_word_vidmem(self.instance))?;
+        guard.write(control, inst_block_word_vidmem(instance))?;
         self.note_fifo_state(guard, 0x4c47_0080)?;
         if guard.read(control)? & 0x8000_0000 == 0 {
             return Err(-5);
@@ -1223,7 +1228,135 @@ fn verify_context_transfer(
     if changed == 0 {
         return Err(-5);
     }
+    verify_context_reuse(aperture, channel, main_bytes)
+}
+
+/// Exercise a real GR operation using a private copy of the saved MAIN image.
+/// The second instance reuses the scratch VMM, keeping its global buffer VAs
+/// unchanged. The transaction owns both instances and preempts their shared
+/// channel slot before restoring the framebuffer.
+#[inline(never)]
+fn verify_context_reuse(
+    aperture: &mut Aperture<'_>, channel: &ScratchChannel, main_bytes: usize,
+) -> Result<(), i32> {
+    const REUSE_INSTANCE_OFFSET: u64 = 0x20000;
+    const PUSH_OFFSET: u64 = 0x40000;
+    const OUTPUT_OFFSET: u64 = 0x41000;
+    const MARKER: u32 = 0x51c0_da42;
+    let image = channel.data + CONTEXT_PREFIX as u64;
+    let clone_offset = CONTEXT_PREFIX as u64 + (main_bytes as u64).div_ceil(PAGE) * PAGE;
+    let ring_offset = (GOLDEN_BUFFER_OFFSET - GPFIFO_BYTES) as u64;
+    if clone_offset + main_bytes as u64 > ring_offset {
+        return Err(-22);
+    }
+
+    channel.preempt_and_detach(aperture.guard)?;
+    let mut original = ImageBuffer::allocate(main_bytes)?;
+    read_snapshot(aperture, image, original.bytes_mut())?;
+    let mut clone = ImageBuffer::allocate(main_bytes)?;
+    read_snapshot(aperture, image, clone.bytes_mut())?;
+    // Signed-firmware header fields from Nouveau gf100_gr_chan_bind. This
+    // scratch VMM retains the original global buffer addresses, so the
+    // graphics context needs no per-channel register patches.
+    for field in [0x10, 0x14, 0x18, 0x20, 0x28, 0x2c, 0xf4, 0xf8] {
+        clone.bytes_mut()[field..field + 4].copy_from_slice(&0u32.to_le_bytes());
+    }
+    clone.bytes_mut()[0x1c..0x20].copy_from_slice(&1u32.to_le_bytes());
+    write_image(aperture, channel.data + clone_offset, clone.bytes())?;
+    check_image(aperture, channel.data + clone_offset, clone.bytes())?;
+
+    let instance = channel.data + REUSE_INSTANCE_OFFSET;
+    let mut ramin = ImageBuffer::allocate(PAGE as usize)?;
+    read_snapshot(aperture, channel.instance, ramin.bytes_mut())?;
+    let context = (GRAPHICS_VA + clone_offset) | 4;
+    ramin.bytes_mut()[0x210..0x218].copy_from_slice(&context.to_le_bytes());
+    write_image(aperture, instance, ramin.bytes())?;
+    check_image(aperture, instance, ramin.bytes())?;
+    let [id, pointer] = nv_rs_core::gpu::legacy_hal::fifo::encode_gp107_runlist_channel(
+        channel.chid, 0, instance,
+    ).ok_or(-22)?;
+    aperture.write(channel.runlist_address + 8, id)?;
+    aperture.write(channel.runlist_address + 12, pointer)?;
+    if aperture.read(channel.runlist_address + 8)? != id
+        || aperture.read(channel.runlist_address + 12)? != pointer
+    {
+        return Err(-5);
+    }
+
+    let output = channel.data + OUTPUT_OFFSET;
+    if aperture.read(output)? != 0 {
+        return Err(-5);
+    }
+    // C1C0 on compute subchannel 1. Set the object, write one pitched DMA
+    // line from inline data, then wait for the engine to go idle.
+    let push = [
+        0x2001_2000, 0xc1c0, 0x2001_2040, 0,
+        0x2005_2060, 4, 1, 0, (GRAPHICS_VA + OUTPUT_OFFSET) as u32, 4,
+        0x2002_206c, 0x11, MARKER, 0x2001_2044, 0,
+    ];
+    for (index, word) in push.iter().enumerate() {
+        aperture.write(channel.data + PUSH_OFFSET + index as u64 * 4, *word)?;
+    }
+    let ring = channel.data + ring_offset;
+    aperture.write(ring, (GRAPHICS_VA + PUSH_OFFSET) as u32)?;
+    aperture.write(ring + 4, (push.len() as u32) << 10)?;
+    aperture.guard.write(0x70000, 1)?;
+    wait_register(aperture.guard, 0x70000, |value| value & 2 == 0)?;
+    channel.publish_instance(aperture.guard, instance)?;
+    submit_context_probe(aperture, channel, instance, output, MARKER)?;
+    check_image(aperture, image, original.bytes())?;
+    unsafe { nv_rs_bringup_note(aperture.guard.pci_token(), 0x4c47_00bf, MARKER) };
     Ok(())
+}
+
+#[inline(never)]
+fn submit_context_probe(
+    aperture: &mut Aperture<'_>, channel: &ScratchChannel, instance: u64, output: u64, marker: u32,
+) -> Result<(), i32> {
+    use nv_rs_core::gpu::gr_golden::inst_block_word_vidmem;
+    let pci = aperture.guard.pci_token();
+    let status = unsafe { nv_rs_pci_bar1_map(pci, CODE_VA, PAGE) };
+    if status != 0 {
+        return Err(status);
+    }
+    let result = (|| {
+        let get_offset = channel.userd_offset() + 0x88;
+        let put_offset = channel.userd_offset() + 0x8c;
+        let read_userd = |offset| {
+            let mut value = 0;
+            let error = unsafe { nv_rs_pci_bar1_read32(pci, offset, &mut value) };
+            if error == 0 { Ok(value) } else { Err(error) }
+        };
+        if read_userd(get_offset)? != 0 || read_userd(put_offset)? != 0 {
+            return Err(-5);
+        }
+        let status = unsafe { nv_rs_pci_bar1_write32(pci, put_offset, 1) };
+        if status != 0 {
+            return Err(status);
+        }
+        let mut clock = crate::clock::LinuxClock;
+        let start = clock.monotonic_ns();
+        loop {
+            if aperture.guard.read(0x400100)? != 0 || aperture.guard.read(0x25a0)? != 0
+                || aperture.guard.read(0x259c)? != 0
+            {
+                return Err(-5);
+            }
+            if aperture.read(output)? == marker && read_userd(get_offset)? == 1 {
+                break;
+            }
+            if clock.monotonic_ns().wrapping_sub(start) >= 750_000_000 {
+                return Err(-110);
+            }
+            unsafe { nv_rs_os_schedule_tick() };
+        }
+        if aperture.guard.read(FECS + 0xb00)? != inst_block_word_vidmem(instance) {
+            return Err(-5);
+        }
+        Ok(())
+    })();
+    unsafe { nv_rs_pci_bar1_unmap(pci) };
+    result
 }
 
 impl PreparedFirmware {
