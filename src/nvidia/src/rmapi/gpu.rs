@@ -5400,6 +5400,24 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 CMD_RELEASE_COMPUTE_MODE_RESERVATION => {
                     return release_reservation(&mut gpu.props, object.client);
                 }
+                CMD_RC_ENABLE_WATCHDOG
+                | CMD_RC_DISABLE_WATCHDOG
+                | CMD_RC_RELEASE_WATCHDOG_REQUESTS
+                | CMD_RC_SOFT_DISABLE_WATCHDOG => {
+                    let operation = match method.id {
+                        CMD_RC_ENABLE_WATCHDOG => kernel_rc::OP_ENABLE,
+                        CMD_RC_DISABLE_WATCHDOG => kernel_rc::OP_DISABLE,
+                        CMD_RC_SOFT_DISABLE_WATCHDOG => kernel_rc::OP_SOFT_DISABLE,
+                        _ => kernel_rc::OP_RELEASE,
+                    };
+                    let mut requests = entry.watchdog;
+                    let result =
+                        kernel_rc::change_state(&mut gpu.props.watchdog, &mut requests, operation);
+                    if let Some(holder) = self.classes.find_mut(object.client, object.handle) {
+                        holder.watchdog = requests;
+                    }
+                    return result;
+                }
                 _ => {}
             }
         }
@@ -6824,24 +6842,6 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             // `_nv058618rm` (`0x20802207`, 0 bytes): resets RC recovery counter and returns OK.
             CMD_RC_RESET_COUNTER => status::OK,
-            CMD_RC_ENABLE_WATCHDOG
-            | CMD_RC_DISABLE_WATCHDOG
-            | CMD_RC_RELEASE_WATCHDOG_REQUESTS
-            | CMD_RC_SOFT_DISABLE_WATCHDOG => {
-                let operation = match method.id {
-                    CMD_RC_ENABLE_WATCHDOG => kernel_rc::OP_ENABLE,
-                    CMD_RC_DISABLE_WATCHDOG => kernel_rc::OP_DISABLE,
-                    CMD_RC_SOFT_DISABLE_WATCHDOG => kernel_rc::OP_SOFT_DISABLE,
-                    _ => kernel_rc::OP_RELEASE,
-                };
-                let mut requests = entry.watchdog;
-                let result =
-                    kernel_rc::change_state(&mut gpu.props.watchdog, &mut requests, operation);
-                if let Some(holder) = self.classes.find_mut(object.client, object.handle) {
-                    holder.watchdog = requests;
-                }
-                result
-            }
             _ => ctrl_ext::dispatch(method.id, params)
                 .or_else(|| ctrl_ext2::dispatch(method.id, params))
                 .or_else(|| ctrl_ext3::dispatch(method.id, params))
