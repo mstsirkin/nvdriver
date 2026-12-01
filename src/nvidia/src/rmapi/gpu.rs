@@ -5260,6 +5260,25 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         match method.id {
             CMD_HOST_CAPS => return host_caps(&system, &gpu.props, params),
             CMD_VIRTUALIZATION_MODE => return virtualization_mode(&system, &gpu.props, params),
+            // _nv058170rm and _nv058182rm query the loaded graphics topology.
+            CMD_GR_GPC_MASK => {
+                let Some(fs) = &gpu.gr_fs else {
+                    return status::NOT_SUPPORTED;
+                };
+                put(params, 0x10, fs.gpc_mask);
+                return status::OK;
+            }
+            CMD_GR_TPC_MASK => {
+                let Some(fs) = &gpu.gr_fs else {
+                    return status::NOT_SUPPORTED;
+                };
+                let gpc_id = get(params, 0x10);
+                if gpc_id >= fs.gpc_mask.count_ones() || gpc_id as usize >= fs.tpc_masks.len() {
+                    return status::INVALID_ARGUMENT;
+                }
+                put(params, 0x14, fs.tpc_masks[gpc_id as usize]);
+                return status::OK;
+            }
             _ => {}
         }
         if gpu.pci_device_id == 0x1cba_10de && gpu.arch()[..2] == [0x130, 7] {
@@ -5949,14 +5968,6 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_MC_SET_GMMU_200 => status::OK,
             // 0x2080182c `_nv057466rm` -> `_nv039109rm` [A]: unconditionally returns NOT_SUPPORTED (0x56).
             CMD_BUS_SET_KBIF_PCIE_GEN => status::NOT_SUPPORTED,
-            // 0x2080122a `_nv058170rm` [D]: active GPC mask at +0x10.
-            CMD_GR_GPC_MASK => match &gpu.gr_fs {
-                Some(fs) => {
-                    put(params, 0x10, fs.gpc_mask);
-                    status::OK
-                }
-                None => status::NOT_SUPPORTED,
-            },
             // 0x20800137 `_nv057803rm` [A]: forwards to 0x2080122a and writes gpcMask at +0x0.
             CMD_GPU_GET_FERMI_GPC_INFO => match &gpu.gr_fs {
                 Some(fs) => {
@@ -6009,19 +6020,6 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_GPU_QUERY_GCX_PRESENT => status::OK,
             // 0x2080014c `_nv057905rm` [A]: marks FB+0x422 if params[0] != 0, returns NV_OK.
             CMD_GPU_SET_FB_422 => status::OK,
-            // 0x2080122b `_nv058182rm` [D]: per-GPC TPC mask at +0x14 for gpcId at +0x10.
-            CMD_GR_TPC_MASK => match &gpu.gr_fs {
-                Some(fs) => {
-                    let gpc_id = get(params, 0x10);
-                    if gpc_id < fs.gpc_mask.count_ones() && (gpc_id as usize) < fs.tpc_masks.len() {
-                        put(params, 0x14, fs.tpc_masks[gpc_id as usize]);
-                        status::OK
-                    } else {
-                        status::INVALID_ARGUMENT
-                    }
-                }
-                None => status::NOT_SUPPORTED,
-            },
             CMD_GRMGR_FS_INFO => match &gpu.gr_fs {
                 Some(fs) => grmgr_fs_info(fs, params),
                 None => status::NOT_SUPPORTED,

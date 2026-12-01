@@ -4,6 +4,7 @@
 use core::ffi::c_void;
 
 use crate::{clock::LinuxClock, firmware_pack::FirmwareBytes, gpu::LockedGpuRegisters};
+use nv_rs_core::rmapi::gpu::GrFloorsweeping;
 
 const FIFO_ACCESS: u32 = 0x400500;
 const FIFO_ACCESS_ENABLE: u32 = 0x0001_0001;
@@ -50,7 +51,7 @@ impl NonContextInit {
     /// Run under the GPU register lock immediately after resetting GR. The
     /// caller owns cleanup and ensures no FIFO channels can address GR.
     #[inline(never)]
-    pub(crate) fn initialize(&self, guard: &mut LockedGpuRegisters) -> Result<(), i32> {
+    pub(crate) fn initialize(&self, guard: &mut LockedGpuRegisters) -> Result<GrFloorsweeping, i32> {
         let fifo_access = guard.read(FIFO_ACCESS)?;
         guard.write(FIFO_ACCESS, fifo_access & !FIFO_ACCESS_ENABLE)?;
         let result = self.program(guard);
@@ -60,7 +61,7 @@ impl NonContextInit {
         result
     }
 
-    fn program(&self, guard: &mut LockedGpuRegisters) -> Result<(), i32> {
+    fn program(&self, guard: &mut LockedGpuRegisters) -> Result<GrFloorsweeping, i32> {
         let fb_mmu = guard.read(HUB_MMU_CONTROL)?;
         guard.write(GPC_MMU_CONTROL, fb_mmu & 0xf000_1fff)?;
         guard.write(0x418890, 0)?;
@@ -98,7 +99,7 @@ impl NonContextInit {
         guard.write(FIFO_ACCESS, FIFO_ACCESS_ENABLE)?;
         topology.initialize_exceptions(guard)?;
         unsafe { nv_rs_bringup_note(guard.pci_token(), 0x4c47_004d, rows.len() as u32) };
-        Ok(())
+        Ok(topology.floorsweeping())
     }
 }
 
@@ -250,7 +251,7 @@ fn set_bits(guard: &mut LockedGpuRegisters, register: u32, bits: u32) -> Result<
 
 struct Topology {
     tpcs: [u32; MAX_GPCS],
-    ppc_present: [bool; MAX_GPCS],
+    tpc_masks: [u32; MAX_GPCS],
     gpcs: usize,
     rops: u32,
 }
@@ -272,7 +273,7 @@ impl Topology {
             return Err(-19);
         }
         let mut tpcs = [0; MAX_GPCS];
-        let mut ppc_present = [false; MAX_GPCS];
+        let mut tpc_masks = [0; MAX_GPCS];
         for gpc in 0..gpcs {
             let tpc_config = guard.read(gpc_register(gpc, 0x2608))?;
             unsafe { nv_rs_bringup_note(pci, 0x4c47_00b2 + gpc as u32, tpc_config) };
@@ -280,9 +281,18 @@ impl Topology {
             if !(1..=MAX_TPCS_PER_GPC).contains(&tpcs[gpc]) {
                 return Err(-19);
             }
-            ppc_present[gpc] = guard.read(gpc_register(gpc, 0x0c30))? & 0xff != 0;
+            tpc_masks[gpc] = guard.read(gpc_register(gpc, 0x0c30))? & 0xff;
         }
-        Ok(Self { tpcs, ppc_present, gpcs, rops })
+        Ok(Self { tpcs, tpc_masks, gpcs, rops })
+    }
+
+    fn floorsweeping(&self) -> GrFloorsweeping {
+        // GP107 has one PPC per active GPC, containing all of that GPC's TPCs.
+        let mut tpc_masks = [0; 8];
+        for (dst, &mask) in tpc_masks.iter_mut().zip(self.tpc_masks.iter()) {
+            *dst = core::hint::black_box(mask);
+        }
+        GrFloorsweeping { gpc_mask: (1 << self.gpcs) - 1, tpc_masks }
     }
 
     /// Distribute screen tiles across the active GPCs in proportion to their
@@ -382,7 +392,7 @@ impl Topology {
         let mut alpha_offset = 0;
         let mut beta_offset = ALPHA_CAPACITY * tpc_total;
         for (gpc, &tpcs) in self.tpcs[..self.gpcs].iter().enumerate() {
-            if !self.ppc_present[gpc] {
+            if self.tpc_masks[gpc] == 0 {
                 return Err(-19);
             }
             let ppc = gpc_register(gpc, 0x3000);
@@ -441,7 +451,7 @@ impl Topology {
         let minimum = self.tpcs[..self.gpcs].iter().copied().min().ok_or(-19)?;
         let mut skipped = 0;
         for (gpc, &count) in self.tpcs[..self.gpcs].iter().enumerate() {
-            let ppc_mask = guard.read(gpc_register(gpc, 0xc30))? & 0xff;
+            let ppc_mask = self.tpc_masks[gpc];
             if ppc_mask.count_ones() != count {
                 return Err(-19);
             }
@@ -519,7 +529,7 @@ impl Topology {
             }
         }
         for gpc in 0..self.gpcs {
-            if self.ppc_present[gpc] {
+            if self.tpc_masks[gpc] != 0 {
                 guard.write(gpc_register(gpc, 0x3038), 0xc000_0000)?;
             }
         }
