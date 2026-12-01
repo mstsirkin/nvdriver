@@ -882,10 +882,14 @@ impl ScratchChannel {
         }
 
         let list = &mut memory.bytes_mut()[SCRATCH_MAPPED_BYTES + PAGE as usize..];
-        let group = (1u32 << 26) | (128 << 18) | (3 << 14) | 0x2000 | self.chid;
-        list[0..4].copy_from_slice(&group.to_le_bytes());
-        list[8..12].copy_from_slice(&self.chid.to_le_bytes());
-        list[12..16].copy_from_slice(&((self.instance >> 12) as u32).to_le_bytes());
+        use nv_rs_core::gpu::legacy_hal::fifo::{
+            encode_gp107_runlist_channel, encode_gp107_runlist_group,
+        };
+        let group = encode_gp107_runlist_group(self.chid, 1, 3, 128).ok_or(-22)?;
+        let entry = encode_gp107_runlist_channel(self.chid, 0, self.instance).ok_or(-22)?;
+        for (slot, value) in list[..16].chunks_exact_mut(4).zip(group.into_iter().chain(entry)) {
+            slot.copy_from_slice(&value.to_le_bytes());
+        }
         write_image(aperture, self.data, memory.bytes())?;
         write_image(aperture, self.instance, tables.bytes())?;
         check_image(aperture, self.instance, tables.bytes())?;

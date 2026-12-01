@@ -3508,11 +3508,19 @@ impl Engine for LiveEngine {
     fn runlist_group(&mut self, _gpu: u32, header: [u32; 4]) -> NvStatus {
         let tsg_id = header[2] & 0xfff;
         let active_rl = self.runlist_active as u8;
-        self.record_tsg(tsg_id, active_rl);
         let rl = self.runlist_active as usize;
         let buf = self.runlist_bufs[rl][usize::from(self.runlist_flip[rl])];
         let base = buf + u64::from(self.runlist_write_pos);
-        if self.arch_mode.is_legacy_8b_runlist() {
+        if self.arch_mode == EngineArchMode::Pascal(ChipId::Gp107) {
+            let Some(words) = legacy_fifo::encode_gp107_runlist_group(
+                tsg_id, header[1], (header[0] >> 16) & 0xf, header[0] >> 24,
+            ) else {
+                return status::INVALID_ARGUMENT;
+            };
+            self.pramin_write32(base, words[0]);
+            self.pramin_write32(base + 4, words[1]);
+            self.runlist_write_pos += 8;
+        } else if self.arch_mode.is_legacy_8b_runlist() {
             // Maxwell & Pascal (`_nv040406rm`): 8-byte TSG header entry.
             // `channel_image::runlist_header`: header[1] = length, header[0][19:16] = scale,
             // header[0][31:24] = timeout.
@@ -3529,6 +3537,7 @@ impl Engine for LiveEngine {
             }
             self.runlist_write_pos += 16;
         }
+        self.record_tsg(tsg_id, active_rl);
         self.runlist_entries += 1;
         status::OK
     }
@@ -3537,7 +3546,20 @@ impl Engine for LiveEngine {
         let rl = self.runlist_active as usize;
         let buf = self.runlist_bufs[rl][usize::from(self.runlist_flip[rl])];
         let base = buf + u64::from(self.runlist_write_pos);
-        if self.arch_mode.is_legacy_8b_runlist() {
+        if self.arch_mode == EngineArchMode::Pascal(ChipId::Gp107) {
+            let instance = u64::from(entry[3]) << 32 | u64::from(entry[2] & !0xfff);
+            let chid = entry[2] & 0xfff;
+            let runqueue = (entry[0] >> 1) & 1;
+            if entry[0] & 0x30 != 0 {
+                return status::INVALID_ARGUMENT;
+            }
+            let Some(words) = legacy_fifo::encode_gp107_runlist_channel(chid, runqueue, instance) else {
+                return status::INVALID_ARGUMENT;
+            };
+            self.pramin_write32(base, words[0]);
+            self.pramin_write32(base + 4, words[1]);
+            self.runlist_write_pos += 8;
+        } else if self.arch_mode.is_legacy_8b_runlist() {
             // Maxwell & Pascal (`_nv040406rm`): 8-byte CHID runlist entry.
             // `fifo::single_channel_runlist`: CHID lives in entry[2][11:0].
             let chid = entry[2] & 0x0fff;
