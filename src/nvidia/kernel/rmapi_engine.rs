@@ -260,6 +260,7 @@ pub struct LiveEngine {
     pub pci: *mut c_void,
     pub arch_mode: EngineArchMode,
     pub bar1_identity_base: u64,
+    gp107: Option<crate::gp107_firmware::Gp107RuntimeResources>,
     pub num_channels: u32,
     /// Top-down internal VRAM allocator (instance blocks, dummy page, runlists).
     pub vram_cursor: u64,
@@ -331,6 +332,7 @@ impl LiveEngine {
             pci: core::ptr::null_mut(),
             arch_mode: EngineArchMode::VoltaGv100,
             bar1_identity_base: 0,
+            gp107: None,
             num_channels: 0x1000,
             vram_cursor: 0x7_fd00_0000,
             vram_floor: 0x7_e000_0000,
@@ -1523,6 +1525,9 @@ impl LiveEngine {
     /// Returns `(va, phys, size)` triples for the 3 global GR circular buffers
     /// (`BUNDLE_CB`, `PAGEPOOL`, `ATTRIBUTE_CB`) referenced by the saved golden context.
     pub fn global_ctx_buffers_phys(&self) -> [(u64, u64, u64); 3] {
+        if let Some(resources) = &self.gp107 {
+            return resources.global_mappings();
+        }
         let attrib_bytes = u64::from(GOLDEN_ATTRIB_CB_SIZE).div_ceil(0x1000) * 0x1000;
         [
             (
@@ -1666,6 +1671,7 @@ impl LiveEngine {
         self.pagepool_phys = 0;
         self.attrib_cb_phys = 0;
         self.bar1_identity_base = 0;
+        self.gp107 = None;
         self.rm_default_pdb = 0;
         self.gpu_id = 0;
         self.pci = core::ptr::null_mut();
@@ -1818,6 +1824,7 @@ impl LiveEngine {
         profile: &'static LegacyChipProfile,
         main_ctx_size: u64,
         fb_size: u64,
+        gp107: Option<&crate::gp107_firmware::Gp107RuntimeResources>,
     ) {
         self.gpu_id = gpu_id;
         self.pci = pci;
@@ -1827,7 +1834,8 @@ impl LiveEngine {
             EngineArchMode::Pascal(profile.id)
         };
         self.num_channels = profile.max_channels;
-        self.vram_cursor = fb_size - (48 << 20);
+        self.gp107 = gp107.copied();
+        self.vram_cursor = gp107.map_or(fb_size - (48 << 20), |resources| resources.vram_limit);
         self.vram_floor = fb_size - (512 << 20);
         self.reset_mig_and_pmu_defaults(true);
         self.used_runlists = 0;
@@ -1859,7 +1867,9 @@ impl LiveEngine {
             alignment: 0x1000,
         };
         self.gr_ctx_count = 2;
-        if let Some(ctx_vram) = self.alloc_vram(main_sz, 0x1000) {
+        if let Some(resources) = gp107 {
+            self.gr_ctx_vram = resources.template;
+        } else if let Some(ctx_vram) = self.alloc_vram(main_sz, 0x1000) {
             self.pramin_zero(ctx_vram, main_sz);
             self.gr_ctx_vram = ctx_vram;
         }
@@ -2303,13 +2313,21 @@ impl Engine for LiveEngine {
 
     fn kernel_ids(&mut self, _gpu: u32) -> KernelIds {
         KernelIds {
-            channel_blocks: 0,
+            channel_blocks: u64::from(self.gp107.is_some()),
             groups: 0,
             channels: self.num_channels,
         }
     }
 
+    fn preallocated_userd(&mut self, gpu: u32, channel: u32) -> Option<u64> {
+        self.present(gpu).then_some(())?;
+        self.gp107.as_ref()?.userd_slot(channel)
+    }
+
     fn engine_runlist(&mut self, _gpu: u32, engine: u32) -> Option<u32> {
+        if let Some(resources) = &self.gp107 {
+            return (engine == 1).then_some(resources.graphics_runlist);
+        }
         // GV100 PTOP device-info table (BAR0 0x22700, verified on physical 0000:b3:00.0):
         // - Runlist 0: GR0 (0x01), CE0 (0x09), CE1 (0x0a)
         // - Runlist 1: NVDEC0 (0x13)
@@ -2956,15 +2974,18 @@ impl LiveEnginePool {
         profile: &'static LegacyChipProfile,
         main_ctx_size: u64,
         fb_size: u64,
-    ) {
+        gp107: Option<&crate::gp107_firmware::Gp107RuntimeResources>,
+    ) -> bool {
         let slot = self
             .engines
             .iter()
             .position(|e| e.active && e.gpu_id == gpu_id)
             .or_else(|| self.engines.iter().position(|e| !e.active));
         if let Some(idx) = slot {
-            self.engines[idx].activate_legacy(gpu_id, pci, profile, main_ctx_size, fb_size);
+            self.engines[idx].activate_legacy(gpu_id, pci, profile, main_ctx_size, fb_size, gp107);
+            return true;
         }
+        false
     }
 
     /// Runs one dynamic PMU thermal/fan/power/P-state control tick across all active GPUs.
@@ -3748,6 +3769,10 @@ impl Engine for LiveEnginePool {
                 channels: 0,
             },
         }
+    }
+
+    fn preallocated_userd(&mut self, gpu: u32, channel: u32) -> Option<u64> {
+        self.by_gpu_mut(gpu)?.preallocated_userd(gpu, channel)
     }
 
     fn engine_runlist(&mut self, gpu: u32, engine: u32) -> Option<u32> {

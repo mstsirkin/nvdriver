@@ -109,8 +109,8 @@ const ALPHA_CAPACITY: u32 = 0xc00;
 const BETA_RECORDS: u32 = 0x540;
 const PREEMPT_RECORDS: u32 = 0xe94;
 const ATTR_RECORD_BYTES: u32 = 32;
-const BUNDLE_BYTES: u32 = 0x3000;
-const PAGEPOOL_BYTES: u32 = 0x20000;
+pub(crate) const BUNDLE_BYTES: u32 = 0x3000;
+pub(crate) const PAGEPOOL_BYTES: u32 = 0x20000;
 pub(crate) const GOLDEN_BUFFER_BYTES: usize = 0x162000;
 const IDLE_TIMEOUT: u32 = 0x404154;
 
