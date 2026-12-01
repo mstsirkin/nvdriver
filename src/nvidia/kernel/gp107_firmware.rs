@@ -149,11 +149,17 @@ const CONTEXT_PREFIX: usize = 0x80000;
 const CONTEXT_LIMIT: usize = 0x100000;
 const SCRATCH_MAPPED_BYTES: usize = CONTEXT_PREFIX + CONTEXT_LIMIT + PAGE as usize;
 const INSTANCE_BYTES: usize = 6 * PAGE as usize;
-const SCRATCH_BYTES: usize = 2 * INSTANCE_BYTES + SCRATCH_MAPPED_BYTES + 2 * PAGE as usize;
+const MMU_BUFFER_BYTES: usize = 0x20000;
+const SCRATCH_BYTES: usize =
+    2 * INSTANCE_BYTES + SCRATCH_MAPPED_BYTES + 2 * PAGE as usize + 2 * MMU_BUFFER_BYTES;
 const BAR1_BLOCK: u32 = 0x1704;
 const BAR_BIND_STATUS: u32 = 0x1710;
 const FIFO_USERD_BAR: u32 = 0x2254;
 const USERD_STRIDE: u64 = 0x200;
+const FB_MMU_CTRL: u32 = 0x100c80;
+const FB_MMU_BUFFER_SIZE: u32 = 0x100cc4;
+const FB_MMU_WRITE: u32 = 0x100cc8;
+const FB_MMU_READ: u32 = 0x100ccc;
 
 struct Aperture<'a> {
     guard: &'a mut LockedGpuRegisters,
@@ -697,6 +703,7 @@ struct ScratchChannel {
     previous_runlist_block: u32,
     previous_bar1: u32,
     previous_userd_bar: u32,
+    previous_mmu: [u32; 4],
 }
 
 impl ScratchChannel {
@@ -718,6 +725,12 @@ impl ScratchChannel {
         let previous_runlist_block = guard.read(0x2630)?;
         let previous_bar1 = guard.read(BAR1_BLOCK)?;
         let previous_userd_bar = guard.read(FIFO_USERD_BAR)?;
+        let previous_mmu = [
+            guard.read(FB_MMU_CTRL)?,
+            guard.read(FB_MMU_BUFFER_SIZE)?,
+            guard.read(FB_MMU_WRITE)?,
+            guard.read(FB_MMU_READ)?,
+        ];
         unsafe {
             nv_rs_bringup_note(guard.pci_token(), 0x4c47_0064, previous_runlist_block);
             nv_rs_bringup_note(guard.pci_token(), 0x4c47_0065, guard.read(0x204)?);
@@ -739,6 +752,7 @@ impl ScratchChannel {
         Ok(Self {
             instance, data, chid: chid.ok_or(-16)?, runlist, runlist_address,
             previous_runlist_base, previous_runlist_block, previous_bar1, previous_userd_bar,
+            previous_mmu,
         })
     }
 
@@ -801,7 +815,61 @@ impl ScratchChannel {
         instance_image(bar_instance, userd_page, PAGE as usize, 0, bar_tables.bytes_mut())?;
         write_image(aperture, bar_instance, bar_tables.bytes())?;
         check_image(aperture, bar_instance, bar_tables.bytes())?;
-        invalidate_context_table(aperture.guard, self.instance + PAGE, false)
+
+        let zero = ImageBuffer::allocate(MMU_BUFFER_BYTES)?;
+        let (write, read) = self.mmu_buffers();
+        write_image(aperture, write, zero.bytes())?;
+        write_image(aperture, read, zero.bytes())?;
+        check_image(aperture, write, zero.bytes())?;
+        check_image(aperture, read, zero.bytes())
+    }
+
+    fn mmu_buffers(&self) -> (u64, u64) {
+        let write = self.runlist_address + PAGE + INSTANCE_BYTES as u64;
+        (write, write + MMU_BUFFER_BYTES as u64)
+    }
+
+    /// GP107's gm200 framebuffer initializes a read buffer and a write
+    /// buffer before GR copies their addresses. The two 128 KiB buffers and
+    /// per-instance big-page policy are the working Nouveau defaults for
+    /// this firmware. Do not direct GPU transactions to the prior owner's
+    /// buffers.
+    #[inline(never)]
+    fn configure_mmu(&self, guard: &mut LockedGpuRegisters) -> Result<(), i32> {
+        let (write, read) = self.mmu_buffers();
+        masked_write(guard, FB_MMU_CTRL, 0x1800, 0x1800)?;
+        guard.write(FB_MMU_WRITE, (write >> 8) as u32)?;
+        guard.write(FB_MMU_READ, (read >> 8) as u32)?;
+        let size = ((MMU_BUFFER_BYTES >> 16) as u32) << 17;
+        masked_write(guard, FB_MMU_BUFFER_SIZE, 0x60000, size)?;
+        if guard.read(FB_MMU_CTRL)? & 0x1800 != 0x1800
+            || guard.read(FB_MMU_WRITE)? != (write >> 8) as u32
+            || guard.read(FB_MMU_READ)? != (read >> 8) as u32
+            || guard.read(FB_MMU_BUFFER_SIZE)? & 0x60000 != size
+        {
+            return Err(-5);
+        }
+        unsafe { nv_rs_bringup_note(guard.pci_token(), 0x4c47_00b4, size) };
+        invalidate_context_table(guard, self.instance + PAGE, false)
+    }
+
+    #[inline(never)]
+    fn restore_mmu(&self, guard: &mut LockedGpuRegisters) -> Result<(), i32> {
+        let [control, size, write, read] = self.previous_mmu;
+        let write_back = guard.write(FB_MMU_WRITE, write);
+        let read_back = guard.write(FB_MMU_READ, read);
+        let size_back = masked_write(guard, FB_MMU_BUFFER_SIZE, 0x60000, size);
+        let control_back = masked_write(guard, FB_MMU_CTRL, 0x1800, control);
+        write_back.and(read_back).and(size_back).and(control_back)?;
+        if guard.read(FB_MMU_CTRL)? & 0x1800 != control & 0x1800
+            || guard.read(FB_MMU_WRITE)? != write
+            || guard.read(FB_MMU_READ)? != read
+            || guard.read(FB_MMU_BUFFER_SIZE)? & 0x60000 != size & 0x60000
+        {
+            return Err(-5);
+        }
+        unsafe { nv_rs_bringup_note(guard.pci_token(), 0x4c47_00b5, 1) };
+        Ok(())
     }
 
     #[inline(never)]
@@ -1190,6 +1258,7 @@ fn run_acr_transaction(
                 prepared.stage(aperture)?;
                 channel = Some(prepared);
                 let prepared = channel.as_ref().ok_or(-5)?;
+                prepared.configure_mmu(aperture.guard)?;
                 prepared.bind_userd_bar(aperture)?;
                 prepared.publish(aperture.guard)?;
             }
@@ -1241,6 +1310,12 @@ fn run_acr_transaction(
     } else {
         Ok(())
     };
+    let restore_mmu = stop_graphics.and_then(|()| {
+        if let Some(prepared) = channel.as_ref() {
+            prepared.restore_mmu(aperture.guard)?;
+        }
+        Ok(())
+    });
     let unload_result = if started {
         unload_protection(aperture, code, instance, unload, unload_image.bytes())
     } else {
@@ -1257,6 +1332,7 @@ fn run_acr_transaction(
         sec2_reset?;
         stop_graphics?;
         stop_channel?;
+        restore_mmu?;
         unload_result?;
         write_image(aperture, shadow, original.bytes())?;
         check_image(aperture, shadow, original.bytes())?;
