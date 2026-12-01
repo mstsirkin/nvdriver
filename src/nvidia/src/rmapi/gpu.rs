@@ -5386,6 +5386,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         if gpu.boot0 == 0 {
             return status::NOT_SUPPORTED;
         }
+        // These controls read device facts across GPU architectures.
+        match method.id {
+            CMD_HOST_CAPS => return host_caps(&system, &gpu.props, params),
+            CMD_VIRTUALIZATION_MODE => return virtualization_mode(&system, &gpu.props, params),
+            _ => {}
+        }
         match method.id {
             // One GPU per device: this driver builds no multi-GPU devices.
             CMD_NUM_SUBDEVICES => {
@@ -5428,7 +5434,6 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 put(params, 12, NVLINK_MASK);
                 status::OK
             }
-            CMD_VIRTUALIZATION_MODE => virtualization_mode(&system, &gpu.props, params),
             CMD_SIMULATION_INFO => simulation_info(&gpu.props, params),
             CMD_QUERY_COMPUTE_MODE_RULES => {
                 put(params, 0, gpu.props.compute_mode_rules);
@@ -6276,7 +6281,6 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 put(params, 4, 100);
                 status::OK
             }
-            CMD_HOST_CAPS => host_caps(&system, &gpu.props, params),
             CMD_ENGINES => {
                 let stage = gpu.engine_stage();
                 // The handler takes the GPU's device lock itself (`_nv054100rm`), which
