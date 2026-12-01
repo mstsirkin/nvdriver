@@ -1510,11 +1510,7 @@ impl LiveEngine {
                     None => return (self.gr_ctx_vram, main_sz),
                 }
             };
-            self.pramin_copy(vram, self.gr_ctx_vram, main_sz);
-            if mapping_size > main_sz {
-                self.pramin_zero(vram + main_sz, mapping_size - main_sz);
-            }
-            self.flush_bus();
+            self.copy_graphics_context(vram, main_sz, mapping_size);
             self.tsg_gr_ctxs.as_mut_slice()[pos] = TsgGrCtx {
                 active: true,
                 group_id,
@@ -1526,17 +1522,26 @@ impl LiveEngine {
             Some(v) => v,
             None => return (self.gr_ctx_vram, main_sz),
         };
-        self.pramin_copy(vram, self.gr_ctx_vram, main_sz);
-        if mapping_size > main_sz {
-            self.pramin_zero(vram + main_sz, mapping_size - main_sz);
-        }
-        self.flush_bus();
+        self.copy_graphics_context(vram, main_sz, mapping_size);
         let _ = self.tsg_gr_ctxs.push(TsgGrCtx {
             active: true,
             group_id,
             vram,
         });
         (vram, mapping_size)
+    }
+
+    fn copy_graphics_context(&self, vram: u64, image_bytes: u64, mapping_bytes: u64) {
+        self.pramin_copy(vram, self.gr_ctx_vram, image_bytes);
+        if self.gp107.is_some() {
+            for &(offset, value) in &crate::gp107_firmware::CLONED_CONTEXT_HEADER {
+                self.pramin_write32(vram + offset as u64, value);
+            }
+        }
+        if mapping_bytes > image_bytes {
+            self.pramin_zero(vram + image_bytes, mapping_bytes - image_bytes);
+        }
+        self.flush_bus();
     }
 
     /// Returns `(va, phys, size)` triples for the 3 global GR circular buffers

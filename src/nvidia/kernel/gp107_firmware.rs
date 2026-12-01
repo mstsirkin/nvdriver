@@ -151,6 +151,12 @@ const PAGE: u64 = 0x1000;
 const CODE_VA: u64 = 0x10000;
 const GRAPHICS_VA: u64 = 0x400000;
 const CONTEXT_PREFIX: usize = 0x80000;
+/// Header fields for a GP107 FECS clone that keeps the golden global buffer VAs.
+/// Matches the context used by the inline GR DMA verification.
+pub(crate) const CLONED_CONTEXT_HEADER: [(usize, u32); 9] = [
+    (0x10, 0), (0x14, 0), (0x18, 0), (0x1c, 1), (0x20, 0),
+    (0x28, 0), (0x2c, 0), (0xf4, 0), (0xf8, 0),
+];
 const CONTEXT_LIMIT: usize = 0x100000;
 const GPFIFO_BYTES: usize = 2 * PAGE as usize;
 const GOLDEN_BUFFER_OFFSET: usize = CONTEXT_PREFIX + CONTEXT_LIMIT + GPFIFO_BYTES;
@@ -1302,10 +1308,9 @@ fn verify_context_reuse(
     // Signed-firmware header fields from Nouveau gf100_gr_chan_bind. This
     // scratch VMM retains the original global buffer addresses, so the
     // graphics context needs no per-channel register patches.
-    for field in [0x10, 0x14, 0x18, 0x20, 0x28, 0x2c, 0xf4, 0xf8] {
-        clone.bytes_mut()[field..field + 4].copy_from_slice(&0u32.to_le_bytes());
+    for &(field, value) in &CLONED_CONTEXT_HEADER {
+        clone.bytes_mut()[field..field + 4].copy_from_slice(&value.to_le_bytes());
     }
-    clone.bytes_mut()[0x1c..0x20].copy_from_slice(&1u32.to_le_bytes());
     write_image(aperture, channel.data + clone_offset, clone.bytes())?;
     check_image(aperture, channel.data + clone_offset, clone.bytes())?;
 
