@@ -4470,8 +4470,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
     }
 
     /// 0xd01 `NV0000_CTRL_CMD_CLIENT_GET_ADDR_SPACE_TYPE` (`_nv019591rm`): the address
-    /// space behind an object of the client. Register windows (0xc361, 0x90e6) have no
-    /// class here yet.
+    /// space behind an object of the client. GP107 exposes its preallocated USERD in FBMEM.
     fn address_space_type(&self, client: u32, params: &mut [u8]) -> NvStatus {
         let handle = get(params, 0);
         if handle == client {
@@ -4495,6 +4494,12 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 Some(Backing::Virtual { .. }) => return status::INVALID_ARGUMENT,
                 None => return status::INVALID_STATE,
             },
+            Kind::Channel
+                if self.engine.is_gp107(entry.gpu_id)
+                    && self.classes.channels.has_preallocated_userd(client, handle) =>
+            {
+                memory::ADDR_SPACE_FBMEM
+            }
             // An object without a GPU behind it.
             Kind::ConfidentialCompute => return status::INVALID_OBJECT,
             _ => return status::NOT_SUPPORTED,
