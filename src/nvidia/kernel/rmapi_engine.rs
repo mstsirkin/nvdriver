@@ -3812,6 +3812,12 @@ impl Engine for LiveEngine {
         _group: u32,
         buffers: &mut [ContextBuffer; CONTEXT_BUFFERS],
     ) -> Result<usize, NvStatus> {
+        if self.gp107.is_some() {
+            return Ok(nv_rs_core::rmapi::channel_image::gp107_context_buffers(
+                self.gr_ctx_sizes[0].size,
+                buffers,
+            ));
+        }
         let count = self.gr_ctx_count.min(CONTEXT_BUFFERS);
         for (dst, src) in buffers.iter_mut().zip(self.gr_ctx_sizes.iter()).take(count) {
             *dst = *src;
