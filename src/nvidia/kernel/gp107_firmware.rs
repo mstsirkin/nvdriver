@@ -1,17 +1,20 @@
 //! Linux firmware ownership and image preparation for the GP107 ACR loader.
 use core::{ffi::c_void, ptr::NonNull};
+use nv_rs_core::dma::{Backend, Backing, DeviceMapping};
 use nv_rs_core::gpu::{
+    acr_inputs::{FLUSH_ADDRESS_REGISTER, FLUSH_ADDRESS_SHIFT, FLUSH_BYTES},
     gp107_acr::{self, AcrFirmware},
     gp107_sec2::{self, GP107_SEC2 as SEC2},
     gp107_wpr::{self, GraphicsFirmware, Sec2Firmware},
 };
 
-use crate::{firmware_pack::FirmwareBytes, gp107_gr::NonContextInit, gpu::LockedGpuRegisters};
+use crate::{dma::LinuxDma, firmware_pack::FirmwareBytes, gp107_gr::NonContextInit, gpu::LockedGpuRegisters};
 
 const REGION_BYTES: u32 = 0x40000;
 
 extern "C" {
     fn nv_rs_bringup_note(pci: *mut c_void, stage: u32, value: u32);
+    fn nv_rs_pci_bus_master(pci: *mut c_void, enabled: bool) -> i32;
     fn nv_rs_pci_bar1_map(pci: *mut c_void, offset: u64, bytes: u64) -> i32;
     fn nv_rs_pci_bar1_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_bar1_unmap(pci: *mut c_void);
@@ -161,6 +164,90 @@ const FB_MMU_CTRL: u32 = 0x100c80;
 const FB_MMU_BUFFER_SIZE: u32 = 0x100cc4;
 const FB_MMU_WRITE: u32 = 0x100cc8;
 const FB_MMU_READ: u32 = 0x100ccc;
+
+const PCI_COMMAND: u32 = 0x88004;
+const PCI_BUS_MASTER: u32 = 0x4;
+
+/// The framebuffer's SYS_MEMBAR target must remain mapped through GR and
+/// FIFO teardown. Match the original's zeroed, 32-bit-addressable page.
+struct ContextFlushPage {
+    dma: LinuxDma,
+    backing: Backing,
+    mapping: DeviceMapping,
+    previous_address: u32,
+    mastering_was_enabled: bool,
+}
+
+impl ContextFlushPage {
+    #[inline(never)]
+    fn install(guard: &mut LockedGpuRegisters) -> Result<Self, i32> {
+        let pci = guard.pci_token();
+        let previous_address = guard.read(FLUSH_ADDRESS_REGISTER)?;
+        let mastering_was_enabled = guard.read(PCI_COMMAND)? & PCI_BUS_MASTER != 0;
+        let mut dma = unsafe { LinuxDma::from_owned_pci(pci, 32) }.map_err(|error| error.0)?;
+        let backing = match dma.allocate(FLUSH_BYTES, PAGE) {
+            Ok(backing) => backing,
+            Err(error) => return dma.close_in_place().map_err(|error| error.0).and(Err(error.0)),
+        };
+        let mapping = match dma.map(&backing) {
+            Ok(mapping) => mapping,
+            Err(error) => {
+                dma.release(&backing).map_err(|error| error.0)?;
+                dma.close_in_place().map_err(|error| error.0)?;
+                return Err(error.0);
+            }
+        };
+        let page = Self { dma, backing, mapping, previous_address, mastering_was_enabled };
+        let address = (page.mapping.address >> FLUSH_ADDRESS_SHIFT) as u32;
+        let configured = (|| {
+            guard.write(FLUSH_ADDRESS_REGISTER, address)?;
+            if guard.read(FLUSH_ADDRESS_REGISTER)? != address {
+                return Err(-5);
+            }
+            if !mastering_was_enabled {
+                let error = unsafe { nv_rs_pci_bus_master(pci, true) };
+                if error != 0 {
+                    return Err(error);
+                }
+            }
+            if guard.read(PCI_COMMAND)? & PCI_BUS_MASTER == 0 {
+                return Err(-5);
+            }
+            unsafe {
+                nv_rs_bringup_note(pci, 0x4c47_00b7, address);
+                nv_rs_bringup_note(pci, 0x4c47_00b8, u32::from(mastering_was_enabled));
+            }
+            Ok(())
+        })();
+        if let Err(error) = configured {
+            return page.restore(guard).and(Err(error));
+        }
+        Ok(page)
+    }
+
+    #[inline(never)]
+    fn restore(mut self, guard: &mut LockedGpuRegisters) -> Result<(), i32> {
+        let pci = guard.pci_token();
+        if !self.mastering_was_enabled {
+            let error = unsafe { nv_rs_pci_bus_master(pci, false) };
+            if error != 0 {
+                return Err(error);
+            }
+        }
+        guard.write(FLUSH_ADDRESS_REGISTER, self.previous_address)?;
+        if guard.read(FLUSH_ADDRESS_REGISTER)? != self.previous_address
+            || (guard.read(PCI_COMMAND)? & PCI_BUS_MASTER != 0) != self.mastering_was_enabled
+        {
+            // LinuxDma retains the mapping when the device can still reach it.
+            return Err(-5);
+        }
+        self.dma.unmap(&self.backing, &self.mapping).map_err(|error| error.0)?;
+        self.dma.release(&self.backing).map_err(|error| error.0)?;
+        self.dma.close_in_place().map_err(|error| error.0)?;
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_00b9, 1) };
+        Ok(())
+    }
+}
 
 struct Aperture<'a> {
     guard: &'a mut LockedGpuRegisters,
@@ -1179,11 +1266,16 @@ impl PreparedFirmware {
         let mut aperture = Aperture::open(guard)?;
         let saved = read_snapshot(&mut aperture, shadow, original.bytes_mut());
         let result = match saved {
-            Ok(()) => run_acr_transaction(
-                &mut aperture, shadow, code, instance, &self.shadow, &self.load,
-                &page_tables, &acr, &unload, &unload_image, &original,
-                before, sec2_mask, sec2_pmc, graphics, scratch,
-            ),
+            Ok(()) => (|| {
+                let flush = scratch.map(|_| ContextFlushPage::install(aperture.guard)).transpose()?;
+                let result = run_acr_transaction(
+                    &mut aperture, shadow, code, instance, &self.shadow, &self.load,
+                    &page_tables, &acr, &unload, &unload_image, &original,
+                    before, sec2_mask, sec2_pmc, graphics, scratch,
+                );
+                let restored = flush.map(|page| page.restore(aperture.guard)).transpose();
+                restored.and(result)
+            })(),
             Err(error) => Err(error),
         };
         aperture.close().and(result)
