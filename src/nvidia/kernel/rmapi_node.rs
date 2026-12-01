@@ -952,6 +952,9 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 last: user_top.saturating_sub(1),
             });
             facts.gp107_framebuffer_bytes = gp107.map(|_| fb_size);
+            if let Some(resources) = gp107 {
+                facts.gr_fs = Some(resources.floorsweeping);
+            }
             if let Some(uuid) = uuid {
                 facts.uuid = uuid;
             }
@@ -990,6 +993,9 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) {
                 let node = &mut *node_ptr;
                 if let Some(facts) = node.gpus.facts_mut(gpu_id) {
                     facts.video = None;
+                    if facts.gp107_framebuffer_bytes.is_some() {
+                        facts.gr_fs = None;
+                    }
                     facts.gp107_framebuffer_bytes = None;
                 }
             }

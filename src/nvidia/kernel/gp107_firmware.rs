@@ -1434,6 +1434,7 @@ impl PreparedFirmware {
                 userd_bar_va: channel.userd_bar_va,
                 graphics_runlist: channel.runlist,
                 copy_runlists: channel.copy_runlists,
+                floorsweeping: cycle.state.floorsweeping.ok_or(-5)?,
             })
         })
     }
@@ -1574,6 +1575,7 @@ struct AcrState {
     graphics_state: Option<(u32, u32)>,
     channel: Option<ScratchChannel>,
     context_bytes: usize,
+    floorsweeping: Option<nv_rs_core::rmapi::gpu::GrFloorsweeping>,
 }
 
 /// GPU allocations borrowed from the active firmware transaction. The RM
@@ -1588,6 +1590,7 @@ pub(crate) struct Gp107RuntimeResources {
     userd_bar_va: u64,
     pub(crate) graphics_runlist: u32,
     copy_runlists: [u8; 4],
+    pub(crate) floorsweeping: nv_rs_core::rmapi::gpu::GrFloorsweeping,
 }
 
 impl Gp107RuntimeResources {
@@ -1675,7 +1678,7 @@ fn start_acr_transaction(
             prepared.bind_userd_bar(aperture)?;
             prepared.publish(aperture.guard)?;
         }
-        non_context.initialize(aperture.guard)?;
+        state.floorsweeping = Some(non_context.initialize(aperture.guard)?);
         let main_bytes = verify_graphics_falcons(aperture.guard)?;
         if let Some(prepared) = state.channel.as_ref() {
             let result = verify_context_transfer(aperture, prepared, main_bytes, non_context);
