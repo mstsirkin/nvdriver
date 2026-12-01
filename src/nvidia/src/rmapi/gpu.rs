@@ -5249,6 +5249,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     return status::OK;
                 }
                 CMD_ARCH_INFO => return arch_info(gpu, params),
+                CMD_PCI_INFO => return pci_info(gpu, params),
+                CMD_GPU_GID_INFO if gpu.uuid != [0; 16] => {
+                    return gpu_gid_info(entry.gpu_id, gpu, params);
+                }
                 CMD_FB_INFO_V2 => {
                     return gp107_fb_info_v2(
                         gpu,
