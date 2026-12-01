@@ -1073,11 +1073,17 @@ impl<A: RmAlloc> Table<A> {
 
     #[inline(always)]
     pub fn channel(&self, client: u32, handle: u32) -> Option<Channel> {
+        self.channel_ref(client, handle).copied()
+    }
+    fn channel_ref(&self, client: u32, handle: u32) -> Option<&Channel> {
         self.channels
             .iter()
             .flatten()
             .find(|channel| channel.client == client && channel.handle == handle)
-            .copied()
+    }
+    pub(crate) fn has_preallocated_userd(&self, client: u32, handle: u32) -> bool {
+        self.channel_ref(client, handle)
+            .is_some_and(|channel| channel.userd_base.is_none())
     }
     fn channel_mut(&mut self, client: u32, handle: u32) -> Option<&mut Channel> {
         self.channels
@@ -1204,11 +1210,7 @@ impl<A: RmAlloc> Table<A> {
         handle: u32,
         owner: u64,
     ) -> Option<(u32, u32)> {
-        let channel = self
-            .channels
-            .iter()
-            .flatten()
-            .find(|channel| channel.client == client && channel.handle == handle)?;
+        let channel = self.channel_ref(client, handle)?;
         let leased = self.userd_pages.iter().flatten().any(|page| {
             page.gpu == channel.gpu && page.block == channel.id / CHID_BLOCK && page.owner == owner
         });

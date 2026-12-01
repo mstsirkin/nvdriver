@@ -1206,6 +1206,10 @@ fn gp107_userd_mapping_keeps_the_page_with_its_control_owner() {
     };
     assert_eq!(world.channel(TSG, CH0, &params).0, 0);
     assert_eq!(world.id(CH0), 8);
+    let mut query = [0u8; 12];
+    put(&mut query, 0, CH0);
+    let (result, reply) = world.control(world.client, memory::CMD_ADDR_SPACE_TYPE, &query);
+    assert_eq!((result, word(&reply, 8)), (0, memory::ADDR_SPACE_FBMEM));
     let caller = world.who;
     let mut map = [0u8; 0x38];
     put(&mut map, 0, world.client);
