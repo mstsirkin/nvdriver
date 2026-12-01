@@ -5588,6 +5588,17 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 CMD_RELEASE_COMPUTE_MODE_RESERVATION => {
                     return release_reservation(&mut gpu.props, object.client);
                 }
+                vaspace::CMD_P2P_REGISTER_VA_SPACE | vaspace::CMD_P2P_UNREGISTER_VA_SPACE => {
+                    let exists = self.classes.find(object.client, get(params, 0)).is_some();
+                    let Some(p2p) = self.classes.p2p_mut(object.client, object.handle) else {
+                        return status::INVALID_STATE;
+                    };
+                    return if method.id == vaspace::CMD_P2P_REGISTER_VA_SPACE {
+                        p2p.register(params, exists)
+                    } else {
+                        p2p.unregister(params)
+                    };
+                }
                 CMD_RC_ENABLE_WATCHDOG
                 | CMD_RC_DISABLE_WATCHDOG
                 | CMD_RC_RELEASE_WATCHDOG_REQUESTS
@@ -6555,17 +6566,6 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
             }
             vaspace::CMD_VA_CAPS => self.va_caps(&entry, params),
-            vaspace::CMD_P2P_REGISTER_VA_SPACE | vaspace::CMD_P2P_UNREGISTER_VA_SPACE => {
-                let exists = self.classes.find(object.client, get(params, 0)).is_some();
-                let Some(p2p) = self.classes.p2p_mut(object.client, object.handle) else {
-                    return status::INVALID_STATE;
-                };
-                if method.id == vaspace::CMD_P2P_REGISTER_VA_SPACE {
-                    p2p.register(params, exists)
-                } else {
-                    p2p.unregister(params)
-                }
-            }
             CMD_PCIE_GPU_ATOMICS => bif::supported_gpu_atomics(&gpu.props.atomics, params),
             // `_nv058615rm` (`NV2080_CTRL_CMD_RC_GET_WATCHDOG_INFO`, 4 bytes):
             // KernelRc +0x148 bit 0 -> out bit 2 (ENABLED), bit 1 -> out bit 0 (DISABLED).
