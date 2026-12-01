@@ -3240,6 +3240,15 @@ pub fn gpu_gid_info(gpu_id: u32, gpu: &GpuFacts, params: &mut [u8]) -> NvStatus 
 /// 0x20801201 `NV2080_CTRL_CMD_GR_GET_INFO` (`_nv058173rm` [D] -> `_nv013957rm` [D],
 /// 58 GV100 entries observed [O] on Tesla V100-SXM2-32GB, derived from `GrFloorsweeping`).
 pub fn gr_info(fs: &GrFloorsweeping, params: &[u8], nested: &mut [u8]) -> NvStatus {
+    gr_info_for_device(fs, false, params, nested)
+}
+
+fn gr_info_for_device(
+    fs: &GrFloorsweeping,
+    gp107: bool,
+    params: &[u8],
+    nested: &mut [u8],
+) -> NvStatus {
     let count = get(params, 0) as usize;
     let list_ptr = u64::from(get(params, 8)) | (u64::from(get(params, 12)) << 32);
     if list_ptr == 0 || count == 0 || count > 0x3a || nested.len() < 8 * count {
@@ -3255,6 +3264,14 @@ pub fn gr_info(fs: &GrFloorsweeping, params: &[u8], nested: &mut [u8]) -> NvStat
         let idx = get(nested, 8 * i);
         if idx > 0x39 {
             return status::INVALID_ARGUMENT;
+        }
+        if gp107 {
+            put(
+                nested,
+                8 * i + 4,
+                gp107_gr_info_word(idx, gpc_count, tpc_count),
+            );
+            continue;
         }
         let val: u32 = match idx {
             0x00 => 0x8,
@@ -3285,6 +3302,29 @@ pub fn gr_info(fs: &GrFloorsweeping, params: &[u8], nested: &mut [u8]) -> NvStat
         put(nested, 8 * i + 4, val);
     }
     status::OK
+}
+
+/// GP107's graphics limits and one SM per active TPC. The table follows the
+/// same NV2080 GR indices as the stock P2000 CUDA discovery transcript.
+fn gp107_gr_info_word(index: u32, gpc_count: u32, tpc_count: u32) -> u32 {
+    match index {
+        0x00 | 0x2a => 8,
+        0x03 => 0x200,
+        0x05 => 0x10,
+        0x07 => gpc_count,
+        0x08 | 0x09 => tpc_count,
+        0x0c => 0x601,
+        0x0d => 0x40,
+        0x0e | 0x11 | 0x12 => 0x20,
+        0x0f | 0x10 => 0xa0,
+        0x14 | 0x15 | 0x1b | 0x1f | 0x2c | 0x2d | 0x2e => 2,
+        0x16 | 0x19 | 0x25 => 4,
+        0x17 | 0x1e => 3,
+        0x18 | 0x1a | 0x1c | 0x20 | 0x35 => 1,
+        0x1d => tpc_count * 128,
+        0x34 => 0xf,
+        _ => 0,
+    }
 }
 
 /// 0x20801227 `NV2080_CTRL_CMD_GR_GET_CAPS_V2` (`_nv058160rm` [D], 48 bytes).
@@ -5301,6 +5341,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 CMD_ARCH_INFO => return arch_info(gpu, params),
                 CMD_PCI_INFO => return pci_info(gpu, params),
                 CMD_GPU_INFO_V2 => return gpu_info_v2_for_device(None, params),
+                CMD_GR_INFO => {
+                    let Some(fs) = &gpu.gr_fs else {
+                        return status::NOT_SUPPORTED;
+                    };
+                    return gr_info_for_device(fs, true, params, self.nested);
+                }
                 CMD_GPU_GID_INFO if gpu.uuid != [0; 16] => {
                     return gpu_gid_info(entry.gpu_id, gpu, params);
                 }
