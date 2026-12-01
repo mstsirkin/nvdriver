@@ -2476,6 +2476,8 @@ pub struct GpuFacts {
     pub video: Option<VideoRegion>,
     /// Detected framebuffer capacity for the GP107 RM memory queries.
     pub gp107_framebuffer_bytes: Option<u64>,
+    /// GP107's endpoint and upstream port PCIe Link Capabilities registers.
+    pub gp107_pcie_link_caps: Option<[u32; 2]>,
     /// PCI BAR bases and sizes from probe (`0x20801803`).
     pub bars: Option<PciBars>,
     /// GV100 GPC/TPC floorsweeping masks read at attach (`0x2080122a`, `0x2080122b`, `0x20803801`).
@@ -2664,6 +2666,7 @@ impl GpuFacts {
             ce: CeState::NotLoaded,
             video: None,
             gp107_framebuffer_bytes: None,
+            gp107_pcie_link_caps: None,
             bars: None,
             gr_fs: None,
             ecc_enabled: false,
@@ -3054,13 +3057,26 @@ fn bus_info_lookup(gpu_id: u32, idx: u32) -> Option<u32> {
 
 /// 0x20801823 `NV2080_CTRL_CMD_BUS_GET_INFO_V2` (`_nv057427rm` -> `_nv029319rm` [D], 420 bytes).
 pub fn bus_info_v2(gpu_id: u32, params: &mut [u8]) -> NvStatus {
+    bus_info_v2_with_link_caps(gpu_id, None, params)
+}
+
+fn bus_info_v2_with_link_caps(
+    gpu_id: u32,
+    link_caps: Option<[u32; 2]>,
+    params: &mut [u8],
+) -> NvStatus {
     let count = get(params, 0) as usize;
     if count == 0 || count > 0x33 {
         return status::INVALID_ARGUMENT;
     }
     for i in 0..count {
         let idx = get(params, 4 + 8 * i);
-        let Some(val) = bus_info_lookup(gpu_id, idx) else {
+        let value = match (idx, link_caps) {
+            (3, Some([endpoint, _])) => Some(endpoint),
+            (6, Some([_, upstream])) => Some(upstream),
+            _ => bus_info_lookup(gpu_id, idx),
+        };
+        let Some(val) = value else {
             return status::INVALID_ARGUMENT;
         };
         put(params, 8 + 8 * i, val);
@@ -5562,6 +5578,22 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 CMD_ARCH_INFO => return arch_info(gpu, params),
                 CMD_PCI_INFO => return pci_info(gpu, params),
+                CMD_PCI_BAR_INFO => {
+                    let Some(bars) = &gpu.bars else {
+                        return status::NOT_SUPPORTED;
+                    };
+                    return pci_bar_info(bars, params);
+                }
+                CMD_BUS_INFO_V2 => {
+                    if gpu.gp107_pcie_link_caps.is_none() {
+                        return status::NOT_SUPPORTED;
+                    }
+                    return bus_info_v2_with_link_caps(
+                        entry.gpu_id,
+                        gpu.gp107_pcie_link_caps,
+                        params,
+                    );
+                }
                 CMD_GPU_INFO_V2 => return gpu_info_v2_for_device(None, params),
                 CMD_GR_INFO => {
                     let Some(fs) = &gpu.gr_fs else {

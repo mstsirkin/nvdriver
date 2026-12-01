@@ -34,6 +34,7 @@ int nv_rs_pci_function_present(struct nv_rs_pci *pci, u32 domain, u32 bus,
  * or target ENODEV, PCI read failure EIO. A successful ffffffff is a value. */
 int nv_rs_pci_read_config32(struct nv_rs_pci *pci, u32 domain, u32 bus,
                            u32 slot, u32 function, u32 offset, u32 *value);
+void nv_rs_pci_link_capabilities(struct nv_rs_pci *pci, u32 *endpoint, u32 *upstream);
 int nv_rs_pci_bar2_map(struct nv_rs_pci *pci, u64 bytes);
 void nv_rs_pci_bar2_unmap(struct nv_rs_pci *pci);
 int nv_rs_pci_bar2_read32(struct nv_rs_pci *pci, u64 offset, u32 *value);
