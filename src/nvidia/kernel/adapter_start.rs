@@ -27,6 +27,7 @@ unsafe extern "C" {
     fn nv_rs_rm_api_lock();
     fn nv_rs_rm_api_unlock();
     fn nv_rs_hardware_inventory() -> bool;
+    fn nv_rs_gp107_vram_probe() -> bool;
     fn nv_rs_bringup_level() -> u32;
     fn nv_rs_bringup_bar1() -> bool;
     fn nv_rs_runtime_engines() -> bool;
@@ -1848,6 +1849,30 @@ fn boot_maxwell_pascal_pre_gsp(
     }
 
     let mut guard = unsafe { lease.lock_register_io() }?;
+
+    #[cfg(not(nv_rs_edu_guest))]
+    if runtime && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107 {
+        let fb = guard.read(0x10_0ce0)?;
+        let fb_bytes = u64::from(((fb >> 4) & 0x3f) << (fb & 0xf)) << 20;
+        let fb_bytes = if fb & (1 << 30) != 0 { fb_bytes / 16 * 15 } else { fb_bytes };
+        let debug = guard.read(0x8_7408)? & 0x0010_0000 != 0;
+        drop(guard);
+        let shadow = fb_bytes.checked_sub(0x0800_0000).ok_or(-19)?;
+        let protected = shadow + 0x40000;
+        let firmware = unsafe { crate::gp107_firmware::prepare(pci, shadow, protected, debug)? };
+        let (wpr_bytes, load_bytes, unload_bytes) = firmware.sizes()?;
+        unsafe {
+            nv_rs_bringup_note(pci, 0x4c47_0010, wpr_bytes);
+            nv_rs_bringup_note(pci, 0x4c47_0011, load_bytes);
+            nv_rs_bringup_note(pci, 0x4c47_0012, unload_bytes);
+        }
+        if unsafe { nv_rs_gp107_vram_probe() } {
+            let mut guard = unsafe { lease.lock_register_io()? };
+            let staged = firmware.verify_staging(&mut guard, shadow, fb_bytes)?;
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_0013, staged) };
+        }
+        return Err(-95);
+    }
 
     // 0. 3-tier VRAM sizing (`_nv005925rm`: Maxwell `0x10f20c`, Pascal `0x100ce0` bitfield),
     //    NV_PMC_ENABLE (0x200) & NV_PTOP_DEVICE_INFO (0x22700, _nv028142rm) runlist discovery.

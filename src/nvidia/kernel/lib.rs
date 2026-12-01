@@ -80,6 +80,7 @@ mod nano_timer;
 mod native_channel;
 #[allow(dead_code)]
 mod native_program;
+mod gp107_firmware;
 mod nvdec_bringup;
 #[allow(dead_code)]
 mod page_tables;
