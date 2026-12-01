@@ -775,11 +775,12 @@ impl ScratchChannel {
         check_image(aperture, self.instance, tables.bytes())?;
         check_image(aperture, self.runlist_address, &memory.bytes()[SCRATCH_MAPPED_BYTES + PAGE as usize..][..16])?;
 
+        drop(tables);
         let bar_instance = self.runlist_address + PAGE;
-        tables.bytes_mut().fill(0);
-        instance_image(bar_instance, userd_page, PAGE as usize, 0, tables.bytes_mut())?;
-        write_image(aperture, bar_instance, tables.bytes())?;
-        check_image(aperture, bar_instance, tables.bytes())?;
+        let mut bar_tables = ImageBuffer::allocate(INSTANCE_BYTES)?;
+        instance_image(bar_instance, userd_page, PAGE as usize, 0, bar_tables.bytes_mut())?;
+        write_image(aperture, bar_instance, bar_tables.bytes())?;
+        check_image(aperture, bar_instance, bar_tables.bytes())?;
         invalidate_context_table(aperture.guard, self.instance + PAGE, false)
     }
 
@@ -820,11 +821,11 @@ impl ScratchChannel {
             nv_rs_bringup_note(pci, 0x4c47_0069, observed);
         }
         aperture.write(phys, 0)?;
-        if aperture.read(phys)? != 0 || observed != 0x719a_53ef {
-            return Err(-5);
-        }
         if error != 0 {
             return Err(error);
+        }
+        if aperture.read(phys)? != 0 || observed != 0x719a_53ef {
+            return Err(-5);
         }
         Ok(())
     }
@@ -1180,7 +1181,11 @@ fn run_acr_transaction(
         stop_channel?;
         unload_result?;
         write_image(aperture, shadow, original.bytes())?;
-        check_image(aperture, shadow, original.bytes())
+        check_image(aperture, shadow, original.bytes())?;
+        if scratch.is_some() {
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_006b, 1) };
+        }
+        Ok(())
     })();
     let graphics_clocks = if let Some((mask, saved)) = graphics_state {
         masked_write(aperture.guard, PMC_ENABLE, mask, saved)
