@@ -3781,6 +3781,11 @@ fn context_buffer_total_rule() {
         ]),
         0x1000 + 0x1000 + 0x2000 + 0x2_0000 + 0x2_0000 + 0x1000 + 0x1000
     );
+    let mut pascal = [buffer(0, 0); CONTEXT_BUFFERS];
+    let count = image::gp107_context_buffers(0x33b00, &mut pascal);
+    assert_eq!(count, 9);
+    assert_eq!(pascal[5], buffer(0x33b00, 0x1000));
+    assert_eq!(image::context_buffer_total(&pascal[..count]), 0x2cb000);
 }
 
 #[test]

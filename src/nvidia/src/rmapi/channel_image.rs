@@ -324,3 +324,19 @@ pub fn context_buffer_total(buffers: &[ContextBuffer]) -> u64 {
     }
     total
 }
+
+/// GP107 context allocation requirements in the order returned by _nv041112rm.
+/// The MAIN buffer size comes from the running FECS firmware.
+pub fn gp107_context_buffers(main_size: u64, buffers: &mut [ContextBuffer]) -> usize {
+    const SIZES: [u64; 9] = [
+        0x2_0000, 0x15_0000, 0x1_0000, 0x8_0000, 0x8_0000, 0, 0x1000, 0x2000, 0x3000,
+    ];
+    let count = buffers.len().min(SIZES.len());
+    for (index, (buffer, &size)) in buffers.iter_mut().zip(SIZES.iter()).enumerate() {
+        *buffer = ContextBuffer {
+            size: if index == 5 { main_size } else { size },
+            alignment: if index < 5 { 0x1_0000 } else { 0x1000 },
+        };
+    }
+    count
+}
