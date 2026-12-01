@@ -110,19 +110,30 @@ struct Topology {
 
 impl Topology {
     fn read(guard: &mut LockedGpuRegisters) -> Result<Self, i32> {
-        let gpcs = (guard.read(0x409604)? & 0x1f) as usize;
-        let rops = guard.read(0x12006c)?;
+        // These configuration registers pack fields. Nouveau's GP107
+        // topology stores the TPC and ROP counts as eight-bit values.
+        let gpc_config = guard.read(0x409604)?;
+        let rop_config = guard.read(0x12006c)?;
+        let gpcs = (gpc_config & 0x1f) as usize;
+        let rops = rop_config & 0xff;
+        let pci = guard.pci_token();
+        unsafe {
+            nv_rs_bringup_note(pci, 0x4c47_00b0, gpc_config);
+            nv_rs_bringup_note(pci, 0x4c47_00b1, rop_config);
+        }
         if !(1..=MAX_GPCS).contains(&gpcs) || !(1..=15).contains(&rops) {
             return Err(-19);
         }
         let mut tpcs = [0; MAX_GPCS];
         let mut ppc_present = [false; MAX_GPCS];
         for gpc in 0..gpcs {
-            tpcs[gpc] = guard.read(gpc_register(gpc, 0x2608))?;
+            let tpc_config = guard.read(gpc_register(gpc, 0x2608))?;
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_00b2 + gpc as u32, tpc_config) };
+            tpcs[gpc] = tpc_config & 0xff;
             if !(1..=MAX_TPCS_PER_GPC).contains(&tpcs[gpc]) {
                 return Err(-19);
             }
-            ppc_present[gpc] = guard.read(gpc_register(gpc, 0x0c30))? != 0;
+            ppc_present[gpc] = guard.read(gpc_register(gpc, 0x0c30))? & 0xff != 0;
         }
         Ok(Self { tpcs, ppc_present, gpcs, rops })
     }
