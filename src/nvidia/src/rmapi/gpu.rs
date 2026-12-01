@@ -4230,8 +4230,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let Some(device) = self.device_above(object) else {
             return status::INVALID_OBJECT_PARENT;
         };
+        let gp107 = self.engine.is_gp107(device.gpu_id);
         let region = match self.gpus.facts_mut(device.gpu_id) {
-            Some(facts) if facts.boot0 != 0 => facts.video,
+            Some(facts) if gp107 || facts.boot0 != 0 => facts.video,
             _ => None,
         };
         let Some(region) = region else {
