@@ -871,7 +871,6 @@ pub struct Channel {
     pub userd_memory: u32,
     pub userd_base: Option<u64>,
     pub userd: u64,
-    pub mapping_owner: u64,
     pub instance: Instance,
     pub gpfifo: u64,
     pub entries: u32,
@@ -1138,8 +1137,7 @@ impl<A: RmAlloc> Table<A> {
                 || self.channels.iter().flatten().any(|channel| {
                     channel.gpu == gpu
                         && channel.id / CHID_BLOCK == block
-                        && (owner_of(channel.client) != Some(owner)
-                            || mapping_owner.is_some_and(|owner| owner != channel.mapping_owner))
+                        && owner_of(channel.client) != Some(owner)
                 })
                 || mapping_owner.is_some_and(|owner| {
                     self.userd_pages
@@ -1167,20 +1165,18 @@ impl<A: RmAlloc> Table<A> {
     /// A CPU mmap covers eight USERD slots. A mapping file retains its
     /// control file, so the whole page stays reserved to that control owner
     /// after individual channel handles are freed.
-    pub(crate) fn pin_userd_page(
+    fn pin_userd_page(
         &mut self,
-        channel: &Channel,
+        gpu: u32,
+        channel: u32,
         owner: u64,
     ) -> Result<Option<usize>, NvStatus> {
-        if channel.userd_base.is_some() || channel.mapping_owner != owner {
-            return Err(status::INVALID_ARGUMENT);
-        }
-        let block = channel.id / CHID_BLOCK;
+        let block = channel / CHID_BLOCK;
         if let Some(page) = self
             .userd_pages
             .iter()
             .flatten()
-            .find(|page| page.gpu == channel.gpu && page.block == block)
+            .find(|page| page.gpu == gpu && page.block == block)
         {
             return if page.owner == owner {
                 Ok(None)
@@ -1189,19 +1185,32 @@ impl<A: RmAlloc> Table<A> {
             };
         }
         self.userd_pages
-            .insert(MappedUserdPage {
-                gpu: channel.gpu,
-                block,
-                owner,
-            })
+            .insert(MappedUserdPage { gpu, block, owner })
             .map(Some)
             .ok_or(status::INSUFFICIENT_RESOURCES)
     }
 
-    pub(crate) fn cancel_userd_pin(&mut self, slot: Option<usize>) {
+    fn cancel_userd_pin(&mut self, slot: Option<usize>) {
         if let Some(slot) = slot {
             self.userd_pages[slot] = None;
         }
+    }
+
+    pub(crate) fn mapped_userd_slot(
+        &self,
+        client: u32,
+        handle: u32,
+        owner: u64,
+    ) -> Option<(u32, u32)> {
+        let channel = self
+            .channels
+            .iter()
+            .flatten()
+            .find(|channel| channel.client == client && channel.handle == handle)?;
+        let leased = self.userd_pages.iter().flatten().any(|page| {
+            page.gpu == channel.gpu && page.block == channel.id / CHID_BLOCK && page.owner == owner
+        });
+        (channel.userd_base.is_none() && leased).then_some((channel.gpu, channel.id))
     }
 
     pub(crate) fn close_userd_pages(&mut self, owner: u64) {
@@ -1767,6 +1776,18 @@ impl<A: RmAlloc> Table<A> {
         let subcontexts = self
             .group(request.client, group_handle)
             .map_or(0, |group| group.subcontexts);
+        let pin = if userd_base.is_none() && mapping_owner.is_some() {
+            match self.pin_userd_page(request.gpu, id, request.mapping_owner) {
+                Ok(pin) => pin,
+                Err(error) => {
+                    engine.instance_free(request.gpu, id, instance);
+                    cleanup_rm_group(self, engine);
+                    return error;
+                }
+            }
+        } else {
+            None
+        };
         let built = self.build_channel(
             engine,
             resolver,
@@ -1791,6 +1812,7 @@ impl<A: RmAlloc> Table<A> {
             },
         );
         if built != status::OK {
+            self.cancel_userd_pin(pin);
             engine.instance_free(request.gpu, id, instance);
             cleanup_rm_group(self, engine);
             return built;
@@ -1814,7 +1836,6 @@ impl<A: RmAlloc> Table<A> {
             userd_memory,
             userd_base,
             userd,
-            mapping_owner: request.mapping_owner,
             instance,
             gpfifo,
             entries,

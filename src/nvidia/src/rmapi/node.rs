@@ -647,14 +647,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return status::INVALID_OBJECT_PARENT;
         }
         if target.kind == Kind::Channel {
-            let Some(channel) = self.classes.channels.channel(client, handle) else {
-                return status::INVALID_STATE;
-            };
-            if channel.gpu != parent.gpu_id {
-                return status::INVALID_OBJECT_PARENT;
-            }
-            if channel.userd_base.is_some() {
+            let Some((gpu, chid)) =
+                self.classes
+                    .channels
+                    .mapped_userd_slot(client, handle, caller.owner)
+            else {
                 return status::NOT_SUPPORTED;
+            };
+            if gpu != parent.gpu_id {
+                return status::INVALID_OBJECT_PARENT;
             }
             let flags = match memory::map_flags(sent) {
                 Ok(flags) => flags,
@@ -666,24 +667,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             if !self.classes.memory.mapping_room() {
                 return status::INSUFFICIENT_RESOURCES;
             }
-            let pin = match self.classes.channels.pin_userd_page(&channel, caller.owner) {
-                Ok(pin) => pin,
-                Err(error) => return error,
-            };
             let address = match os.map_userd(&memory::UserdMap {
                 owner: caller.owner,
-                gpu: channel.gpu,
-                chid: channel.id,
+                gpu,
+                chid,
                 offset,
                 length,
                 descriptor,
                 protection: memory::map_protection(flags),
             }) {
                 Ok(address) => address,
-                Err(error) => {
-                    self.classes.channels.cancel_userd_pin(pin);
-                    return error;
-                }
+                Err(error) => return error,
             };
             top[32..40].copy_from_slice(&address.to_le_bytes());
             set_word(top, 44, flags);
