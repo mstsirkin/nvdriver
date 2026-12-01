@@ -2343,9 +2343,16 @@ impl LiveEngine {
         if self.gr_ctx_vram == 0 || main_sz == 0 {
             return Ok((0, 0));
         }
+        // GP107's FECS image ends partway through a page. UVM must map that
+        // page too, while the clone copies only the bytes FECS produced.
+        let mapping_size = if self.gp107.is_some() {
+            main_sz.div_ceil(0x1000) * 0x1000
+        } else {
+            main_sz
+        };
         for slot in self.tsg_gr_ctxs.iter() {
             if slot.active && slot.group_id == group_id {
-                return Ok((slot.vram, main_sz));
+                return Ok((slot.vram, mapping_size));
             }
         }
         // Resolve any already-pending CE retirement BEFORE selecting an inactive cached slot
@@ -2357,22 +2364,30 @@ impl LiveEngine {
             let vram = if self.tsg_gr_ctxs.as_slice()[pos].vram != 0 {
                 self.tsg_gr_ctxs.as_slice()[pos].vram
             } else {
-                match self.alloc_vram(main_sz, 0x1000) {
+                match self.alloc_vram(mapping_size, 0x1000) {
                     Some(v) => v,
-                    None => return Ok((self.gr_ctx_vram, main_sz)),
+                    None => return Ok((self.gr_ctx_vram, mapping_size)),
                 }
             };
-            match self.scrub_ce_copy(vram, self.gr_ctx_vram, main_sz, runlists) {
-                ScrubCeOutcome::Done => {}
-                ScrubCeOutcome::Unavailable => {
-                    self.pramin_copy(vram, self.gr_ctx_vram, main_sz);
-                    self.flush_bus();
+            if self.gp107.is_some() {
+                self.pramin_copy(vram, self.gr_ctx_vram, main_sz);
+                if mapping_size > main_sz {
+                    self.pramin_zero(vram + main_sz, mapping_size - main_sz);
                 }
-                ScrubCeOutcome::RetirePending => {
-                    // Quarantine only this destination that actually received a submitted copy
-                    // whose CE retirement failed.
-                    self.tsg_gr_ctxs.as_mut_slice()[pos].vram = 0;
-                    return Err(NvStatus(0x65));
+                self.flush_bus();
+            } else {
+                match self.scrub_ce_copy(vram, self.gr_ctx_vram, main_sz, runlists) {
+                    ScrubCeOutcome::Done => {}
+                    ScrubCeOutcome::Unavailable => {
+                        self.pramin_copy(vram, self.gr_ctx_vram, main_sz);
+                        self.flush_bus();
+                    }
+                    ScrubCeOutcome::RetirePending => {
+                        // Quarantine only this destination that actually received a submitted copy
+                        // whose CE retirement failed.
+                        self.tsg_gr_ctxs.as_mut_slice()[pos].vram = 0;
+                        return Err(NvStatus(0x65));
+                    }
                 }
             }
             self.tsg_gr_ctxs.as_mut_slice()[pos] = TsgGrCtx {
@@ -2380,26 +2395,34 @@ impl LiveEngine {
                 group_id,
                 vram,
             };
-            return Ok((vram, main_sz));
+            return Ok((vram, mapping_size));
         }
-        let vram = match self.alloc_vram(main_sz, 0x1000) {
+        let vram = match self.alloc_vram(mapping_size, 0x1000) {
             Some(v) => v,
-            None => return Ok((self.gr_ctx_vram, main_sz)),
+            None => return Ok((self.gr_ctx_vram, mapping_size)),
         };
-        match self.scrub_ce_copy(vram, self.gr_ctx_vram, main_sz, runlists) {
-            ScrubCeOutcome::Done => {}
-            ScrubCeOutcome::Unavailable => {
-                self.pramin_copy(vram, self.gr_ctx_vram, main_sz);
-                self.flush_bus();
+        if self.gp107.is_some() {
+            self.pramin_copy(vram, self.gr_ctx_vram, main_sz);
+            if mapping_size > main_sz {
+                self.pramin_zero(vram + main_sz, mapping_size - main_sz);
             }
-            ScrubCeOutcome::RetirePending => return Err(NvStatus(0x65)),
+            self.flush_bus();
+        } else {
+            match self.scrub_ce_copy(vram, self.gr_ctx_vram, main_sz, runlists) {
+                ScrubCeOutcome::Done => {}
+                ScrubCeOutcome::Unavailable => {
+                    self.pramin_copy(vram, self.gr_ctx_vram, main_sz);
+                    self.flush_bus();
+                }
+                ScrubCeOutcome::RetirePending => return Err(NvStatus(0x65)),
+            }
         }
         let _ = self.tsg_gr_ctxs.push(TsgGrCtx {
             active: true,
             group_id,
             vram,
         });
-        Ok((vram, main_sz))
+        Ok((vram, mapping_size))
     }
 
     /// Returns `(va, phys, size)` triples for the 3 global GR circular buffers
