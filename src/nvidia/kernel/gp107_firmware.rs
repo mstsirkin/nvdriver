@@ -157,8 +157,15 @@ const SCRATCH_MAPPED_BYTES: usize = GOLDEN_BUFFER_OFFSET + GOLDEN_BUFFER_BYTES;
 const INSTANCE_BYTES: usize = 6 * PAGE as usize;
 const GRAPHICS_INSTANCE_BYTES: usize = INSTANCE_BYTES + PAGE as usize;
 const MMU_BUFFER_BYTES: usize = 0x20000;
+// The stock GP107 BAR1 USERD pool occupies 512 4 KiB pages across two
+// adjacent lower-directory entries in the VM's 256 MiB aperture.
+const USERD_BAR_VA: u64 = 0x0fdf_0000;
+const USERD_CHANNELS: u32 = 4096;
+const USERD_POOL_BYTES: usize = USERD_CHANNELS as usize * USERD_STRIDE as usize;
+const USERD_INSTANCE_BYTES: usize = INSTANCE_BYTES + PAGE as usize;
 const SCRATCH_BYTES: usize =
-    GRAPHICS_INSTANCE_BYTES + INSTANCE_BYTES + SCRATCH_MAPPED_BYTES + 2 * PAGE as usize + 2 * MMU_BUFFER_BYTES;
+    GRAPHICS_INSTANCE_BYTES + SCRATCH_MAPPED_BYTES + PAGE as usize + USERD_INSTANCE_BYTES
+        + 2 * MMU_BUFFER_BYTES + USERD_POOL_BYTES;
 const BAR1_BLOCK: u32 = 0x1704;
 const BAR_BIND_STATUS: u32 = 0x1710;
 const FIFO_USERD_BAR: u32 = 0x2254;
@@ -813,7 +820,7 @@ impl ScratchChannel {
             }
         }
         let data = instance + GRAPHICS_INSTANCE_BYTES as u64;
-        let runlist_address = data + SCRATCH_MAPPED_BYTES as u64 + PAGE;
+        let runlist_address = data + SCRATCH_MAPPED_BYTES as u64;
         let previous_runlist_base = guard.read(0x2270)?;
         let previous_runlist_block = guard.read(0x2630)?;
         let previous_bar1 = guard.read(BAR1_BLOCK)?;
@@ -850,12 +857,16 @@ impl ScratchChannel {
     }
 
     fn userd_offset(&self) -> u64 {
-        (u64::from(self.chid) * USERD_STRIDE) % PAGE
+        u64::from(self.chid) * USERD_STRIDE
+    }
+
+    fn userd_pool(&self) -> u64 {
+        self.mmu_buffers().1 + MMU_BUFFER_BYTES as u64
     }
 
     #[inline(never)]
     fn stage(&self, aperture: &mut Aperture<'_>) -> Result<(), i32> {
-        let mut memory = ImageBuffer::allocate(SCRATCH_MAPPED_BYTES + 2 * PAGE as usize)?;
+        let mut memory = ImageBuffer::allocate(SCRATCH_MAPPED_BYTES + PAGE as usize)?;
         let mut tables = ImageBuffer::allocate(GRAPHICS_INSTANCE_BYTES)?;
         let context_pointer = (GRAPHICS_VA + CONTEXT_PREFIX as u64) | 4;
         instance_image(
@@ -863,11 +874,10 @@ impl ScratchChannel {
             tables.bytes_mut(),
         )?;
 
-        // The empty GPFIFO precedes the global graphics buffers. USERD and
-        // the runlist use the unmapped physical pages after the whole range.
+        // The GPFIFO precedes the graphics buffers. The runlist and the
+        // FIFO-wide USERD pool use separate physical allocations.
         let gpfifo_va = GRAPHICS_VA + (GOLDEN_BUFFER_OFFSET - GPFIFO_BYTES) as u64;
-        let userd_page = self.runlist_address - PAGE;
-        let userd = userd_page + self.userd_offset();
+        let userd = self.userd_pool() + self.userd_offset();
         let ramfc = tables.bytes_mut();
         // The working GP107 Nouveau channel uses this RAMFC variant with
         // the same signed graphics firmware as the probe.
@@ -882,7 +892,7 @@ impl ScratchChannel {
             ramfc[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
         }
 
-        let list = &mut memory.bytes_mut()[SCRATCH_MAPPED_BYTES + PAGE as usize..];
+        let list = &mut memory.bytes_mut()[SCRATCH_MAPPED_BYTES..];
         use nv_rs_core::gpu::legacy_hal::fifo::{
             encode_gp107_runlist_channel, encode_gp107_runlist_group,
         };
@@ -894,12 +904,14 @@ impl ScratchChannel {
         write_image(aperture, self.data, memory.bytes())?;
         write_image(aperture, self.instance, tables.bytes())?;
         check_image(aperture, self.instance, tables.bytes())?;
-        check_image(aperture, self.runlist_address, &memory.bytes()[SCRATCH_MAPPED_BYTES + PAGE as usize..][..16])?;
+        check_image(aperture, self.runlist_address, &memory.bytes()[SCRATCH_MAPPED_BYTES..][..16])?;
 
         drop(tables);
         let bar_instance = self.runlist_address + PAGE;
-        let mut bar_tables = ImageBuffer::allocate(INSTANCE_BYTES)?;
-        instance_image(bar_instance, userd_page, CODE_VA, PAGE as usize, 0, bar_tables.bytes_mut())?;
+        let mut bar_tables = ImageBuffer::allocate(USERD_INSTANCE_BYTES)?;
+        instance_image(
+            bar_instance, self.userd_pool(), USERD_BAR_VA, USERD_POOL_BYTES, 0, bar_tables.bytes_mut(),
+        )?;
         write_image(aperture, bar_instance, bar_tables.bytes())?;
         check_image(aperture, bar_instance, bar_tables.bytes())?;
 
@@ -908,11 +920,17 @@ impl ScratchChannel {
         write_image(aperture, write, zero.bytes())?;
         write_image(aperture, read, zero.bytes())?;
         check_image(aperture, write, zero.bytes())?;
-        check_image(aperture, read, zero.bytes())
+        check_image(aperture, read, zero.bytes())?;
+        for offset in (0..USERD_POOL_BYTES).step_by(MMU_BUFFER_BYTES) {
+            let address = self.userd_pool() + offset as u64;
+            write_image(aperture, address, zero.bytes())?;
+            check_image(aperture, address, zero.bytes())?;
+        }
+        Ok(())
     }
 
     fn mmu_buffers(&self) -> (u64, u64) {
-        let write = self.runlist_address + PAGE + INSTANCE_BYTES as u64;
+        let write = self.runlist_address + PAGE + USERD_INSTANCE_BYTES as u64;
         (write, write + MMU_BUFFER_BYTES as u64)
     }
 
@@ -1011,17 +1029,24 @@ impl ScratchChannel {
         Self::verify_bar1_word(aperture, GRAPHICS_VA + last_page, 0, self.data + last_page, 0x4c47_00ba)?;
 
         Self::activate_bar1(aperture, self.runlist_address + PAGE)?;
-        // BAR1_USERD_BASE is indexed in 512-byte slots by CHID. Arrange its
-        // base so that the one slot owned here lands inside our mapped page.
-        let userd_array = CODE_VA + self.userd_offset() - u64::from(self.chid) * USERD_STRIDE;
-        let userd_bar = 0x1000_0000 | (userd_array >> 12) as u32;
+        let userd_bar = 0x1000_0000 | (USERD_BAR_VA >> 12) as u32;
         aperture.guard.write(FIFO_USERD_BAR, userd_bar)?;
         if aperture.guard.read(FIFO_USERD_BAR)? != userd_bar {
             return Err(-5);
         }
-        let marker = self.userd_offset() + USERD_STRIDE - 4;
-        let physical = self.runlist_address - PAGE + marker;
-        Self::verify_bar1_word(aperture, CODE_VA, marker, physical, 0x4c47_0069)
+        // Verify the active channel and the first and last slot of the pool.
+        for (offset, note) in [
+            (self.userd_offset(), 0x4c47_0069),
+            (0, 0x4c47_00c1),
+            (u64::from(USERD_CHANNELS - 1) * USERD_STRIDE, 0x4c47_00c2),
+        ] {
+            let marker = offset + USERD_STRIDE - 4;
+            Self::verify_bar1_word(
+                aperture, USERD_BAR_VA + (marker & !(PAGE - 1)), marker % PAGE,
+                self.userd_pool() + marker, note,
+            )?;
+        }
+        Ok(())
     }
 
     fn publish(&self, guard: &mut LockedGpuRegisters) -> Result<(), i32> {
@@ -1315,13 +1340,15 @@ fn submit_context_probe(
 ) -> Result<(), i32> {
     use nv_rs_core::gpu::gr_golden::inst_block_word_vidmem;
     let pci = aperture.guard.pci_token();
-    let status = unsafe { nv_rs_pci_bar1_map(pci, CODE_VA, PAGE) };
+    let userd = channel.userd_offset();
+    let page = USERD_BAR_VA + (userd & !(PAGE - 1));
+    let status = unsafe { nv_rs_pci_bar1_map(pci, page, PAGE) };
     if status != 0 {
         return Err(status);
     }
     let result = (|| {
-        let get_offset = channel.userd_offset() + 0x88;
-        let put_offset = channel.userd_offset() + 0x8c;
+        let get_offset = userd % PAGE + 0x88;
+        let put_offset = userd % PAGE + 0x8c;
         let read_userd = |offset| {
             let mut value = 0;
             let error = unsafe { nv_rs_pci_bar1_read32(pci, offset, &mut value) };
