@@ -790,6 +790,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
             base: 0,
             last: fb_size - (512 << 20) - 1,
         });
+        facts.gp107_framebuffer_bytes = gp107.map(|_| fb_size);
     }
     crate::modeset_ffi::register_live_gpu(gpu_id);
     Ok(())
@@ -812,6 +813,7 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) {
             let node = &mut *node_ptr;
             if let Some(facts) = node.gpus.facts_mut(gpu_id) {
                 facts.video = None;
+                facts.gp107_framebuffer_bytes = None;
             }
         }
     }

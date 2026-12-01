@@ -2472,6 +2472,8 @@ pub struct GpuFacts {
     /// The framebuffer range the physical memory allocator manages, once the memory
     /// manager's heap exists (`rmapi::memory`); `None` leaves video memory unavailable.
     pub video: Option<VideoRegion>,
+    /// Detected framebuffer capacity for the GP107 RM memory queries.
+    pub gp107_framebuffer_bytes: Option<u64>,
     /// PCI BAR bases and sizes from probe (`0x20801803`).
     pub bars: Option<PciBars>,
     /// GV100 GPC/TPC floorsweeping masks read at attach (`0x2080122a`, `0x2080122b`, `0x20803801`).
@@ -2653,6 +2655,7 @@ impl GpuFacts {
             swept: false,
             ce: CeState::NotLoaded,
             video: None,
+            gp107_framebuffer_bytes: None,
             bars: None,
             gr_fs: None,
             ecc_enabled: false,
@@ -3052,6 +3055,39 @@ pub fn fb_info_v2(bars: &PciBars, allocated_vram_bytes: u64, params: &mut [u8]) 
             _ => return status::INVALID_ARGUMENT,
         };
         put(params, 8 + 8 * i, val);
+    }
+    status::OK
+}
+
+fn gp107_fb_info_v2(gpu: &GpuFacts, allocated: u64, params: &mut [u8]) -> NvStatus {
+    let Some(bytes) = gpu.gp107_framebuffer_bytes else {
+        return status::NOT_SUPPORTED;
+    };
+    let Some(region) = gpu.video else {
+        return status::NOT_SUPPORTED;
+    };
+    let count = get(params, 0) as usize;
+    if count == 0 || count > 128 {
+        return status::INVALID_ARGUMENT;
+    }
+    let heap = region.last - region.base + 1;
+    for i in 0..count {
+        let value = match get(params, 4 + 8 * i) {
+            0x8 => (bytes >> 10) as u32,
+            0x9 => (heap >> 10) as u32,
+            0x16 => (heap.saturating_sub(allocated) >> 10) as u32,
+            0xb => 128, // framebuffer interface width in bits
+            0xd => 8,   // GDDR5
+            0x10 | 0x17 | 0x18 => 0,
+            0x19 => 2,
+            0x1a => 3,
+            0x1b => 0x10_0000,
+            0x22 => 4,
+            0x23 => 8,
+            0x3b => u32::MAX,
+            _ => return status::INVALID_ARGUMENT,
+        };
+        put(params, 8 + 8 * i, value);
     }
     status::OK
 }
@@ -5213,6 +5249,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     return status::OK;
                 }
                 CMD_ARCH_INFO => return arch_info(gpu, params),
+                CMD_FB_INFO_V2 => {
+                    return gp107_fb_info_v2(
+                        gpu,
+                        self.classes.memory.video_allocated_bytes(entry.gpu_id),
+                        params,
+                    );
+                }
                 _ => {}
             }
         }
