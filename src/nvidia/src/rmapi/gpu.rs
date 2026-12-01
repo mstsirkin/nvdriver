@@ -3881,12 +3881,12 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         else {
             return status::INVALID_OBJECT_PARENT;
         };
-        if !self
-            .gpus
-            .facts_mut(device.gpu_id)
-            .is_some_and(|facts| facts.is_gv100())
+        if !self.engine.is_gp107(device.gpu_id)
+            && !self
+                .gpus
+                .facts_mut(device.gpu_id)
+                .is_some_and(|facts| facts.is_gv100())
         {
-            // The format constants of `vaspace` are a GV100's.
             return status::NOT_SUPPORTED;
         }
         let default = (device.va_mode != 2 && device.va_plain).then_some(VaSpace::DEVICE_DEFAULT);
