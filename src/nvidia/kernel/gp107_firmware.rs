@@ -144,10 +144,11 @@ const PRAMIN: u32 = 0x70_0000;
 const WPR_INDEX: u32 = 0x10_0cd4;
 const PAGE: u64 = 0x1000;
 const CODE_VA: u64 = 0x10000;
-const CONTEXT_PATCH_VA: u64 = CODE_VA + PAGE;
+const GRAPHICS_VA: u64 = 0x400000;
 const CONTEXT_PREFIX: usize = 0x80000;
 const CONTEXT_LIMIT: usize = 0x100000;
-const SCRATCH_MAPPED_BYTES: usize = CONTEXT_PREFIX + CONTEXT_LIMIT + PAGE as usize;
+const GPFIFO_BYTES: usize = 2 * PAGE as usize;
+const SCRATCH_MAPPED_BYTES: usize = CONTEXT_PREFIX + CONTEXT_LIMIT + GPFIFO_BYTES;
 const INSTANCE_BYTES: usize = 6 * PAGE as usize;
 const MMU_BUFFER_BYTES: usize = 0x20000;
 const SCRATCH_BYTES: usize =
@@ -399,11 +400,15 @@ fn stage_falcon_bootloader(
 /// intermediate directories and 4 KiB PTE table occupy six contiguous pages.
 /// The firmware and temporary context each get their own low-VA address space.
 fn instance_image(
-    instance: u64, data: u64, bytes: usize, engine_pointer: u64, image: &mut [u8],
+    instance: u64, data: u64, virtual_base: u64, bytes: usize, engine_pointer: u64,
+    image: &mut [u8],
 ) -> Result<(), i32> {
-    const LAST_MAPPED_BYTE: usize = 0x200000 - CODE_VA as usize;
-    if image.len() != INSTANCE_BYTES || (instance | data) & (PAGE - 1) != 0
-        || bytes == 0 || bytes > LAST_MAPPED_BYTE
+    const REGION: u64 = 0x200000;
+    let offset = virtual_base % REGION;
+    if image.len() != INSTANCE_BYTES
+        || (instance | data | virtual_base) & (PAGE - 1) != 0
+        || virtual_base >= 0x20000000
+        || bytes == 0 || bytes as u64 > REGION - offset
     {
         return Err(-22);
     }
@@ -415,13 +420,13 @@ fn instance_image(
     store(image, 0x208, (1u64 << 49) - 1);
     store(image, 0x210, engine_pointer);
     for page in 1..=4 {
-        let entry = if page == 4 { 8 } else { 0 };
+        let entry = if page == 4 { (virtual_base / REGION) * 16 + 8 } else { 0 };
         let next = instance + (page + 1) * PAGE;
-        store(image, (page * PAGE) as usize + entry, (next >> 4) | 2);
+        store(image, (page * PAGE + entry) as usize, (next >> 4) | 2);
     }
     for page in 0..bytes.div_ceil(PAGE as usize) {
         let address = data + page as u64 * PAGE;
-        let index = (CODE_VA / PAGE) as usize + page;
+        let index = (offset / PAGE) as usize + page;
         store(image, (5 * PAGE) as usize + index * 8, (address >> 4) | 1);
     }
     Ok(())
@@ -463,7 +468,7 @@ impl PreparedFirmware {
         }
         avoid_protected(guard, shadow, end)?;
         let mut page_tables = ImageBuffer::allocate(INSTANCE_BYTES)?;
-        instance_image(instance, code, self.load.size, 0, page_tables.bytes_mut())?;
+        instance_image(instance, code, CODE_VA, self.load.size, 0, page_tables.bytes_mut())?;
         verify_image(guard, shadow, self.shadow.bytes(), None)?;
         verify_image(guard, code, self.load.bytes(), None)?;
         let acr = AcrFirmware::parse(self.load_ucode.bytes(), self.load_boot.bytes())
@@ -587,10 +592,6 @@ fn verify_graphics_falcons(guard: &mut LockedGpuRegisters) -> Result<usize, i32>
         let value = guard.read(mailbox)?;
         if value & 1 != 0 {
             note(0x4c47_0046, value);
-            use nv_rs_core::gpu::gr_fecs_start::{
-                FECS_HOST_INTERRUPT_ENABLE, FECS_HOST_INTERRUPT_VALUE,
-            };
-            guard.write(FECS_HOST_INTERRUPT_ENABLE, FECS_HOST_INTERRUPT_VALUE)?;
             return verify_context_sizes(guard);
         }
         unsafe { nv_rs_os_schedule_tick() };
@@ -638,26 +639,23 @@ fn verify_context_sizes(guard: &mut LockedGpuRegisters) -> Result<usize, i32> {
 // Submit a FECS method against an isolated instance and require a method-specific
 // acknowledgement. The GP107 firmware reports bind and save with different masks.
 fn context_method(
-    guard: &mut LockedGpuRegisters, method: u32, instance_word: u32, clear: u32,
-    done: u32, failed: u32,
+    guard: &mut LockedGpuRegisters, method: u32, instance_word: u32, done: u32, failed: u32,
 ) -> Result<(), i32> {
-    use nv_rs_core::gpu::gr_golden::{
-        FECS_MAILBOX0, FECS_MAILBOX0_CLEAR, FECS_METHOD_DATA, FECS_METHOD_PUSH,
-    };
+    use nv_rs_core::gpu::gr_golden::{FECS_MAILBOX0, FECS_METHOD_DATA, FECS_METHOD_PUSH};
 
-    guard.write(FECS_MAILBOX0_CLEAR, clear)?;
+    masked_write(guard, FECS_MAILBOX0, done | failed, 0)?;
     guard.write(FECS_METHOD_DATA, instance_word)?;
     guard.write(FECS_METHOD_PUSH, method)?;
     let mut clock = crate::clock::LinuxClock;
     let start = clock.monotonic_ns();
     loop {
         let reply = guard.read(FECS_MAILBOX0)?;
-        if reply == done || reply == failed || clock.monotonic_ns().wrapping_sub(start) >= 2_000_000_000 {
+        if reply & (done | failed) != 0 || clock.monotonic_ns().wrapping_sub(start) >= 2_000_000_000 {
             unsafe { nv_rs_bringup_note(guard.pci_token(), 0x4c47_0050 | method, reply) };
-            if reply == failed {
+            if reply & failed != 0 {
                 return Err(-5);
             }
-            return if reply == done { Ok(()) } else { Err(-110) };
+            return if reply & done != 0 { Ok(()) } else { Err(-110) };
         }
         unsafe { nv_rs_os_schedule_tick() };
     }
@@ -764,37 +762,27 @@ impl ScratchChannel {
     fn stage(&self, aperture: &mut Aperture<'_>) -> Result<(), i32> {
         let mut memory = ImageBuffer::allocate(SCRATCH_MAPPED_BYTES + 2 * PAGE as usize)?;
         let mut tables = ImageBuffer::allocate(INSTANCE_BYTES)?;
-        let context_pointer = (CODE_VA + CONTEXT_PREFIX as u64) | 4;
+        let context_pointer = (GRAPHICS_VA + CONTEXT_PREFIX as u64) | 4;
         instance_image(
-            self.instance, self.data, SCRATCH_MAPPED_BYTES, context_pointer, tables.bytes_mut(),
+            self.instance, self.data, GRAPHICS_VA, SCRATCH_MAPPED_BYTES, context_pointer,
+            tables.bytes_mut(),
         )?;
 
-        // The running NVIDIA GP107 driver maps the GR context with the
-        // privileged bit on its 4 KiB leaf PTE. Scope this to our context
-        // and patch buffers. BAR1 USERD and the empty GPFIFO use ordinary PTEs.
-        let ptes = &mut tables.bytes_mut()[5 * PAGE as usize..];
-        let privilege = nv_rs_core::uvm::mmu_v2::PTE_PRIVILEGE_TRUE as u8;
-        let leaves = (CODE_VA as usize + CONTEXT_PREFIX) / PAGE as usize
-            ..(CODE_VA as usize + CONTEXT_PREFIX + CONTEXT_LIMIT) / PAGE as usize;
-        for index in leaves {
-            ptes[index * 8] |= privilege;
-        }
-        ptes[(CONTEXT_PATCH_VA / PAGE) as usize * 8] |= privilege;
-
-        // The last mapped page contains an empty GPFIFO. The following
+        // The last two mapped pages contain an empty GPFIFO. The following
         // unmapped physical pages hold USERD and the two runlist entries.
-        let gpfifo_va = CODE_VA + (SCRATCH_MAPPED_BYTES as u64 - PAGE);
+        let gpfifo_va = GRAPHICS_VA + (SCRATCH_MAPPED_BYTES - GPFIFO_BYTES) as u64;
         let userd_page = self.runlist_address - PAGE;
         let userd = userd_page + self.userd_offset();
         let ramfc = tables.bytes_mut();
-        // Captured at the stock FECS bind call. VA and CHID are filled
-        // from the scratch owner rather than copied from that channel.
+        // The working GP107 Nouveau channel uses this RAMFC variant with
+        // the same signed graphics firmware as the probe.
         for (offset, value) in [
             (0x08, userd as u32), (0x0c, (userd >> 32) as u32), (0x10, 0xface),
-            (0x30, 0x7fff_f902), (0x48, gpfifo_va as u32),
-            (0x4c, ((gpfifo_va >> 32) as u32) | (2 << 16)),
+            (0x30, 0xffff_f902), (0x48, gpfifo_va as u32),
+            (0x4c, ((gpfifo_va >> 32) as u32) | (10 << 16)),
             (0x84, 0x2040_0000), (0x94, 0x3000_0001), (0x9c, 0x100),
-            (0xe4, 0x20), (0xe8, self.chid), (0xf4, 0x100), (0xf8, 0x1000_3080),
+            (0xac, 0x1f), (0xb8, 0xf800_0000), (0xe8, self.chid),
+            (0xf8, 0x1000_3080), (0xfc, 0x1000_0010),
         ] {
             ramfc[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
         }
@@ -812,7 +800,7 @@ impl ScratchChannel {
         drop(tables);
         let bar_instance = self.runlist_address + PAGE;
         let mut bar_tables = ImageBuffer::allocate(INSTANCE_BYTES)?;
-        instance_image(bar_instance, userd_page, PAGE as usize, 0, bar_tables.bytes_mut())?;
+        instance_image(bar_instance, userd_page, CODE_VA, PAGE as usize, 0, bar_tables.bytes_mut())?;
         write_image(aperture, bar_instance, bar_tables.bytes())?;
         check_image(aperture, bar_instance, bar_tables.bytes())?;
 
@@ -1082,48 +1070,33 @@ fn verify_context_transfer(
     use nv_rs_core::gpu::gr_golden::{
         inst_block_word_vidmem, FECS_METHOD_BIND, FECS_METHOD_GOLDEN_SAVE,
     };
-    use nv_rs_core::gpu::gr_fecs_start::{
-        FECS_HOST_INTERRUPT_ENABLE, FECS_HOST_INTERRUPT_VALUE,
-    };
+    use nv_rs_core::gpu::gr_fecs_start::FECS_HOST_INTERRUPT_ENABLE;
     if !(0x1000..=CONTEXT_LIMIT).contains(&main_bytes) || main_bytes & 3 != 0 {
         return Err(-22);
     }
 
     let pci = aperture.guard.pci_token();
     unsafe { nv_rs_bringup_note(pci, 0x4c47_0051, main_bytes as u32) };
-    let image = channel.data + CONTEXT_PREFIX as u64;
-    let gpcs = aperture.guard.read(0x409604)? & 0x1f;
-    // Stock's size field comes from the FECS 0x10 reply. The patch count
-    // starts at zero and ZCULL is disabled for this scratch context.
-    for (offset, value) in [
-        (0x04, main_bytes as u32), (0x08, gpcs),
-        (0x14, CONTEXT_PATCH_VA as u32), (0x18, (CONTEXT_PATCH_VA >> 32) as u32),
-        (0x1c, 1),
-    ] {
-        aperture.write(image + offset, value)?;
-        if aperture.read(image + offset)? != value {
-            return Err(-5);
-        }
-    }
     aperture.guard.write(0x70000, 1)?;
     wait_register(aperture.guard, 0x70000, |value| value & 2 == 0)?;
-    unsafe { nv_rs_bringup_note(pci, 0x4c47_006f, gpcs) };
+    unsafe { nv_rs_bringup_note(pci, 0x4c47_006f, (GRAPHICS_VA + CONTEXT_PREFIX as u64) as u32) };
     reset_context_switch(aperture.guard)?;
     aperture.guard.write(0x40802c, 1)?;
     unsafe { nv_rs_bringup_note(pci, 0x4c47_0052, 1) };
     let interrupt = aperture.guard.read(FECS_HOST_INTERRUPT_ENABLE)?;
     unsafe { nv_rs_bringup_note(pci, 0x4c47_006e, interrupt) };
-    if interrupt != FECS_HOST_INTERRUPT_VALUE {
+    let instance_word = inst_block_word_vidmem(channel.instance);
+    context_method(aperture.guard, FECS_METHOD_BIND, instance_word, 0x10, 0x20)?;
+    aperture.write(channel.data + 0x1c, 1)?;
+    if aperture.read(channel.data + 0x1c)? != 1 {
         return Err(-5);
     }
-    let instance_word = inst_block_word_vidmem(channel.instance);
-    context_method(aperture.guard, FECS_METHOD_BIND, instance_word, 0x30, 0x10, 0x21)?;
-    context_method(aperture.guard, FECS_METHOD_GOLDEN_SAVE, instance_word, 3, 1, 2)?;
+    context_method(aperture.guard, FECS_METHOD_GOLDEN_SAVE, instance_word, 1, 2)?;
     masked_write(aperture.guard, FECS + 0xb00, 0x8000_0000, 0)?;
 
     let mut changed = 0;
-    // The probe seeded only the header. Require FECS to write beyond it.
-    for offset in (0x20..main_bytes).step_by(4) {
+    let image = channel.data + CONTEXT_PREFIX as u64;
+    for offset in (0..main_bytes).step_by(4) {
         if aperture.read(image + offset as u64)? != 0 {
             changed += 1;
         }
@@ -1184,7 +1157,7 @@ impl PreparedFirmware {
         let mut unload_image = ImageBuffer::allocate(unload.image_size())?;
         unload.prepare_unload(pmu_debug, unload_image.bytes_mut()).map_err(|_| -22)?;
         let mut page_tables = ImageBuffer::allocate(INSTANCE_BYTES)?;
-        instance_image(instance, code, self.load.size, 0, page_tables.bytes_mut())?;
+        instance_image(instance, code, CODE_VA, self.load.size, 0, page_tables.bytes_mut())?;
         let mut original = ImageBuffer::allocate((end - shadow) as usize)?;
         let mut aperture = Aperture::open(guard)?;
         let saved = read_snapshot(&mut aperture, shadow, original.bytes_mut());
