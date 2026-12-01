@@ -3238,7 +3238,11 @@ impl Engine for LiveEngine {
 
     fn engine_runlist(&mut self, _gpu: u32, engine: u32) -> Option<u32> {
         if let Some(resources) = &self.gp107 {
-            return (engine == 1).then_some(resources.graphics_runlist);
+            return if engine == 1 {
+                Some(resources.graphics_runlist)
+            } else {
+                resources.copy_runlist(engine)
+            };
         }
         // GV100 PTOP device-info table (BAR0 0x22700, verified on physical 0000:b3:00.0):
         // - Runlist 0: GR0 (0x01), CE0 (0x09), CE1 (0x0a)

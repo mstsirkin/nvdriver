@@ -797,6 +797,7 @@ struct ScratchChannel {
     chid: u32,
     userd_bar_va: u64,
     runlist: u32,
+    copy_runlists: [u8; 4],
     runlist_address: u64,
     previous_runlist_base: u32,
     previous_runlist_block: u32,
@@ -807,7 +808,7 @@ struct ScratchChannel {
 
 impl ScratchChannel {
     fn locate(guard: &mut LockedGpuRegisters, instance: u64) -> Result<Self, i32> {
-        let (runlist, runlists) = gr_runlists(guard)?;
+        let (runlist, runlists, copy_runlists) = gr_runlists(guard)?;
         let mut aperture_bytes = 0;
         let status = unsafe { nv_rs_pci_bar1_bytes(guard.pci_token(), &mut aperture_bytes) };
         if status != 0 {
@@ -861,7 +862,8 @@ impl ScratchChannel {
             }
         }
         Ok(Self {
-            instance, data, chid: chid.ok_or(-16)?, userd_bar_va, runlist, runlist_address,
+            instance, data, chid: chid.ok_or(-16)?, userd_bar_va, runlist, copy_runlists,
+            runlist_address,
             previous_runlist_base, previous_runlist_block, previous_bar1, previous_userd_bar,
             previous_mmu,
         })
@@ -1166,16 +1168,19 @@ impl ScratchChannel {
 }
 
 /// Parse the GP107 TOP engine records the same way as Nouveau's gk104 TOP
-/// reader, selecting the runlist associated with GR engine type zero.
-fn gr_runlists(guard: &mut LockedGpuRegisters) -> Result<(u32, u32), i32> {
+/// reader. The copy engine's DATA instance selects its logical index.
+fn gr_runlists(guard: &mut LockedGpuRegisters) -> Result<(u32, u32, [u8; 4]), i32> {
     let mut runlist = None;
     let mut engine = None;
+    let mut instance = 0;
     let mut graphics = None;
     let mut runlists = 0;
+    let mut copies = [u8::MAX; 4];
     for index in 0..64 {
         let entry = guard.read(0x22700 + index * 4)?;
         match entry & 3 {
             0 => continue,
+            1 => instance = ((entry >> 26) & 15) as usize,
             2 if entry & 0x10 != 0 => runlist = Some((entry >> 21) & 15),
             3 => engine = Some((entry >> 2) & 0x1fff_ffff),
             _ => (),
@@ -1185,13 +1190,16 @@ fn gr_runlists(guard: &mut LockedGpuRegisters) -> Result<(u32, u32), i32> {
                 runlists |= 1 << id;
                 if engine == Some(0) {
                     graphics = Some(id);
+                } else if engine == Some(0x13) && instance < copies.len() {
+                    copies[instance] = id as u8;
                 }
             }
             runlist = None;
             engine = None;
+            instance = 0;
         }
     }
-    Ok((graphics.ok_or(-19)?, runlists))
+    Ok((graphics.ok_or(-19)?, runlists, copies))
 }
 
 /// GP107 uses the gf100 FECS reset sequence under the GR front-end power
@@ -1425,6 +1433,7 @@ impl PreparedFirmware {
                 userd_pool: channel.userd_pool(),
                 userd_bar_va: channel.userd_bar_va,
                 graphics_runlist: channel.runlist,
+                copy_runlists: channel.copy_runlists,
             })
         })
     }
@@ -1578,9 +1587,16 @@ pub(crate) struct Gp107RuntimeResources {
     userd_pool: u64,
     userd_bar_va: u64,
     pub(crate) graphics_runlist: u32,
+    copy_runlists: [u8; 4],
 }
 
 impl Gp107RuntimeResources {
+    pub(crate) fn copy_runlist(&self, engine: u32) -> Option<u32> {
+        let index = engine.checked_sub(nv_rs_core::rmapi::channel::ENGINE_COPY0)?;
+        let runlist = *self.copy_runlists.get(index as usize)?;
+        (runlist < 16).then_some(u32::from(runlist))
+    }
+
     pub(crate) fn userd_slot(&self, chid: u32) -> Option<u64> {
         (chid < USERD_CHANNELS).then(|| self.userd_pool + u64::from(chid) * USERD_STRIDE)
     }
