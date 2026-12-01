@@ -1464,106 +1464,136 @@ fn run_acr_transaction(
     acr: &AcrFirmware<'_>, unload: &AcrFirmware<'_>, unload_image: &ImageBuffer,
     original: &ImageBuffer, before: [(u64, u64); 2], sec2_mask: u32, sec2_pmc: u32, graphics: Option<&NonContextInit>, scratch: Option<u64>,
 ) -> Result<(), i32> {
+    let mut state = AcrState::default();
+    let tested = start_acr_transaction(
+        aperture, shadow, code, instance, wpr_image, firmware, page_tables,
+        acr, unload, sec2_mask, graphics, scratch, &mut state,
+    );
+    restore_acr_transaction(
+        aperture, shadow, code, instance, unload, unload_image, original,
+        before, sec2_mask, sec2_pmc, scratch.is_some(), state,
+    ).and(tested)
+}
+
+#[derive(Default)]
+struct AcrState {
+    started: bool,
+    touched_sec2: bool,
+    graphics_state: Option<(u32, u32)>,
+    channel: Option<ScratchChannel>,
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn start_acr_transaction(
+    aperture: &mut Aperture<'_>, shadow: u64, code: u64, instance: u64,
+    wpr_image: &ImageBuffer, firmware: &ImageBuffer, page_tables: &ImageBuffer,
+    acr: &AcrFirmware<'_>, unload: &AcrFirmware<'_>, sec2_mask: u32,
+    graphics: Option<&NonContextInit>, scratch: Option<u64>, state: &mut AcrState,
+) -> Result<(), i32> {
     let pci = aperture.guard.pci_token();
-    let mut started = false;
-    let mut touched_sec2 = false;
-    let mut graphics_state = None;
-    let mut channel = None;
-    let tested = (|| {
-        for (address, image) in [
-            (shadow, wpr_image.bytes()), (code, firmware.bytes()), (instance, page_tables.bytes()),
-        ] {
-            write_image(aperture, address, image)?;
-            check_image(aperture, address, image)?;
-        }
+    for (address, image) in [
+        (shadow, wpr_image.bytes()), (code, firmware.bytes()), (instance, page_tables.bytes()),
+    ] {
+        write_image(aperture, address, image)?;
+        check_image(aperture, address, image)?;
+    }
 
-        // Establish that the signed recovery path can bind and stage before
-        // allowing SEC2 to change protection state.
-        let pmu = (|| {
-            reset_falcon(aperture.guard, PMU)?;
-            bind_pmu_instance(aperture.guard, instance)?;
-            stage_falcon_bootloader(aperture.guard, PMU, unload)
-        })();
-        reset_falcon(aperture.guard, PMU).and(pmu)?;
-        unsafe { nv_rs_bringup_note(pci, 0x4c47_0031, 1) };
+    // Establish that the signed recovery path can bind and stage before
+    // allowing SEC2 to change protection state.
+    let pmu = (|| {
+        reset_falcon(aperture.guard, PMU)?;
+        bind_pmu_instance(aperture.guard, instance)?;
+        stage_falcon_bootloader(aperture.guard, PMU, unload)
+    })();
+    reset_falcon(aperture.guard, PMU).and(pmu)?;
+    unsafe { nv_rs_bringup_note(pci, 0x4c47_0031, 1) };
 
-        touched_sec2 = true;
-        masked_write(aperture.guard, PMC_ENABLE, sec2_mask, sec2_mask)?;
+    state.touched_sec2 = true;
+    masked_write(aperture.guard, PMC_ENABLE, sec2_mask, sec2_mask)?;
+    let _ = aperture.guard.read(PMC_ENABLE)?;
+    reset_falcon(aperture.guard, SEC2)?;
+    bind_falcon_instance(aperture.guard, instance)?;
+    stage_falcon_bootloader(aperture.guard, SEC2, acr)?;
+    state.started = true;
+    run_falcon_bootloader(aperture.guard, SEC2, acr.boot_address, 0)?;
+
+    let [(lo, hi), _] = wpr_bounds(aperture.guard)?;
+    let expected = shadow + u64::from(REGION_BYTES);
+    if lo != expected || hi + 0x20000 != code {
+        return Err(-5);
+    }
+    unsafe { nv_rs_bringup_note(pci, 0x4c47_0034, (lo >> 16) as u32) };
+    if let Some(non_context) = graphics {
+        let mask = engine_pmc_mask(aperture.guard, 0)?;
+        state.graphics_state = Some((mask, aperture.guard.read(PMC_ENABLE)?));
+        masked_write(aperture.guard, PMC_ENABLE, mask, 0)?;
         let _ = aperture.guard.read(PMC_ENABLE)?;
-        reset_falcon(aperture.guard, SEC2)?;
-        bind_falcon_instance(aperture.guard, instance)?;
-        stage_falcon_bootloader(aperture.guard, SEC2, acr)?;
-        started = true;
-        run_falcon_bootloader(aperture.guard, SEC2, acr.boot_address, 0)?;
-
-        let [(lo, hi), _] = wpr_bounds(aperture.guard)?;
-        let expected = shadow + u64::from(REGION_BYTES);
-        if lo != expected || hi + 0x20000 != code {
-            return Err(-5);
+        masked_write(aperture.guard, PMC_ENABLE, mask, mask)?;
+        let _ = aperture.guard.read(PMC_ENABLE)?;
+        if let Some(context_instance) = scratch {
+            let prepared = ScratchChannel::locate(aperture.guard, context_instance)?;
+            prepared.stage(aperture)?;
+            state.channel = Some(prepared);
+            let prepared = state.channel.as_ref().ok_or(-5)?;
+            prepared.configure_mmu(aperture.guard)?;
+            prepared.bind_userd_bar(aperture)?;
+            prepared.publish(aperture.guard)?;
         }
-        unsafe { nv_rs_bringup_note(pci, 0x4c47_0034, (lo >> 16) as u32) };
-        if let Some(non_context) = graphics {
-            let mask = engine_pmc_mask(aperture.guard, 0)?;
-            graphics_state = Some((mask, aperture.guard.read(PMC_ENABLE)?));
-            masked_write(aperture.guard, PMC_ENABLE, mask, 0)?;
-            let _ = aperture.guard.read(PMC_ENABLE)?;
-            masked_write(aperture.guard, PMC_ENABLE, mask, mask)?;
-            let _ = aperture.guard.read(PMC_ENABLE)?;
-            if let Some(context_instance) = scratch {
-                let prepared = ScratchChannel::locate(aperture.guard, context_instance)?;
-                prepared.stage(aperture)?;
-                channel = Some(prepared);
-                let prepared = channel.as_ref().ok_or(-5)?;
-                prepared.configure_mmu(aperture.guard)?;
-                prepared.bind_userd_bar(aperture)?;
-                prepared.publish(aperture.guard)?;
-            }
-            non_context.initialize(aperture.guard)?;
-            let main_bytes = verify_graphics_falcons(aperture.guard)?;
-            if let Some(prepared) = channel.as_ref() {
-                let result = verify_context_transfer(aperture, prepared, main_bytes, non_context);
-                if let Err(error) = result {
-                    unsafe { nv_rs_bringup_note(pci, 0x4c47_005b, error as u32) };
-                    for (code, register) in [
-                        (0x4c47_005c, FECS + 0x100),
-                        (0x4c47_005d, FECS + 0xb00),
-                        (0x4c47_005e, 0x40060c),
-                        (0x4c47_00a0, 0x100e60),
-                        (0x4c47_00a1, 0x259c),
-                        (0x4c47_00a2, 0x400100),
-                        (0x4c47_00a3, 0x400108),
-                        (0x4c47_00a4, 0x400138),
-                        (0x4c47_00a5, GPCCS + 0x800),
-                        (0x4c47_00a6, 0x2640),
-                        (0x4c47_00a7, FECS + 0xa04),
-                        (0x4c47_00a8, FECS + 0xa0c),
-                        (0x4c47_00a9, FECS + 0xa10),
-                        (0x4c47_00aa, FECS + 0xa1c),
-                    ] {
-                        if let Ok(value) = aperture.guard.read(register) {
-                            unsafe { nv_rs_bringup_note(pci, code, value) };
-                        }
+        non_context.initialize(aperture.guard)?;
+        let main_bytes = verify_graphics_falcons(aperture.guard)?;
+        if let Some(prepared) = state.channel.as_ref() {
+            let result = verify_context_transfer(aperture, prepared, main_bytes, non_context);
+            if let Err(error) = result {
+                unsafe { nv_rs_bringup_note(pci, 0x4c47_005b, error as u32) };
+                for (code, register) in [
+                    (0x4c47_005c, FECS + 0x100),
+                    (0x4c47_005d, FECS + 0xb00),
+                    (0x4c47_005e, 0x40060c),
+                    (0x4c47_00a0, 0x100e60),
+                    (0x4c47_00a1, 0x259c),
+                    (0x4c47_00a2, 0x400100),
+                    (0x4c47_00a3, 0x400108),
+                    (0x4c47_00a4, 0x400138),
+                    (0x4c47_00a5, GPCCS + 0x800),
+                    (0x4c47_00a6, 0x2640),
+                    (0x4c47_00a7, FECS + 0xa04),
+                    (0x4c47_00a8, FECS + 0xa0c),
+                    (0x4c47_00a9, FECS + 0xa10),
+                    (0x4c47_00aa, FECS + 0xa1c),
+                ] {
+                    if let Ok(value) = aperture.guard.read(register) {
+                        unsafe { nv_rs_bringup_note(pci, code, value) };
                     }
                 }
-                result?;
             }
+            result?;
         }
-        Ok(())
-    })();
+    }
+    Ok(())
+}
 
-    let sec2_reset = if touched_sec2 {
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn restore_acr_transaction(
+    aperture: &mut Aperture<'_>, shadow: u64, code: u64, instance: u64,
+    unload: &AcrFirmware<'_>, unload_image: &ImageBuffer, original: &ImageBuffer,
+    before: [(u64, u64); 2], sec2_mask: u32, sec2_pmc: u32, scratch: bool, state: AcrState,
+) -> Result<(), i32> {
+    let pci = aperture.guard.pci_token();
+    let sec2_reset = if state.touched_sec2 {
         let reset = reset_falcon(aperture.guard, SEC2);
         let clocks = masked_write(aperture.guard, PMC_ENABLE, sec2_mask, sec2_pmc);
         reset.and(clocks)
     } else {
         Ok(())
     };
-    let stop_channel = if let Some(prepared) = channel.as_ref() {
+    let stop_channel = if let Some(prepared) = state.channel.as_ref() {
         prepared.stop(aperture.guard)
     } else {
         Ok(())
     };
-    let stop_graphics = if let Some((mask, _)) = graphics_state {
+    let stop_graphics = if let Some((mask, _)) = state.graphics_state {
         let stop = masked_write(aperture.guard, PMC_ENABLE, mask, 0);
         let flush = aperture.guard.read(PMC_ENABLE).map(|_| ());
         stop.and(flush)
@@ -1571,12 +1601,12 @@ fn run_acr_transaction(
         Ok(())
     };
     let restore_mmu = stop_graphics.and_then(|()| {
-        if let Some(prepared) = channel.as_ref() {
+        if let Some(prepared) = state.channel.as_ref() {
             prepared.restore_mmu(aperture.guard)?;
         }
         Ok(())
     });
-    let unload_result = if started {
+    let unload_result = if state.started {
         unload_protection(aperture, code, instance, unload, unload_image.bytes())
     } else {
         Ok(())
@@ -1596,15 +1626,15 @@ fn run_acr_transaction(
         unload_result?;
         write_image(aperture, shadow, original.bytes())?;
         check_image(aperture, shadow, original.bytes())?;
-        if scratch.is_some() {
+        if scratch {
             unsafe { nv_rs_bringup_note(pci, 0x4c47_006b, 1) };
         }
         Ok(())
     })();
-    let graphics_clocks = if let Some((mask, saved)) = graphics_state {
+    let graphics_clocks = if let Some((mask, saved)) = state.graphics_state {
         masked_write(aperture.guard, PMC_ENABLE, mask, saved)
     } else {
         Ok(())
     };
-    restored.and(graphics_clocks).and(tested)
+    restored.and(graphics_clocks)
 }
