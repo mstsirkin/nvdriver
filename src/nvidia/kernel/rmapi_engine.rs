@@ -1817,6 +1817,7 @@ impl LiveEngine {
         pci: *mut c_void,
         profile: &'static LegacyChipProfile,
         main_ctx_size: u64,
+        fb_size: u64,
     ) {
         self.gpu_id = gpu_id;
         self.pci = pci;
@@ -1826,8 +1827,8 @@ impl LiveEngine {
             EngineArchMode::Pascal(profile.id)
         };
         self.num_channels = profile.max_channels;
-        self.vram_cursor = 0x3_fd00_0000;
-        self.vram_floor = 0x3_e000_0000;
+        self.vram_cursor = fb_size - (48 << 20);
+        self.vram_floor = fb_size - (512 << 20);
         self.reset_mig_and_pmu_defaults(true);
         self.used_runlists = 0;
         self.tracked_tsgs.clear_and_free();
@@ -2927,6 +2928,7 @@ impl LiveEnginePool {
         pci: *mut c_void,
         profile: &'static LegacyChipProfile,
         main_ctx_size: u64,
+        fb_size: u64,
     ) {
         let slot = self
             .engines
@@ -2934,7 +2936,7 @@ impl LiveEnginePool {
             .position(|e| e.active && e.gpu_id == gpu_id)
             .or_else(|| self.engines.iter().position(|e| !e.active));
         if let Some(idx) = slot {
-            self.engines[idx].activate_legacy(gpu_id, pci, profile, main_ctx_size);
+            self.engines[idx].activate_legacy(gpu_id, pci, profile, main_ctx_size, fb_size);
         }
     }
 

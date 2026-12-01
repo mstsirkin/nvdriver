@@ -748,6 +748,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
     pci: *mut core::ffi::c_void,
     profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
     main_ctx_size: u64,
+    fb_size: u64,
 ) {
     extern "C" {
         fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
@@ -764,10 +765,10 @@ pub(crate) unsafe fn activate_legacy_runtime(
     if let Some(facts) = node.gpus.facts_mut(gpu_id) {
         facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion {
             base: 0,
-            last: 0x3_dfff_ffff,
+            last: fb_size - (512 << 20) - 1,
         });
     }
-    (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).activate_legacy(gpu_id, pci, profile, main_ctx_size);
+    (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).activate_legacy(gpu_id, pci, profile, main_ctx_size, fb_size);
     crate::modeset_ffi::register_live_gpu(gpu_id);
 }
 

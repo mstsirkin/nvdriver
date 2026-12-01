@@ -30,6 +30,8 @@ extern "C" {
     fn nv_rs_bringup_level() -> u32;
     fn nv_rs_bringup_bar1() -> bool;
     fn nv_rs_runtime_engines() -> bool;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_runtime_park(pci: *mut core::ffi::c_void);
     fn nv_rs_bringup_note(pci: *mut core::ffi::c_void, code: u32, value: u32);
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_pci_bar2_map(pci: *mut core::ffi::c_void, bytes: u64) -> i32;
@@ -1686,14 +1688,25 @@ fn boot_maxwell_pascal_pre_gsp(
         nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 2);
     }
 
+    #[cfg(not(nv_rs_edu_guest))]
+    let fb_mib = guard.read(0x10_0ce0)? & 0x00ff_ffff;
     drop(guard);
 
     #[cfg(not(nv_rs_edu_guest))]
     if runtime {
         unsafe {
-            crate::rmapi_node::activate_legacy_runtime(pci, profile, main_ctx_size);
+            nv_rs_bringup_note(pci, 0x4c47_0005, fb_mib);
+            if !(1024..=32 * 1024).contains(&fb_mib) {
+                return Err(-19);
+            }
+            let _api = ApiGuard::acquire();
+            crate::rmapi_node::activate_legacy_runtime(
+                pci, profile, main_ctx_size, u64::from(fb_mib) << 20,
+            );
+            nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
+            nv_rs_runtime_park(pci);
+            crate::rmapi_node::deactivate_runtime(pci);
         }
-        unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3) };
         return Ok(());
     }
 
@@ -1708,7 +1721,7 @@ fn boot_maxwell_pascal_pre_gsp(
 /// A published owner serializes device-node access against destruction of
 /// the key storage. This entry runs in sleepable VFS context.
 #[no_mangle]
-pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> i32 {
+pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key, runtime_worker: bool) -> i32 {
     if key.is_null() || !(key as usize).is_multiple_of(core::mem::align_of::<gpu_registry::Key>()) {
         return -22;
     }
@@ -1733,7 +1746,7 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
             if let Some(legacy_profile) =
                 nv_rs_core::gpu::legacy_hal::chip::profile_for_pmc_boot(boot.boot0, boot.boot42)
             {
-                let runtime = unsafe { nv_rs_runtime_engines() };
+                let runtime = runtime_worker && unsafe { nv_rs_runtime_engines() };
                 let level = if runtime {
                     9
                 } else {
