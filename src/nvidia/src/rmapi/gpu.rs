@@ -5494,6 +5494,16 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     params[4] = 0;
                     return status::OK;
                 }
+                CMD_NVLINK_STATUS => {
+                    // _nv057433rm only clears the link count and masks on this GPU.
+                    put(params, 0, 0);
+                    clear(&mut params[8..24]);
+                    return status::OK;
+                }
+                CMD_C2C_INFO => {
+                    clear(params);
+                    return status::OK;
+                }
                 CMD_ENGINES if gpu.gp107_framebuffer_bytes.is_some() => {
                     return kernel_ce::gp107_p2000_engines(params);
                 }
