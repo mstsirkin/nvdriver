@@ -3473,6 +3473,15 @@ pub fn ce_all_caps(active_nvlink_mask: u32, params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
+/// Copy-engine capabilities and present mask from the GP107 P2000 engine table.
+fn gp107_ce_all_caps(params: &mut [u8]) -> NvStatus {
+    clear(params);
+    put(params, 0, 0x03e3_03e3);
+    put(params, 4, 0x03e0_03e0);
+    put(params, 0x80, 0x0f);
+    status::OK
+}
+
 /// 0x20808159 (332 bytes, closed-only): a count of 1..=41 followed by (index, value)
 /// pairs; each value becomes the byte GPU+0x6d66+index. A count outside the range, or any
 /// index of 41 or more, is INVALID_ARGUMENT and nothing reaches the caller.
@@ -5432,6 +5441,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     return gr_global_sm_order_for_device(fs, true, params);
                 }
                 CMD_GR_CAPS_V2 if gpu.gr_fs.is_some() => return gp107_gr_caps_v2(params),
+                CMD_ENGINES if gpu.gp107_framebuffer_bytes.is_some() => {
+                    return kernel_ce::gp107_p2000_engines(params);
+                }
+                CMD_CE_ALL_CAPS if gpu.gp107_framebuffer_bytes.is_some() => {
+                    return gp107_ce_all_caps(params);
+                }
                 CMD_GPU_GID_INFO if gpu.uuid != [0; 16] => {
                     return gpu_gid_info(entry.gpu_id, gpu, params);
                 }
