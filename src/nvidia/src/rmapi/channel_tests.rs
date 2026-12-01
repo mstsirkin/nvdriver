@@ -998,6 +998,9 @@ fn gp107_fifo_class_is_selected_only_for_gp107() {
         status::NOT_SUPPORTED.0
     );
     world.engine.gp107 = true;
+    let gpu = world.node.gpus.facts_mut(GPU).unwrap();
+    gpu.boot0 = 0x1370_00a1;
+    gpu.pci_device_id = 0x1cba_10de;
     assert_eq!(
         world.alloc(TSG, CH0, channel::CLASS_CHANNEL, &params).0,
         status::NOT_SUPPORTED.0
