@@ -4598,16 +4598,26 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             Ok(device) => device,
             Err(status) => return status,
         };
-        // The class database of the GPU says which engines still own the class.
-        let Some(stage) = self
+        let gp107 = self.engine.is_gp107(device.gpu_id);
+        if (object.class == channel::CLASS_GP107_COMPUTE) != gp107 {
+            return status::NOT_SUPPORTED;
+        }
+        let stage = self
             .gpus
             .facts_mut(device.gpu_id)
-            .and_then(|facts| facts.class_stage())
-        else {
+            .and_then(|facts| facts.class_stage());
+        if !gp107 && stage.is_none() {
             return status::NOT_SUPPORTED;
-        };
+        }
+        // The GP107 TOP graphics runlist was admitted during firmware setup.
+        // Only Compute B has a supported legacy engine-object constructor.
         let class_on = |class: u32, descriptor: u32| {
-            class_db::records(stage).any(|record| record == (class, descriptor))
+            if gp107 {
+                return class == channel::CLASS_GP107_COMPUTE && descriptor == channel::ENGDESC_GR0;
+            }
+            stage.is_some_and(|stage| {
+                class_db::records(stage).any(|record| record == (class, descriptor))
+            })
         };
         let classes = &mut *self.classes;
         let view = View {
@@ -4835,6 +4845,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 self.gpfifo_channel(object, params, scope)
             }
             channel::CLASS_COMPUTE
+            | channel::CLASS_GP107_COMPUTE
             | channel::CLASS_COPY
             | channel::CLASS_NVDEC
             | channel::CLASS_NVENC => self.engine_object(object, params),

@@ -41,6 +41,7 @@ pub const CLASS_SHARE: u32 = 0x9067;
 pub const CLASS_CHANNEL: u32 = 0xc36f;
 pub const CLASS_GP107_CHANNEL: u32 = 0xc06f;
 pub const CLASS_COMPUTE: u32 = 0xc3c0;
+pub const CLASS_GP107_COMPUTE: u32 = 0xc1c0;
 pub const CLASS_COPY: u32 = 0xc3b5;
 pub const CLASS_NVDEC: u32 = 0xc3b0;
 pub const CLASS_NVENC: u32 = 0xc3b7;
@@ -49,6 +50,10 @@ pub const CLASS_NVENC: u32 = 0xc3b7;
 pub const CLASS_GROUP_CONTEXT: u32 = 0x93;
 pub const CLASS_GRAPHICS_CONTEXT: u32 = 0x90;
 pub const CLASS_PHYSICAL_CHANNEL: u32 = 0xc572;
+
+fn is_compute_class(class: u32) -> bool {
+    matches!(class, CLASS_COMPUTE | CLASS_GP107_COMPUTE)
+}
 
 pub const CMD_SCHEDULE: u32 = 0xa06c_0101;
 pub const CMD_SET_TIMESLICE: u32 = 0xa06c_0103;
@@ -1998,7 +2003,7 @@ impl<A: RmAlloc> Table<A> {
             // Without full parameters the class is looked up by its id alone
             // (gpuGetClassByClassId), which selects CE0.
             CLASS_COPY => (ENGDESC_COPY, ENGINE_COPY0),
-            CLASS_COMPUTE => (ENGDESC_GR0, ENGINE_GR0),
+            CLASS_COMPUTE | CLASS_GP107_COMPUTE => (ENGDESC_GR0, ENGINE_GR0),
             CLASS_NVDEC => {
                 let instance = if request.params.len() >= 12 {
                     word(request.params, 8)
@@ -2045,13 +2050,13 @@ impl<A: RmAlloc> Table<A> {
         if result != status::OK {
             return result;
         }
-        if request.class == CLASS_COMPUTE {
+        if is_compute_class(request.class) {
             let Some(group) = self.group(request.client, ch_group) else {
                 return status::INVALID_STATE;
             };
             let first_in_group = !self.objects.iter().flatten().any(|object| {
                 object.client == request.client
-                    && object.class == CLASS_COMPUTE
+                    && is_compute_class(object.class)
                     && self
                         .channels
                         .iter()
@@ -2112,7 +2117,7 @@ impl<A: RmAlloc> Table<A> {
         let Some(channel) = self.channel(client, object.channel) else {
             return;
         };
-        if object.class != CLASS_COMPUTE {
+        if !is_compute_class(object.class) {
             // kcectxDestruct -> chandesIsolateOnDestruct.
             engine.channel_idle(channel.gpu, channel.id);
             return;
@@ -2122,7 +2127,7 @@ impl<A: RmAlloc> Table<A> {
         };
         let last = !self.objects.iter().flatten().any(|other| {
             other.client == client
-                && other.class == CLASS_COMPUTE
+                && is_compute_class(other.class)
                 && self
                     .channel(client, other.channel)
                     .is_some_and(|member| member.group == channel.group)
