@@ -141,6 +141,8 @@ const PRAMIN: u32 = 0x70_0000;
 const WPR_INDEX: u32 = 0x10_0cd4;
 const PAGE: u64 = 0x1000;
 const CODE_VA: u64 = 0x10000;
+const CONTEXT_PREFIX: usize = 0x80000;
+const CONTEXT_LIMIT: usize = 0x100000;
 const INSTANCE_BYTES: usize = 6 * PAGE as usize;
 
 struct Aperture<'a> {
@@ -379,9 +381,13 @@ fn stage_falcon_bootloader(
 
 /// GP107 uses the GP100 small-page layout. The instance block, root, three
 /// intermediate directories and 4 KiB PTE table occupy six contiguous pages.
-fn instance_image(instance: u64, code: u64, bytes: usize, image: &mut [u8]) -> Result<(), i32> {
-    if image.len() != INSTANCE_BYTES || (instance | code) & (PAGE - 1) != 0
-        || bytes == 0 || bytes > 0x10000
+/// The firmware and temporary context each get their own low-VA address space.
+fn instance_image(
+    instance: u64, data: u64, bytes: usize, engine_pointer: u64, image: &mut [u8],
+) -> Result<(), i32> {
+    const LAST_MAPPED_BYTE: usize = 0x200000 - CODE_VA as usize;
+    if image.len() != INSTANCE_BYTES || (instance | data) & (PAGE - 1) != 0
+        || bytes == 0 || bytes > LAST_MAPPED_BYTE
     {
         return Err(-22);
     }
@@ -391,13 +397,14 @@ fn instance_image(instance: u64, code: u64, bytes: usize, image: &mut [u8]) -> R
     let root = instance + PAGE;
     store(image, 0x200, root | (1 << 10) | (1 << 11));
     store(image, 0x208, (1u64 << 49) - 1);
+    store(image, 0x210, engine_pointer);
     for page in 1..=4 {
         let entry = if page == 4 { 8 } else { 0 };
         let next = instance + (page + 1) * PAGE;
         store(image, (page * PAGE) as usize + entry, (next >> 4) | 2);
     }
     for page in 0..bytes.div_ceil(PAGE as usize) {
-        let address = code + page as u64 * PAGE;
+        let address = data + page as u64 * PAGE;
         let index = (CODE_VA / PAGE) as usize + page;
         store(image, (5 * PAGE) as usize + index * 8, (address >> 4) | 1);
     }
@@ -440,7 +447,7 @@ impl PreparedFirmware {
         }
         avoid_protected(guard, shadow, end)?;
         let mut page_tables = ImageBuffer::allocate(INSTANCE_BYTES)?;
-        instance_image(instance, code, self.load.size, page_tables.bytes_mut())?;
+        instance_image(instance, code, self.load.size, 0, page_tables.bytes_mut())?;
         verify_image(guard, shadow, self.shadow.bytes(), None)?;
         verify_image(guard, code, self.load.bytes(), None)?;
         let acr = AcrFirmware::parse(self.load_ucode.bytes(), self.load_boot.bytes())
@@ -529,7 +536,7 @@ fn start_falcon(guard: &mut LockedGpuRegisters, base: u32) -> Result<(), i32> {
 }
 
 #[inline(never)]
-fn verify_graphics_falcons(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
+fn verify_graphics_falcons(guard: &mut LockedGpuRegisters) -> Result<usize, i32> {
     let pci = guard.pci_token();
     let note = |step, value| unsafe { nv_rs_bringup_note(pci, step, value) };
     guard.write(SEC2 + 0x014, u32::MAX)?;
@@ -577,12 +584,13 @@ fn verify_graphics_falcons(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
 // After the ready message, query the firmware instead of assuming the
 // context sizes from a later GPU. Nouveau v6.8 nvkm/engine/gr/gf100.c.
 #[inline(never)]
-fn verify_context_sizes(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
+fn verify_context_sizes(guard: &mut LockedGpuRegisters) -> Result<usize, i32> {
     use nv_rs_core::gpu::gr_golden::{FECS_MAILBOX0, FECS_METHOD_DATA, FECS_METHOD_PUSH};
     guard.write(FECS_MAILBOX0, 0)?;
     guard.write(FECS_METHOD_DATA, 0x7fff_ffff)?;
     guard.write(FECS_METHOD_PUSH, 0x21)?;
     let pci = guard.pci_token();
+    let mut main_bytes = 0;
     for (method, note) in [(0x10, 0x4c47_004a), (0x16, 0x4c47_004b), (0x25, 0x4c47_004c)] {
         guard.write(FECS_MAILBOX0, 0)?;
         guard.write(FECS_METHOD_DATA, 0)?;
@@ -600,6 +608,128 @@ fn verify_context_sizes(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
             unsafe { nv_rs_os_schedule_tick() };
         };
         unsafe { nv_rs_bringup_note(pci, note, size) };
+        if method == 0x10 {
+            main_bytes = size as usize;
+        }
+    }
+    Ok(main_bytes)
+}
+
+// Submit a FECS method against an isolated instance and require a method-specific
+// acknowledgement. The GP107 firmware reports bind and save with different masks.
+fn context_method(
+    guard: &mut LockedGpuRegisters, method: u32, instance_word: u32, done: u32, failed: u32,
+) -> Result<(), i32> {
+    use nv_rs_core::gpu::gr_golden::{FECS_MAILBOX0, FECS_METHOD_DATA, FECS_METHOD_PUSH};
+
+    masked_write(guard, FECS_MAILBOX0, done | failed, 0)?;
+    guard.write(FECS_METHOD_DATA, instance_word)?;
+    guard.write(FECS_METHOD_PUSH, method)?;
+    let mut clock = crate::clock::LinuxClock;
+    let start = clock.monotonic_ns();
+    loop {
+        let reply = guard.read(FECS_MAILBOX0)?;
+        if reply & (done | failed) != 0 || clock.monotonic_ns().wrapping_sub(start) >= 2_000_000_000 {
+            unsafe { nv_rs_bringup_note(guard.pci_token(), 0x4c47_0050 | method, reply) };
+            if reply & failed != 0 {
+                return Err(-5);
+            }
+            return if reply & done != 0 { Ok(()) } else { Err(-110) };
+        }
+        unsafe { nv_rs_os_schedule_tick() };
+    }
+}
+
+fn wait_register(
+    guard: &mut LockedGpuRegisters, register: u32, accept: impl Fn(u32) -> bool,
+) -> Result<(), i32> {
+    let mut clock = crate::clock::LinuxClock;
+    let start = clock.monotonic_ns();
+    while clock.monotonic_ns().wrapping_sub(start) < 2_000_000_000 {
+        if accept(guard.read(register)?) {
+            return Ok(());
+        }
+        unsafe { nv_rs_os_schedule_tick() };
+    }
+    Err(-110)
+}
+
+// Serialize the Pascal PDB invalidate with the same GPU register lease used
+// for page-table setup. The address is packed in units of 256 bytes.
+#[inline(never)]
+fn invalidate_context_table(guard: &mut LockedGpuRegisters, root: u64) -> Result<(), i32> {
+    wait_register(guard, 0x100c80, |value| value & 0x00ff_0000 != 0)?;
+    let pdb = root >> 8;
+    guard.write(0x100cb8, pdb as u32)?;
+    guard.write(0x100cec, (pdb >> 32) as u32)?;
+    guard.write(0x100cbc, 0x8000_0001)?;
+    wait_register(guard, 0x100c80, |value| value & 0x8000 != 0)
+}
+
+#[inline(never)]
+fn prepare_context_controller(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
+    // Nouveau v6.8 ctxgf100.c and gf100_gr_fecs_reset: force FE clocks
+    // during the context-switch controller reset, then return to auto.
+    let prepared = (|| {
+        guard.write(0x404170, 0x12)?;
+        wait_register(guard, 0x404170, |value| value & 0x10 == 0)?;
+        guard.write(FECS + 0x614, 0x70)?;
+        unsafe { nv_rs_os_busy_us(10) };
+        masked_write(guard, FECS + 0x614, 0x700, 0x700)?;
+        unsafe { nv_rs_os_busy_us(10) };
+        let _ = guard.read(FECS + 0x614)?;
+        Ok(())
+    })();
+    let auto = guard.write(0x404170, 0x10)
+        .and_then(|()| wait_register(guard, 0x404170, |value| value & 0x10 == 0));
+    auto.and(prepared)?;
+    guard.write(0x40802c, 1)
+}
+
+/// Bind and save an inactive context to establish GPU DMA in both directions.
+/// The caller stops GR before restoring this instance and its backing pages.
+#[inline(never)]
+fn verify_context_transfer(
+    aperture: &mut Aperture<'_>, instance: u64, main_bytes: usize,
+) -> Result<(), i32> {
+    use nv_rs_core::gpu::gr_golden::{inst_block_word_vidmem, FECS_METHOD_BIND, FECS_METHOD_GOLDEN_SAVE};
+
+    if !(0x1000..=CONTEXT_LIMIT).contains(&main_bytes) || main_bytes & 3 != 0 {
+        return Err(-22);
+    }
+    let bytes = (CONTEXT_PREFIX + main_bytes).next_multiple_of(PAGE as usize);
+    let data = instance + INSTANCE_BYTES as u64;
+    let mut tables = ImageBuffer::allocate(INSTANCE_BYTES)?;
+    let context_pointer = (CODE_VA + CONTEXT_PREFIX as u64) | 4;
+    instance_image(instance, data, bytes, context_pointer, tables.bytes_mut())?;
+
+    let mut contents = ImageBuffer::allocate(bytes)?;
+    contents.bytes_mut()[0x1c] = 1;
+    write_image(aperture, data, contents.bytes())?;
+    write_image(aperture, instance, tables.bytes())?;
+    check_image(aperture, instance, tables.bytes())?;
+    let _ = aperture.read(data + bytes as u64 - 4)?;
+
+    let pci = aperture.guard.pci_token();
+    unsafe { nv_rs_bringup_note(pci, 0x4c47_0051, bytes as u32) };
+    invalidate_context_table(aperture.guard, instance + PAGE)?;
+    prepare_context_controller(aperture.guard)?;
+    unsafe { nv_rs_bringup_note(pci, 0x4c47_0052, 1) };
+    let instance_word = inst_block_word_vidmem(instance);
+    context_method(aperture.guard, FECS_METHOD_BIND, instance_word, 0x10, 0x20)?;
+    context_method(aperture.guard, FECS_METHOD_GOLDEN_SAVE, instance_word, 1, 2)?;
+    masked_write(aperture.guard, FECS + 0xb00, 0x8000_0000, 0)?;
+
+    let image = data + CONTEXT_PREFIX as u64;
+    let mut changed = 0;
+    for offset in (0..main_bytes).step_by(4) {
+        if aperture.read(image + offset as u64)? != 0 {
+            changed += 1;
+        }
+    }
+    unsafe { nv_rs_bringup_note(aperture.guard.pci_token(), 0x4c47_005a, changed) };
+    if changed == 0 {
+        return Err(-5);
     }
     Ok(())
 }
@@ -609,12 +739,23 @@ impl PreparedFirmware {
     /// through signed unload and readback of the restored framebuffer.
     #[inline(never)]
     pub(crate) fn verify_acr_cycle(
-        &self, guard: &mut LockedGpuRegisters, shadow: u64, fb_bytes: u64, graphics: Option<&NonContextInit>,
+        &self, guard: &mut LockedGpuRegisters, shadow: u64, fb_bytes: u64, graphics: Option<&NonContextInit>, probe_context: bool,
     ) -> Result<(), i32> {
         let protected = shadow.checked_add(u64::from(REGION_BYTES)).ok_or(-22)?;
         let code = protected.checked_add(u64::from(REGION_BYTES)).ok_or(-22)?;
         let instance = code.checked_add(0x10000).ok_or(-22)?;
-        let end = instance.checked_add(INSTANCE_BYTES as u64).ok_or(-22)?;
+        let firmware_end = instance.checked_add(INSTANCE_BYTES as u64).ok_or(-22)?;
+        let scratch = if probe_context && graphics.is_some() {
+            Some(firmware_end)
+        } else {
+            None
+        };
+        let end = if let Some(context_instance) = scratch {
+            context_instance.checked_add((INSTANCE_BYTES + CONTEXT_PREFIX + CONTEXT_LIMIT) as u64)
+                .ok_or(-22)?
+        } else {
+            firmware_end
+        };
         if shadow & u64::from(REGION_BYTES - 1) != 0 || end > fb_bytes {
             return Err(-22);
         }
@@ -642,7 +783,7 @@ impl PreparedFirmware {
         let mut unload_image = ImageBuffer::allocate(unload.image_size())?;
         unload.prepare_unload(pmu_debug, unload_image.bytes_mut()).map_err(|_| -22)?;
         let mut page_tables = ImageBuffer::allocate(INSTANCE_BYTES)?;
-        instance_image(instance, code, self.load.size, page_tables.bytes_mut())?;
+        instance_image(instance, code, self.load.size, 0, page_tables.bytes_mut())?;
         let mut original = ImageBuffer::allocate((end - shadow) as usize)?;
         let mut aperture = Aperture::open(guard)?;
         let saved = read_snapshot(&mut aperture, shadow, original.bytes_mut());
@@ -650,7 +791,7 @@ impl PreparedFirmware {
             Ok(()) => run_acr_transaction(
                 &mut aperture, shadow, code, instance, &self.shadow, &self.load,
                 &page_tables, &acr, &unload, &unload_image, &original,
-                before, sec2_mask, sec2_pmc, graphics,
+                before, sec2_mask, sec2_pmc, graphics, scratch,
             ),
             Err(error) => Err(error),
         };
@@ -664,7 +805,7 @@ fn run_acr_transaction(
     aperture: &mut Aperture<'_>, shadow: u64, code: u64, instance: u64,
     wpr_image: &ImageBuffer, firmware: &ImageBuffer, page_tables: &ImageBuffer,
     acr: &AcrFirmware<'_>, unload: &AcrFirmware<'_>, unload_image: &ImageBuffer,
-    original: &ImageBuffer, before: [(u64, u64); 2], sec2_mask: u32, sec2_pmc: u32, graphics: Option<&NonContextInit>,
+    original: &ImageBuffer, before: [(u64, u64); 2], sec2_mask: u32, sec2_pmc: u32, graphics: Option<&NonContextInit>, scratch: Option<u64>,
 ) -> Result<(), i32> {
     let pci = aperture.guard.pci_token();
     let mut started = false;
@@ -711,7 +852,14 @@ fn run_acr_transaction(
             masked_write(aperture.guard, PMC_ENABLE, mask, mask)?;
             let _ = aperture.guard.read(PMC_ENABLE)?;
             non_context.initialize(aperture.guard)?;
-            verify_graphics_falcons(aperture.guard)?;
+            let main_bytes = verify_graphics_falcons(aperture.guard)?;
+            if let Some(context_instance) = scratch {
+                let result = verify_context_transfer(aperture, context_instance, main_bytes);
+                if let Err(error) = result {
+                    unsafe { nv_rs_bringup_note(pci, 0x4c47_005b, error as u32) };
+                }
+                result?;
+            }
         }
         Ok(())
     })();
@@ -736,22 +884,23 @@ fn run_acr_transaction(
         Ok(())
     };
 
-    // Avoid writing any bytes still protected or reachable by a Falcon after
-    // failed cleanup. The test runner retains the log and restores stock PCI.
-    if wpr_bounds(aperture.guard)? != before {
-        unsafe { nv_rs_bringup_note(pci, 0x4c47_003f, 1) };
-        return Err(-5);
-    }
+    let restored = (|| {
+        // The saved bytes include the FECS instance and its PTEs. Keep GR in
+        // reset until those bytes have been restored and read back.
+        if wpr_bounds(aperture.guard)? != before {
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_003f, 1) };
+            return Err(-5);
+        }
+        sec2_reset?;
+        stop_graphics?;
+        unload_result?;
+        write_image(aperture, shadow, original.bytes())?;
+        check_image(aperture, shadow, original.bytes())
+    })();
     let graphics_clocks = if let Some((mask, saved)) = graphics_state {
         masked_write(aperture.guard, PMC_ENABLE, mask, saved)
     } else {
         Ok(())
     };
-    sec2_reset?;
-    stop_graphics?;
-    unload_result?;
-    graphics_clocks?;
-    write_image(aperture, shadow, original.bytes())?;
-    check_image(aperture, shadow, original.bytes())?;
-    tested
+    restored.and(graphics_clocks).and(tested)
 }
