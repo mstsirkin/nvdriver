@@ -28,6 +28,8 @@ unsafe extern "C" {
     fn nv_rs_rm_api_unlock();
     fn nv_rs_hardware_inventory() -> bool;
     fn nv_rs_gp107_vram_probe() -> bool;
+    fn nv_rs_gp107_acr_probe() -> bool;
+    fn nv_rs_gp107_fecs_probe() -> bool;
     fn nv_rs_bringup_level() -> u32;
     fn nv_rs_bringup_bar1() -> bool;
     fn nv_rs_runtime_engines() -> bool;
@@ -1870,6 +1872,12 @@ fn boot_maxwell_pascal_pre_gsp(
             let mut guard = unsafe { lease.lock_register_io()? };
             let staged = firmware.verify_staging(&mut guard, shadow, fb_bytes)?;
             unsafe { nv_rs_bringup_note(pci, 0x4c47_0013, staged) };
+        }
+        if unsafe { nv_rs_gp107_acr_probe() } {
+            let mut guard = unsafe { lease.lock_register_io()? };
+            let graphics = unsafe { nv_rs_gp107_fecs_probe() };
+            firmware.verify_acr_cycle(&mut guard, shadow, fb_bytes, graphics)?;
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_0035, 1) };
         }
         return Err(-95);
     }
