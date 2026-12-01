@@ -529,7 +529,9 @@ impl UvmInterfaceRegistry {
         let (mut host_class, mut ce_class, mut compute_class, access_cntr_buffer_count) =
             arch_uvm_classes(g.family);
         if g.family == ArchFamily::Pascal {
-            if let Some(profile) = crate::gpu::chip_arch::profile_for(g.gpu_arch >> 4, g.gpu_implementation) {
+            if let Some(profile) =
+                crate::gpu::chip_arch::profile_for(g.gpu_arch >> 4, g.gpu_implementation)
+            {
                 host_class = u32::from(profile.channel_class);
                 ce_class = u32::from(profile.copy_engine_class);
                 compute_class = u32::from(profile.compute_class);
@@ -2160,11 +2162,22 @@ mod tests {
             ..UvmGpuDescriptor::tesla_v100_32gb(uuid)
         };
         reg.add_probed_gpu(descriptor).unwrap();
-        let info = reg.get_gpu_info(
-            &uuid, UvmGpuClientInfo { h_client: 0, h_smc_part_ref: 0 },
-        ).unwrap();
+        let info = reg
+            .get_gpu_info(
+                &uuid,
+                UvmGpuClientInfo {
+                    h_client: 0,
+                    h_smc_part_ref: 0,
+                },
+            )
+            .unwrap();
         assert_eq!(
-            (info.host_class, info.ce_class, info.compute_class, info.access_cntr_buffer_count),
+            (
+                info.host_class,
+                info.ce_class,
+                info.compute_class,
+                info.access_cntr_buffer_count
+            ),
             (0xc06f, 0xc1b5, 0xc1c0, 0),
         );
     }

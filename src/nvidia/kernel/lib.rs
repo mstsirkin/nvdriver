@@ -81,6 +81,7 @@ mod native_channel;
 #[allow(dead_code)]
 mod native_program;
 mod gp107_firmware;
+mod gp107_gr;
 mod nvdec_bringup;
 #[allow(dead_code)]
 mod page_tables;

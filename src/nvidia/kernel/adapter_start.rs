@@ -27,8 +27,11 @@ unsafe extern "C" {
     fn nv_rs_rm_api_lock();
     fn nv_rs_rm_api_unlock();
     fn nv_rs_hardware_inventory() -> bool;
+    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_gp107_vram_probe() -> bool;
+    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_gp107_acr_probe() -> bool;
+    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_gp107_fecs_probe() -> bool;
     fn nv_rs_bringup_level() -> u32;
     fn nv_rs_bringup_bar1() -> bool;
@@ -1874,9 +1877,13 @@ fn boot_maxwell_pascal_pre_gsp(
             unsafe { nv_rs_bringup_note(pci, 0x4c47_0013, staged) };
         }
         if unsafe { nv_rs_gp107_acr_probe() } {
+            let graphics = if unsafe { nv_rs_gp107_fecs_probe() } {
+                Some(unsafe { crate::gp107_gr::NonContextInit::request(pci)? })
+            } else {
+                None
+            };
             let mut guard = unsafe { lease.lock_register_io()? };
-            let graphics = unsafe { nv_rs_gp107_fecs_probe() };
-            firmware.verify_acr_cycle(&mut guard, shadow, fb_bytes, graphics)?;
+            firmware.verify_acr_cycle(&mut guard, shadow, fb_bytes, graphics.as_ref())?;
             unsafe { nv_rs_bringup_note(pci, 0x4c47_0035, 1) };
         }
         return Err(-95);
