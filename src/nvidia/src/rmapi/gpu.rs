@@ -4637,7 +4637,11 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             Err(status) => return status,
         };
         let gp107 = self.engine.is_gp107(device.gpu_id);
-        if (object.class == channel::CLASS_GP107_COMPUTE) != gp107 {
+        let pascal_class = matches!(
+            object.class,
+            channel::CLASS_GP107_COMPUTE | channel::CLASS_GP107_COPY
+        );
+        if pascal_class != gp107 {
             return status::NOT_SUPPORTED;
         }
         let stage = self
@@ -4647,11 +4651,15 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if !gp107 && stage.is_none() {
             return status::NOT_SUPPORTED;
         }
-        // The GP107 TOP graphics runlist was admitted during firmware setup.
-        // Only Compute B has a supported legacy engine-object constructor.
+        // GP107 graphics and copy runlists were read from TOP at firmware
+        // startup. The constructor checks that the chosen engine is present.
         let class_on = |class: u32, descriptor: u32| {
             if gp107 {
-                return class == channel::CLASS_GP107_COMPUTE && descriptor == channel::ENGDESC_GR0;
+                return match class {
+                    channel::CLASS_GP107_COMPUTE => descriptor == channel::ENGDESC_GR0,
+                    channel::CLASS_GP107_COPY => descriptor & !0xff == channel::ENGDESC_COPY,
+                    _ => false,
+                };
             }
             stage.is_some_and(|stage| {
                 class_db::records(stage).any(|record| record == (class, descriptor))
@@ -4885,6 +4893,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             channel::CLASS_COMPUTE
             | channel::CLASS_GP107_COMPUTE
             | channel::CLASS_COPY
+            | channel::CLASS_GP107_COPY
             | channel::CLASS_NVDEC
             | channel::CLASS_NVENC => self.engine_object(object, params),
             event::CLASS_OS_EVENT

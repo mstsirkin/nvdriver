@@ -43,6 +43,7 @@ pub const CLASS_GP107_CHANNEL: u32 = 0xc06f;
 pub const CLASS_COMPUTE: u32 = 0xc3c0;
 pub const CLASS_GP107_COMPUTE: u32 = 0xc1c0;
 pub const CLASS_COPY: u32 = 0xc3b5;
+pub const CLASS_GP107_COPY: u32 = 0xc0b5;
 pub const CLASS_NVDEC: u32 = 0xc3b0;
 pub const CLASS_NVENC: u32 = 0xc3b7;
 /// Internal classes the constructors allocate themselves: the two graphics context
@@ -1998,7 +1999,7 @@ impl<A: RmAlloc> Table<A> {
         // The class descriptor: 0xc3b5 is chosen by its parameters
         // (`kceGetEngineDescFromAllocParams`), 0xc3c0 by the class alone.
         let (descriptor, engine_type) = match request.class {
-            CLASS_COPY if request.params.len() >= 8 => {
+            CLASS_COPY | CLASS_GP107_COPY if request.params.len() >= 8 => {
                 let (version, value) = (word(request.params, 0), word(request.params, 4));
                 let index = match version {
                     // The field is the copy-engine index.
@@ -2023,7 +2024,7 @@ impl<A: RmAlloc> Table<A> {
             }
             // Without full parameters the class is looked up by its id alone
             // (gpuGetClassByClassId), which selects CE0.
-            CLASS_COPY => (ENGDESC_COPY, ENGINE_COPY0),
+            CLASS_COPY | CLASS_GP107_COPY => (ENGDESC_COPY, ENGINE_COPY0),
             CLASS_COMPUTE | CLASS_GP107_COMPUTE => (ENGDESC_GR0, ENGINE_GR0),
             CLASS_NVDEC => {
                 let instance = if request.params.len() >= 12 {
