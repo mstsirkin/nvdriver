@@ -538,7 +538,7 @@ pub(crate) unsafe fn set_vaspace_page_directory_full(
     nv_rs_core::rmapi::status::OK
 }
 
-/// Cross-node lookup of a `0xc36f` channel object for `/dev/nvidia-rs-uvm`.
+/// Cross-node lookup of a FIFO channel for `/dev/nvidia-rs-uvm`.
 /// Returns `Ok((runlist_id, group_id, chid, inst_addr, gr_ctx_vram, gr_ctx_size))` or an
 /// RM error status (e.g. `INVALID_CHANNEL`, `NV_ERR_TIMEOUT` on pending CE retirement).
 #[cfg(not(nv_rs_edu_guest))]
@@ -555,15 +555,12 @@ pub(crate) unsafe fn lookup_channel(
         let Some(info) = node.classes.channels.channel_info(client, handle) else {
             return Err(nv_rs_core::rmapi::status::INVALID_CHANNEL);
         };
-        let (ctx_vram, ctx_size) = if info.runlist == 0 {
-            match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(info.gpu) {
-                Some(eng) => {
-                    eng.gr_context_buffer_for_group(info.group_id, &node.classes.channels)?
-                }
-                None => (0, 0),
+        use nv_rs_core::rmapi::channel::Engine;
+        let (ctx_vram, ctx_size) = match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(info.gpu) {
+            Some(eng) if if eng.is_gp107(info.gpu) { info.has_graphics_object } else { info.runlist == 0 } => {
+                eng.gr_context_buffer_for_group(info.group_id, &node.classes.channels)?
             }
-        } else {
-            (0, 0)
+            _ => (0, 0),
         };
         Ok((
             info.runlist,
@@ -677,7 +674,12 @@ pub(crate) unsafe fn stop_channel_context(client: u32, handle: u32) {
             if let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(info.gpu) {
                 if eng.active {
                     use nv_rs_core::rmapi::channel::Engine;
-                    let _ = eng.evict_ctx(info.gpu, info.group_id, info.id, info.instance);
+                    if eng.is_gp107(info.gpu) && !info.has_graphics_object {
+                        let _ = eng.disable(info.gpu, info.id);
+                        eng.bus_flush(info.gpu);
+                    } else {
+                        let _ = eng.evict_ctx(info.gpu, info.group_id, info.id, info.instance);
+                    }
                 }
             }
         }
