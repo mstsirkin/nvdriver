@@ -401,7 +401,7 @@ pub(crate) unsafe fn teardown_p2p_mailbox_pair(gpu_a: u32, gpu_b: u32) {
 #[cfg(nv_rs_edu_guest)]
 pub(crate) unsafe fn teardown_p2p_mailbox_pair(_gpu_a: u32, _gpu_b: u32) {}
 
-/// Cross-node lookup of a GPU by its 16-byte UUID, returning `(minor, gpu_id)`.
+/// Cross-node lookup of a GPU by its UUID, returning its device minor and GPU ID.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn lookup_gpu_by_uuid(uuid: &[u8; 16]) -> Option<(u8, u32)> {
     unsafe {
@@ -414,6 +414,24 @@ pub(crate) unsafe fn lookup_gpu_by_uuid(uuid: &[u8; 16]) -> Option<(u8, u32)> {
             .find_by_uuid(uuid)
             .map(|(minor, gpu_id)| (minor as u8, gpu_id))
     }
+}
+
+/// Cross-node lookup of the UVM properties of a GPU identified by its UUID.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_gpu_properties(
+    uuid: &[u8; 16],
+) -> Option<nv_rs_core::uvm::va_space::GpuProperties> {
+    use nv_rs_core::rmapi::channel::Engine;
+    use nv_rs_core::uvm::va_space::GpuProperties;
+
+    let (minor, gpu_id) = unsafe { lookup_gpu_by_uuid(uuid) }?;
+    let engines = unsafe { &*ptr::addr_of!(LIVE_ENGINES) };
+    let gp107 = engines.by_gpu(gpu_id).is_some_and(|engine| engine.is_gp107(gpu_id));
+    Some(if gp107 {
+        GpuProperties::pascal(minor, *uuid)
+    } else {
+        GpuProperties::volta(minor, *uuid)
+    })
 }
 
 /// Cross-node lookup of `gpu_id` by device-node `minor` number.
