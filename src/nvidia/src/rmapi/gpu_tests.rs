@@ -25,6 +25,23 @@ use std::{boxed::Box, string::String, vec::Vec};
 
 type Node = ControlNode<8, 64>;
 
+#[test]
+fn gp107_gpu_info_matches_cuda_discovery() {
+    let indices = [
+        0x11u32, 0x22, 0x27, 0x2a, 0x37, 0x3b, 0x3c, 0x3d, 0x2d, 0x3a, 0x44,
+    ];
+    let mut params = [0; 564];
+    params[..4].copy_from_slice(&(indices.len() as u32).to_le_bytes());
+    for (pair, index) in params[4..].as_chunks_mut::<8>().0.iter_mut().zip(indices) {
+        pair[..4].copy_from_slice(&index.to_le_bytes());
+        pair[4..].fill(0xff);
+    }
+    assert_eq!(gpu_info_v2_for_device(None, &mut params), status::OK);
+    for (pair, index) in params[4..].as_chunks::<8>().0.iter().zip(indices) {
+        assert_eq!(word(pair, 4), u32::from(index == 0x37), "index {index:#x}");
+    }
+}
+
 fn hex(text: &str) -> Vec<u8> {
     if text == "-" {
         return Vec::new();

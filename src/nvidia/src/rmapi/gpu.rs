@@ -2940,6 +2940,10 @@ pub fn gpu_info_v2(params: &mut [u8]) -> NvStatus {
 
 /// 0x20800102 `NV2080_CTRL_CMD_GPU_GET_INFO_V2` with explicit 48-bit GPU PDI.
 pub fn gpu_info_v2_with_pdi(pdi: u64, params: &mut [u8]) -> NvStatus {
+    gpu_info_v2_for_device(Some(pdi), params)
+}
+
+pub(super) fn gpu_info_v2_for_device(pdi: Option<u64>, params: &mut [u8]) -> NvStatus {
     let count = get(params, 0) as usize;
     if count == 0 || count > 70 {
         return status::INVALID_ARGUMENT;
@@ -2947,9 +2951,16 @@ pub fn gpu_info_v2_with_pdi(pdi: u64, params: &mut [u8]) -> NvStatus {
     for i in 0..count {
         let idx = get(params, 4 + 8 * i) & 0x7fff_ffff;
         let val = match idx {
-            0x11 | 0x31 | 0x37 => 1,
-            0x23 => pdi as u32,
-            0x24 => (pdi >> 32) as u32,
+            // The legacy discovery query observed on GP107 returns zero.
+            0x11 => u32::from(pdi.is_some()),
+            0x37 => 1,
+            0x31 if pdi.is_some() => 1,
+            0x23 | 0x24 => {
+                let Some(pdi) = pdi else {
+                    return status::NOT_SUPPORTED;
+                };
+                (pdi >> (32 * (idx - 0x23))) as u32
+            }
             0x22 | 0x27 | 0x2a | 0x2d | 0x3a | 0x3b | 0x3c | 0x3d | 0x3e | 0x44 => 0,
             _ => return status::INVALID_ARGUMENT,
         };
@@ -5260,6 +5271,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 CMD_ARCH_INFO => return arch_info(gpu, params),
                 CMD_PCI_INFO => return pci_info(gpu, params),
+                CMD_GPU_INFO_V2 => return gpu_info_v2_for_device(None, params),
                 CMD_GPU_GID_INFO if gpu.uuid != [0; 16] => {
                     return gpu_gid_info(entry.gpu_id, gpu, params);
                 }
