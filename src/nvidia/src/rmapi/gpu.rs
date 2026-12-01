@@ -3340,6 +3340,20 @@ pub fn gr_caps_v2(params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
+/// _nv058160rm: an initial query marks the active graphics caps as valid.
+/// Subsequent queries copy the GP107 capabilities from the loaded graphics state.
+fn gp107_gr_caps_v2(params: &mut [u8]) -> NvStatus {
+    if params[0x28] == 0 {
+        params[0x28] = 1;
+        return status::OK;
+    }
+    let words = [0x2eb0, 0x0100_0000, 0x1000_0000, 0x1000_0801, 0x10, 0x8204];
+    for (i, word) in words.into_iter().enumerate() {
+        put(params, i * 4, word);
+    }
+    status::OK
+}
+
 /// 0x2080121b `NV2080_CTRL_CMD_GR_GET_GLOBAL_SM_ORDER` (`_nv058169rm` [D], 9240 bytes):
 /// round-robin across active GPCs and their active TPCs, 2 SMs per TPC, 9 x u16 per SM.
 pub fn gr_global_sm_order(fs: &GrFloorsweeping, params: &mut [u8]) -> NvStatus {
@@ -5373,6 +5387,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     };
                     return gr_global_sm_order_for_device(fs, true, params);
                 }
+                CMD_GR_CAPS_V2 if gpu.gr_fs.is_some() => return gp107_gr_caps_v2(params),
                 CMD_GPU_GID_INFO if gpu.uuid != [0; 16] => {
                     return gpu_gid_info(entry.gpu_id, gpu, params);
                 }
