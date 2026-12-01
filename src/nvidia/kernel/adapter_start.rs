@@ -32,6 +32,9 @@ extern "C" {
     fn nv_rs_runtime_engines() -> bool;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_runtime_park(pci: *mut core::ffi::c_void);
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rom_acpi_read(pci: *mut core::ffi::c_void, offset: u32, bytes: u32,
+                           destination: *mut core::ffi::c_void, status: *mut u32) -> i32;
     fn nv_rs_bringup_note(pci: *mut core::ffi::c_void, code: u32, value: u32);
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_pci_bar2_map(pci: *mut core::ffi::c_void, bytes: u64) -> i32;
@@ -1689,13 +1692,27 @@ fn boot_maxwell_pascal_pre_gsp(
     }
 
     #[cfg(not(nv_rs_edu_guest))]
-    let fb_mib = guard.read(0x10_0ce0)? & 0x00ff_ffff;
+    let fb_config = guard.read(0x10_0ce0)?;
     drop(guard);
 
     #[cfg(not(nv_rs_edu_guest))]
     if runtime {
         unsafe {
-            nv_rs_bringup_note(pci, 0x4c47_0005, fb_mib);
+            // GP107 uses the GP102 framebuffer layout. Decode the magnitude
+            // and scale, and account for the reserved ECC capacity when enabled.
+            let mut fb_mib = ((fb_config >> 4) & 0x3f) << (fb_config & 0xf);
+            if fb_config & (1 << 30) != 0 {
+                fb_mib = fb_mib / 16 * 15;
+            }
+            nv_rs_bringup_note(pci, 0x4c47_0005, fb_config);
+            nv_rs_bringup_note(pci, 0x4c47_0006, fb_mib);
+            nv_rs_bringup_note(pci, 0x4c47_0007, fecs_size);
+            let mut rom = [0u8; 4];
+            let mut rom_status = u32::MAX;
+            let acpi_error = nv_rs_rom_acpi_read(pci, 0, 4, rom.as_mut_ptr().cast(), &mut rom_status);
+            nv_rs_bringup_note(pci, 0x4c47_0008, acpi_error as u32);
+            nv_rs_bringup_note(pci, 0x4c47_0009, rom_status);
+            nv_rs_bringup_note(pci, 0x4c47_000a, u32::from_le_bytes(rom));
             if !(1024..=32 * 1024).contains(&fb_mib) {
                 return Err(-19);
             }
