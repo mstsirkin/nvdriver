@@ -5390,6 +5390,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 CMD_ARCH_INFO => return arch_info(gpu, params),
                 CMD_PCI_INFO => return pci_info(gpu, params),
+                CMD_PCIE_GPU_ATOMICS => {
+                    return bif::supported_gpu_atomics(&gpu.props.atomics, params);
+                }
+                CMD_SIMULATION_INFO => return simulation_info(&gpu.props, params),
                 CMD_PCI_BAR_INFO => {
                     let Some(bars) = &gpu.bars else {
                         return status::NOT_SUPPORTED;
