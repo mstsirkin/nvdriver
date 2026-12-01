@@ -119,6 +119,40 @@ pub fn directory_words(
     sink(Op::Flush)
 }
 
+/// Client RAMFC words captured after stock `_nv028300rm` on GP107. The
+/// caller zeroes RAMFC first and installs the driver's USERD pointer after
+/// this stage. Pascal has no Volta VEID or fault method buffer pointer here.
+pub fn gp107_ramfc(parameters: RamfcParameters, sink: &mut dyn FnMut(Op) -> NvStatus) -> NvStatus {
+    if parameters.gpfifo_va >> 40 != 0
+        || parameters.gpfifo_va & 7 != 0
+        || !parameters.gpfifo_entries.is_power_of_two()
+        || parameters.channel_id >= 4096
+        || parameters.default_device >= 32
+    {
+        return status::INVALID_ARGUMENT;
+    }
+    let [base_lo, base_hi] =
+        fifo::gpfifo_base_words(parameters.gpfifo_va, parameters.gpfifo_entries);
+    let device_mask = if parameters.device_mask == 0 {
+        1u32 << parameters.default_device
+    } else {
+        parameters.device_mask
+    };
+    sink(Op::Write(&[
+        (0x48, base_lo),
+        (0x4c, base_hi),
+        (0x10, 0x0000_face),
+        (0x84, 0x2040_0000),
+        (0x94, 0x3000_0000 | (device_mask & 0xfff)),
+        (0x30, fifo::acquire_word(parameters)),
+        (0xf8, 0x1000_3080),
+        (0xe8, u32::from(parameters.channel_id)),
+        (0xe4, if parameters.privileged { 0x20 } else { 0 }),
+        (0xf4, if parameters.flag_3f9 { 0x100 } else { 0 }),
+        (0x9c, 0x100),
+    ]))
+}
+
 /// The directory words of the zombie-subcontext dummy page (`kfifoGetDummyPageMemDesc`):
 /// video memory, version-2 format, 64 KiB big pages, no fault replay.
 pub fn dummy_words(address: u64) -> PdbWords {
