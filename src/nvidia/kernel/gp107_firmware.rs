@@ -677,6 +677,7 @@ struct ScratchChannel {
     runlist: u32,
     runlist_address: u64,
     previous_runlist_base: u32,
+    previous_runlist_block: u32,
 }
 
 impl ScratchChannel {
@@ -695,6 +696,12 @@ impl ScratchChannel {
         let data = instance + INSTANCE_BYTES as u64;
         let runlist_address = data + SCRATCH_MAPPED_BYTES as u64 + PAGE;
         let previous_runlist_base = guard.read(0x2270)?;
+        let previous_runlist_block = guard.read(0x2630)?;
+        unsafe {
+            nv_rs_bringup_note(guard.pci_token(), 0x4c47_0064, previous_runlist_block);
+            nv_rs_bringup_note(guard.pci_token(), 0x4c47_0065, guard.read(0x204)?);
+            nv_rs_bringup_note(guard.pci_token(), 0x4c47_0066, guard.read(PMC_ENABLE)?);
+        }
         // Never replace an active or pending runlist. It is empty after a
         // clean stock-driver unbind, which the VM harness verifies first.
         let status = guard.read(0x2284 + runlist * 8)?;
@@ -704,7 +711,7 @@ impl ScratchChannel {
         }
         Ok(Self {
             instance, data, chid: chid.ok_or(-16)?, runlist, runlist_address,
-            previous_runlist_base,
+            previous_runlist_base, previous_runlist_block,
         })
     }
 
@@ -751,9 +758,22 @@ impl ScratchChannel {
         use nv_rs_core::gpu::gr_golden::inst_block_word_vidmem;
 
         let control = 0x800000 + self.chid * 8;
+        // The outgoing driver may leave the graphics runlist blocked. Enable
+        // only this runlist while the probe owns it (Nouveau gk104_runl_allow).
+        masked_write(guard, 0x2630, 1 << self.runlist, 0)?;
+        let _ = guard.read(0x2630)?;
         guard.write(control, inst_block_word_vidmem(self.instance))?;
         masked_write(guard, control + 4, 0x400, 0x400)?;
-        self.submit(guard, 2)?;
+        let submitted = self.submit(guard, 2);
+        if submitted.is_err() {
+            unsafe {
+                nv_rs_bringup_note(
+                    guard.pci_token(), 0x4c47_0067, guard.read(0x2284 + self.runlist * 8)?,
+                );
+                nv_rs_bringup_note(guard.pci_token(), 0x4c47_0068, guard.read(0x2100)?);
+            }
+        }
+        submitted?;
         let status = guard.read(0x2284 + self.runlist * 8)?;
         unsafe { nv_rs_bringup_note(guard.pci_token(), 0x4c47_0063, status) };
         if status & 0xffff != 2 || guard.read(control)? & 0x8000_0000 == 0 {
@@ -773,6 +793,12 @@ impl ScratchChannel {
 
     #[inline(never)]
     fn stop(&self, guard: &mut LockedGpuRegisters) -> Result<(), i32> {
+        let stopped = self.preempt_and_detach(guard);
+        let restored = masked_write(guard, 0x2630, 1 << self.runlist, self.previous_runlist_block);
+        stopped.and(restored)
+    }
+
+    fn preempt_and_detach(&self, guard: &mut LockedGpuRegisters) -> Result<(), i32> {
         let control = 0x800000 + self.chid * 8;
         masked_write(guard, control + 4, 0x800, 0x800)?;
         // GP100 uses hardware channel groups. Preempt this TSG and wait for
