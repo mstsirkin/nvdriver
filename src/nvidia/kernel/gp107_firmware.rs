@@ -1468,7 +1468,14 @@ impl PreparedFirmware {
             &mut aperture, shadow, code, instance, &self.shadow, &self.load,
             &page_tables, &acr, cycle.unload, sec2_mask, graphics, scratch,
             &mut cycle.state,
-        );
+        ).and_then(|()| {
+            if let Some(channel) = cycle.state.channel.as_ref() {
+                // Retire the boot queue before the caller takes over FIFO.
+                // Its VRAM, BAR1 pool and MMU buffers live until rollback.
+                channel.preempt_and_detach(aperture.guard)?;
+            }
+            Ok(())
+        });
         if let Err(error) = started {
             let restore = cycle.restore(&mut aperture);
             return aperture.close().and(restore).and(Err(error));
