@@ -933,6 +933,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 base: 0,
                 last: user_top.saturating_sub(1),
             });
+            facts.gp107_framebuffer_bytes = gp107.map(|_| fb_size);
             legacy_uuid = facts.uuid;
             legacy_pci_dev_id = facts.pci_device_id;
         }
@@ -968,6 +969,7 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) {
                 let node = &mut *node_ptr;
                 if let Some(facts) = node.gpus.facts_mut(gpu_id) {
                     facts.video = None;
+                    facts.gp107_framebuffer_bytes = None;
                 }
             }
         }

@@ -1075,6 +1075,36 @@ fn cuda_discovery_reports_the_captured_p2000_class_list() {
 }
 
 #[test]
+fn p2000_framebuffer_queries_report_detected_capacity_and_board_properties() {
+    let mut world = World::new();
+    let gpu = world.node.gpus.facts_mut(GPU).unwrap();
+    gpu.boot0 = 0x1370_00a1;
+    gpu.pci_device_id = 0x1cba_10de;
+    gpu.gp107_framebuffer_bytes = Some(4 << 30);
+    gpu.video = Some(VideoRegion {
+        base: 0,
+        last: (4 << 30) - (512 << 20) - 1,
+    });
+    let mut params = [0; 1028];
+    let expected = [
+        (0x8, 0x40_0000),
+        (0x9, 0x38_0000),
+        (0xb, 128),
+        (0xd, 8),
+        (0x1b, 0x10_0000),
+    ];
+    put(&mut params, 0, expected.len() as u32);
+    for (i, (index, _)) in expected.iter().enumerate() {
+        put(&mut params, 4 + i * 8, *index);
+    }
+    let (status, result) = world.control(SUBDEVICE, super::gpu::CMD_FB_INFO_V2, &params);
+    assert_eq!(status, 0);
+    for (i, (_, value)) in expected.iter().enumerate() {
+        assert_eq!(word(&result, 8 + i * 8), *value);
+    }
+}
+
+#[test]
 fn gp107_userd_mapping_keeps_the_page_with_its_control_owner() {
     let mut world = World::new();
     world.engine.gp107 = true;
