@@ -960,6 +960,31 @@ fn gr_runlists(guard: &mut LockedGpuRegisters) -> Result<(u32, u32), i32> {
     Ok((graphics.ok_or(-19)?, runlists))
 }
 
+/// GP107 uses the gf100 FECS reset sequence under the GR front-end power
+/// override, as observed during Nouveau context generation on this device.
+#[inline(never)]
+fn reset_context_switch(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
+    const FRONT_END_POWER: u32 = 0x404170;
+    const CONTEXT_RESET: u32 = FECS + 0x614;
+    guard.write(FRONT_END_POWER, 0x12)?;
+    let reset = (|| {
+        wait_register(guard, FRONT_END_POWER, |value| value & 0x10 == 0)?;
+        guard.write(CONTEXT_RESET, 0x70)?;
+        unsafe { nv_rs_os_busy_us(10) };
+        masked_write(guard, CONTEXT_RESET, 0x700, 0x700)?;
+        unsafe { nv_rs_os_busy_us(10) };
+        let readback = guard.read(CONTEXT_RESET)?;
+        unsafe { nv_rs_bringup_note(guard.pci_token(), 0x4c47_006c, readback) };
+        if readback & 0x770 != 0x770 {
+            return Err(-5);
+        }
+        Ok(())
+    })();
+    let automatic = guard.write(FRONT_END_POWER, 0x10)
+        .and_then(|()| wait_register(guard, FRONT_END_POWER, |value| value & 0x10 == 0));
+    reset.and(automatic)
+}
+
 /// Bind and save the inactive context. The caller owns the empty channel and
 /// stops both FIFO and GR before restoring this instance and backing pages.
 #[inline(never)]
@@ -975,6 +1000,7 @@ fn verify_context_transfer(
 
     let pci = aperture.guard.pci_token();
     unsafe { nv_rs_bringup_note(pci, 0x4c47_0051, main_bytes as u32) };
+    reset_context_switch(aperture.guard)?;
     aperture.guard.write(0x40802c, 1)?;
     unsafe { nv_rs_bringup_note(pci, 0x4c47_0052, 1) };
     let instance_word = inst_block_word_vidmem(channel.instance);
