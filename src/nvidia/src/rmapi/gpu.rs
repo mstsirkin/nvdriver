@@ -5543,15 +5543,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         if gpu.boot0 == 0 {
             return status::NOT_SUPPORTED;
         }
+        let gp107_p2000 = gpu.pci_device_id == 0x1cba_10de && gpu.arch()[..2] == [0x130, 7];
         // These controls read device facts across GPU architectures.
         match method.id {
             CMD_HOST_CAPS => return host_caps(&system, &gpu.props, params),
             CMD_VIRTUALIZATION_MODE => return virtualization_mode(&system, &gpu.props, params),
             // _nv017850rm: CUDA's licensing query reports no virtual-GPU entries.
-            CMD_BINARY_API_108
-                if gpu.is_gv100()
-                    || (gpu.pci_device_id == 0x1cba_10de && gpu.arch()[..2] == [0x130, 7]) =>
-            {
+            CMD_BINARY_API_108 if gpu.is_gv100() || gp107_p2000 => {
                 params[0] = 0;
                 put(params, 0x84, 0);
                 params[0x3d8] = 0;
@@ -5578,7 +5576,22 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             _ => {}
         }
-        if gpu.pci_device_id == 0x1cba_10de && gpu.arch()[..2] == [0x130, 7] {
+        if gpu.is_gv100() || gp107_p2000 {
+            match method.id {
+                CMD_QUERY_COMPUTE_MODE_RULES => {
+                    put(params, 0, gpu.props.compute_mode_rules);
+                    return status::OK;
+                }
+                CMD_ACQUIRE_COMPUTE_MODE_RESERVATION => {
+                    return acquire_reservation(&mut gpu.props, object.client);
+                }
+                CMD_RELEASE_COMPUTE_MODE_RESERVATION => {
+                    return release_reservation(&mut gpu.props, object.client);
+                }
+                _ => {}
+            }
+        }
+        if gp107_p2000 {
             match method.id {
                 CMD_CLASS_LIST => return class_db::gp107_p2000_classes(params),
                 CMD_NUM_SUBDEVICES => {
@@ -5702,16 +5715,6 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 status::OK
             }
             CMD_SIMULATION_INFO => simulation_info(&gpu.props, params),
-            CMD_QUERY_COMPUTE_MODE_RULES => {
-                put(params, 0, gpu.props.compute_mode_rules);
-                status::OK
-            }
-            CMD_ACQUIRE_COMPUTE_MODE_RESERVATION => {
-                acquire_reservation(&mut gpu.props, object.client)
-            }
-            CMD_RELEASE_COMPUTE_MODE_RESERVATION => {
-                release_reservation(&mut gpu.props, object.client)
-            }
             CMD_ARCH_INFO => arch_info(gpu, params),
             // 0x20801702 `_nv058224rm` [D]: NV2080_CTRL_CMD_MC_SERVICE_INTERRUPTS (4 bytes).
             CMD_MC_SERVICE_INTERRUPTS => status::OK,
