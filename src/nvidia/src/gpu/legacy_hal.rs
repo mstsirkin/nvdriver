@@ -1411,6 +1411,63 @@ pub mod fifo {
         [w0, w1]
     }
 
+    /// GP107 runlist channel entry. The second word is the video-memory
+    /// instance page, as observed at stock `_nv028203rm` before submission.
+    pub const fn encode_gp107_runlist_channel(
+        chid: u32,
+        runqueue: u32,
+        instance: u64,
+    ) -> Option<[u32; 2]> {
+        if chid > 0xfff
+            || runqueue > 1
+            || instance == 0
+            || instance & 0xfff != 0
+            || instance >> 40 != 0
+        {
+            return None;
+        }
+        Some([chid | (runqueue << 14), (instance >> 12) as u32])
+    }
+
+    /// GP107 group entry with a six-bit channel count followed by a zero word.
+    pub const fn encode_gp107_runlist_group(
+        group: u32,
+        channels: u32,
+        scale: u32,
+        timeout: u32,
+    ) -> Option<[u32; 2]> {
+        if group > 0xfff || channels == 0 || channels > 63 || scale > 15 || timeout > 255 {
+            return None;
+        }
+        Some([
+            group | 0x2000 | (scale << 14) | (timeout << 18) | (channels << 26),
+            0,
+        ])
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn gp107_runlist_matches_stock_submit() {
+        assert_eq!(
+            encode_gp107_runlist_group(2, 1, 3, 128),
+            Some([0x0600_e002, 0])
+        );
+        assert_eq!(
+            encode_gp107_runlist_group(7, 8, 4, 128),
+            Some([0x2201_2007, 0])
+        );
+        assert_eq!(
+            encode_gp107_runlist_channel(2, 0, 0xff07_c000),
+            Some([2, 0xff07c])
+        );
+        assert_eq!(
+            encode_gp107_runlist_channel(9, 1, 0xff00_9000),
+            Some([0x4009, 0xff009])
+        );
+        assert_eq!(encode_gp107_runlist_group(2, 64, 3, 128), None);
+        assert_eq!(encode_gp107_runlist_channel(2, 0, 0xff07_c001), None);
+    }
+
     /// Exact `_nv028203rm` + `_nv028191rm`: runlist base/submit + pending poll.
     pub const fn encode_runlist_submit_mmio(
         base_page: u32,
