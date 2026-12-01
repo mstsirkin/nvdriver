@@ -817,6 +817,7 @@ pub struct Channel {
     pub userd_memory: u32,
     pub userd_base: Option<u64>,
     pub userd: u64,
+    pub mapping_owner: u64,
     pub instance: Instance,
     pub gpfifo: u64,
     pub entries: u32,
@@ -872,9 +873,17 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     pub shares: Slab<Share, 0, A>,
     pub channels: Slab<Channel, 0, A>,
     pub objects: Slab<Object, 0, A>,
+    userd_pages: Slab<MappedUserdPage, 0, A>,
     /// OBJSYS+0x180 `currentChannelUniqueId`: pre-incremented for every channel (`cid`)
     /// and every group (`tsgUniqueId`).
     pub unique: u32,
+}
+
+#[derive(Clone, Copy)]
+struct MappedUserdPage {
+    gpu: u32,
+    block: u32,
+    owner: u64,
 }
 
 impl<A: RmAlloc> Default for Table<A> {
@@ -942,6 +951,7 @@ pub struct ChannelRequest<'a> {
     /// Isolation id of the caller's channel ids. The original uses (domain, process id,
     /// subprocess id) of the client; here the file the client was allocated through.
     pub owner: u64,
+    pub mapping_owner: u64,
     pub params: &'a mut [u8],
     /// `server::Scope::internal`.
     pub internal: &'a dyn Fn(u32, u32) -> Option<u32>,
@@ -971,6 +981,7 @@ impl<A: RmAlloc> Table<A> {
             shares: Slab::new(),
             channels: Slab::new(),
             objects: Slab::new(),
+            userd_pages: Slab::new(),
             unique: 0,
         }
     }
@@ -1054,6 +1065,7 @@ impl<A: RmAlloc> Table<A> {
         owner: u64,
         kernel: &KernelIds,
         owner_of: &dyn Fn(u32) -> Option<u64>,
+        mapping_owner: Option<u64>,
     ) -> Option<u32> {
         let mut id = 0;
         while id < kernel.channels {
@@ -1062,7 +1074,14 @@ impl<A: RmAlloc> Table<A> {
                 || self.channels.iter().flatten().any(|channel| {
                     channel.gpu == gpu
                         && channel.id / CHID_BLOCK == block
-                        && owner_of(channel.client) != Some(owner)
+                        && (owner_of(channel.client) != Some(owner)
+                            || mapping_owner.is_some_and(|owner| owner != channel.mapping_owner))
+                })
+                || mapping_owner.is_some_and(|owner| {
+                    self.userd_pages
+                        .iter()
+                        .flatten()
+                        .any(|page| page.gpu == gpu && page.block == block && page.owner != owner)
                 });
             if foreign {
                 id = (block + 1) * CHID_BLOCK;
@@ -1079,6 +1098,54 @@ impl<A: RmAlloc> Table<A> {
             id += 1;
         }
         None
+    }
+
+    /// A CPU mmap covers eight USERD slots. A mapping file retains its
+    /// control file, so the whole page stays reserved to that control owner
+    /// after individual channel handles are freed.
+    pub(crate) fn pin_userd_page(
+        &mut self,
+        channel: &Channel,
+        owner: u64,
+    ) -> Result<Option<usize>, NvStatus> {
+        if channel.userd_base.is_some() || channel.mapping_owner != owner {
+            return Err(status::INVALID_ARGUMENT);
+        }
+        let block = channel.id / CHID_BLOCK;
+        if let Some(page) = self
+            .userd_pages
+            .iter()
+            .flatten()
+            .find(|page| page.gpu == channel.gpu && page.block == block)
+        {
+            return if page.owner == owner {
+                Ok(None)
+            } else {
+                Err(status::INVALID_CLIENT)
+            };
+        }
+        self.userd_pages
+            .insert(MappedUserdPage {
+                gpu: channel.gpu,
+                block,
+                owner,
+            })
+            .map(Some)
+            .ok_or(status::INSUFFICIENT_RESOURCES)
+    }
+
+    pub(crate) fn cancel_userd_pin(&mut self, slot: Option<usize>) {
+        if let Some(slot) = slot {
+            self.userd_pages[slot] = None;
+        }
+    }
+
+    pub(crate) fn close_userd_pages(&mut self, owner: u64) {
+        for entry in self.userd_pages.iter_mut() {
+            if entry.is_some_and(|page| page.owner == owner) {
+                *entry = None;
+            }
+        }
     }
 
     /// 0xa06c `NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS` (20 bytes): hObjectError,
@@ -1543,7 +1610,11 @@ impl<A: RmAlloc> Table<A> {
         };
         // kchannelAllocHwID.
         let kernel = engine.kernel_ids(request.gpu);
-        let Some(id) = self.allocate_channel_id(request.gpu, request.owner, &kernel, owner_of)
+        let mapping_owner = engine
+            .is_gp107(request.gpu)
+            .then_some(request.mapping_owner);
+        let Some(id) =
+            self.allocate_channel_id(request.gpu, request.owner, &kernel, owner_of, mapping_owner)
         else {
             cleanup_rm_group(self, engine);
             return status::NO_MEMORY;
@@ -1672,6 +1743,7 @@ impl<A: RmAlloc> Table<A> {
             userd_memory,
             userd_base,
             userd,
+            mapping_owner: request.mapping_owner,
             instance,
             gpfifo,
             entries,

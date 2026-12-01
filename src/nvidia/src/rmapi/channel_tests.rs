@@ -349,6 +349,7 @@ impl Engine for RecordingEngine {
 pub(super) struct TestOs {
     tokens: u64,
     pub stored: BTreeMap<(OsToken, u64), Vec<u8>>,
+    userd_bar1: Option<u64>,
 }
 
 impl OsMemory for TestOs {
@@ -404,6 +405,11 @@ impl OsMemory for TestOs {
         Err(status::NO_MEMORY)
     }
     fn unmap_video(&mut self, _: u32, _: u64) {}
+    fn map_userd(&mut self, map: &memory::UserdMap) -> Result<u64, NvStatus> {
+        self.userd_bar1
+            .map(|base| base + u64::from(map.chid) * fifo::USERD_BYTES as u64 + map.offset)
+            .ok_or(status::NOT_SUPPORTED)
+    }
     fn map_register(
         &mut self,
         _: u32,
@@ -986,7 +992,9 @@ fn gp107_fifo_class_is_selected_only_for_gp107() {
     world.compute_group(TSG, SHARE);
     let params = ChannelParams::workload(0, NOTIFIER, SHARE).bytes();
     assert_eq!(
-        world.alloc(TSG, CH0, channel::CLASS_GP107_CHANNEL, &params).0,
+        world
+            .alloc(TSG, CH0, channel::CLASS_GP107_CHANNEL, &params)
+            .0,
         status::NOT_SUPPORTED.0
     );
     world.engine.gp107 = true;
@@ -995,9 +1003,94 @@ fn gp107_fifo_class_is_selected_only_for_gp107() {
         status::NOT_SUPPORTED.0
     );
     assert_eq!(
-        world.alloc(TSG, CH0, channel::CLASS_GP107_CHANNEL, &params).0,
+        world
+            .alloc(TSG, CH0, channel::CLASS_GP107_CHANNEL, &params)
+            .0,
         0
     );
+}
+
+#[test]
+fn gp107_userd_mapping_keeps_the_page_with_its_control_owner() {
+    let mut world = World::new();
+    world.engine.gp107 = true;
+    world.engine.kernel.channel_blocks = 1;
+    world.engine.userd_pool = Some(0xfee0_0000);
+    world.compute_group(TSG, SHARE);
+    let params = ChannelParams {
+        userd: 0,
+        userd_offset: 0,
+        ..ChannelParams::workload(0, NOTIFIER, SHARE)
+    };
+    assert_eq!(world.channel(TSG, CH0, &params).0, 0);
+    assert_eq!(world.id(CH0), 8);
+    let caller = world.who;
+    let mut map = [0u8; 0x38];
+    put(&mut map, 0, world.client);
+    put(&mut map, 4, SUBDEVICE);
+    put(&mut map, 8, CH0);
+    map[24..32].copy_from_slice(&0x200u64.to_le_bytes());
+    put(&mut map, 48, 5);
+    let (_, failed, _) = world.call(&caller, escape::RM_MAP_MEMORY, true, &map, &[], &mut []);
+    assert_eq!(word(&failed, 40), status::NOT_SUPPORTED.0);
+    world.os.userd_bar1 = Some(0x70_0fdf_0000);
+    let (rc, output, _) = world.call(&caller, escape::RM_MAP_MEMORY, true, &map, &[], &mut []);
+    assert_eq!((rc, word(&output, 40)), (0, 0));
+    assert_eq!(
+        u64::from_le_bytes(output[32..40].try_into().unwrap()),
+        0x70_0fdf_1000
+    );
+    assert_eq!(word(&output, 44), 0x0300_0000);
+    assert_eq!(world.free(CH0), 0);
+
+    let other = world.root(0x2000);
+    world.populate(other);
+    assert_eq!(
+        world
+            .alloc_in(
+                other,
+                DEVICE,
+                TSG,
+                channel::CLASS_GROUP,
+                &group_params(0, 0, 1)
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc_in(
+                other,
+                TSG,
+                SHARE,
+                channel::CLASS_SHARE,
+                &share_params(SPACE, 1, 0)
+            )
+            .0,
+        0
+    );
+    let allocate_other = |world: &mut World, handle| {
+        let result = world.alloc_in(
+            other,
+            TSG,
+            handle,
+            channel::CLASS_GP107_CHANNEL,
+            &params.bytes(),
+        );
+        assert_eq!(result.0, 0);
+        world
+            .node
+            .classes
+            .channels
+            .channel(other, handle)
+            .unwrap()
+            .id
+    };
+    assert_eq!(allocate_other(&mut world, CH0), 16);
+    world
+        .node
+        .close_full(&mut world.os, &mut world.engine, caller.owner);
+    assert_eq!(allocate_other(&mut world, CH0 + 1), 8);
 }
 
 #[test]
@@ -1375,6 +1468,7 @@ fn image_has_the_words_of_the_traced_kernel_channel() {
                 gpu: GPU,
                 admin: false,
                 owner: 1,
+                mapping_owner: 1,
                 params: &mut params,
                 internal: &generated,
             },
@@ -2110,6 +2204,7 @@ fn work_submit_token_writes_the_notifier() {
                 gpu: GPU,
                 admin: false,
                 owner: 1,
+                mapping_owner: 1,
                 params: &mut params,
                 internal: &generated,
             },

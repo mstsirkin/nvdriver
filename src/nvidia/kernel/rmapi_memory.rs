@@ -9,10 +9,15 @@
 //! The provider holds no state. Allocations are records the C side keeps (bounded in total
 //! pages) and names by a token; every call runs with the node mutex held.
 use nv_rs_abi::NvStatus;
-use nv_rs_core::rmapi::memory::{MappingContext, OsMemory, OsToken};
+use nv_rs_core::rmapi::memory::{MappingContext, OsMemory, OsToken, UserdMap};
 use nv_rs_core::rmapi::status;
 
 extern "C" {
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_os_map_userd(
+        owner: u64, gpu: u32, offset: u64, length: u64, descriptor: i32,
+        protection: u32, address: *mut u64,
+    ) -> u32;
     fn nv_rs_rmapi_os_alloc_pages(
         count: u64,
         page: u64,
@@ -216,6 +221,29 @@ impl OsMemory for KernelOs {
         }
     }
     fn unmap_video(&mut self, _: u32, _: u64) {}
+    fn map_userd(&mut self, mapping: &UserdMap) -> Result<u64, NvStatus> {
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = mapping;
+            Err(status::NOT_SUPPORTED)
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            let slot = super::gp107_userd_bar1(mapping.gpu, mapping.chid)
+                .ok_or(status::NOT_SUPPORTED)?;
+            let offset = slot.checked_add(mapping.offset).ok_or(status::INVALID_ADDRESS)?;
+            let mut address = 0;
+            match unsafe {
+                nv_rs_rmapi_os_map_userd(
+                    mapping.owner, mapping.gpu, offset, mapping.length, mapping.descriptor,
+                    mapping.protection, &mut address,
+                )
+            } {
+                0 => Ok(address),
+                error => Err(NvStatus(error)),
+            }
+        }
+    }
     /// BAR0 register-window mapping (`0xc361` usermode doorbell, `0x90e6` PMC page).
     fn map_register(
         &mut self,
