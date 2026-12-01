@@ -1885,9 +1885,8 @@ fn boot_maxwell_pascal_pre_gsp(
             } else {
                 None
             };
-            let mut guard = unsafe { lease.lock_register_io()? };
             firmware.verify_acr_cycle(
-                &mut guard,
+                lease,
                 shadow,
                 fb_bytes,
                 graphics.as_ref(),

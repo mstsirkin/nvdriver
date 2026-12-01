@@ -8,7 +8,7 @@ use nv_rs_core::gpu::{
     gp107_wpr::{self, GraphicsFirmware, Sec2Firmware},
 };
 
-use crate::{dma::LinuxDma, firmware_pack::FirmwareBytes, gp107_gr::{NonContextInit, GOLDEN_BUFFER_BYTES}, gpu::LockedGpuRegisters};
+use crate::{dma::LinuxDma, firmware_pack::FirmwareBytes, gp107_gr::{NonContextInit, GOLDEN_BUFFER_BYTES}, gpu::{GpuLease, LockedGpuRegisters}};
 
 const REGION_BYTES: u32 = 0x40000;
 
@@ -1391,8 +1391,21 @@ impl PreparedFirmware {
     /// through signed unload and readback of the restored framebuffer.
     #[inline(never)]
     pub(crate) fn verify_acr_cycle(
-        &self, guard: &mut LockedGpuRegisters, shadow: u64, fb_bytes: u64, graphics: Option<&NonContextInit>, probe_context: bool,
+        &self, lease: &GpuLease, shadow: u64, fb_bytes: u64, graphics: Option<&NonContextInit>, probe_context: bool,
     ) -> Result<(), i32> {
+        self.with_acr_cycle(lease, shadow, fb_bytes, graphics, probe_context, |_| Ok(()))
+    }
+
+    /// Runs an operation with the signed firmware, graphics buffers and DMA
+    /// mapping owned by this scope. The operation runs outside the register
+    /// lock and rollback runs after reacquiring it.
+    #[inline(never)]
+    fn with_acr_cycle(
+        &self, lease: &GpuLease, shadow: u64, fb_bytes: u64,
+        graphics: Option<&NonContextInit>, probe_context: bool,
+        operation: impl FnOnce(&mut ActiveAcrCycle<'_>) -> Result<(), i32>,
+    ) -> Result<(), i32> {
+        let mut guard = unsafe { lease.lock_register_io()? };
         let protected = shadow.checked_add(u64::from(REGION_BYTES)).ok_or(-22)?;
         let code = protected.checked_add(u64::from(REGION_BYTES)).ok_or(-22)?;
         let instance = code.checked_add(0x10000).ok_or(-22)?;
@@ -1412,7 +1425,7 @@ impl PreparedFirmware {
             return Err(-22);
         }
 
-        let before = wpr_bounds(guard)?;
+        let before = wpr_bounds(&mut guard)?;
         let pci = guard.pci_token();
         for (index, (lo, hi)) in before.iter().enumerate() {
             unsafe {
@@ -1423,9 +1436,9 @@ impl PreparedFirmware {
                 return Err(-16);
             }
         }
-        avoid_protected(guard, shadow, end)?;
+        avoid_protected(&mut guard, shadow, end)?;
 
-        let sec2_mask = engine_pmc_mask(guard, 0x0d)?;
+        let sec2_mask = engine_pmc_mask(&mut guard, 0x0d)?;
         let sec2_pmc = guard.read(PMC_ENABLE)?;
         // The firmware's own fuse chooses the unload signature independently
         // of which SEC2 signature was selected for ACR load.
@@ -1437,42 +1450,72 @@ impl PreparedFirmware {
         let mut page_tables = ImageBuffer::allocate(INSTANCE_BYTES)?;
         instance_image(instance, code, CODE_VA, self.load.size, 0, page_tables.bytes_mut())?;
         let mut original = ImageBuffer::allocate((end - shadow) as usize)?;
-        let mut aperture = Aperture::open(guard)?;
-        let saved = read_snapshot(&mut aperture, shadow, original.bytes_mut());
-        let result = match saved {
-            Ok(()) => (|| {
-                let flush = scratch.map(|_| ContextFlushPage::install(aperture.guard)).transpose()?;
-                let result = run_acr_transaction(
-                    &mut aperture, shadow, code, instance, &self.shadow, &self.load,
-                    &page_tables, &acr, &unload, &unload_image, &original,
-                    before, sec2_mask, sec2_pmc, graphics, scratch,
-                );
-                let restored = flush.map(|page| page.restore(aperture.guard)).transpose();
-                restored.and(result)
-            })(),
-            Err(error) => Err(error),
+        let mut aperture = Aperture::open(&mut guard)?;
+        let staging = read_snapshot(&mut aperture, shadow, original.bytes_mut()).and_then(|()| {
+            scratch.map(|_| ContextFlushPage::install(aperture.guard)).transpose()
+        });
+        let flush = match staging {
+            Ok(flush) => flush,
+            Err(error) => return aperture.close().and(Err(error)),
         };
-        aperture.close().and(result)
+        let mut cycle = ActiveAcrCycle {
+            shadow, code, instance, unload: &unload, unload_image, original, before,
+            sec2_mask, sec2_pmc, scratch: scratch.is_some(),
+            state: AcrState::default(),
+            flush,
+        };
+        let started = start_acr_transaction(
+            &mut aperture, shadow, code, instance, &self.shadow, &self.load,
+            &page_tables, &acr, cycle.unload, sec2_mask, graphics, scratch,
+            &mut cycle.state,
+        );
+        if let Err(error) = started {
+            let restore = cycle.restore(&mut aperture);
+            return aperture.close().and(restore).and(Err(error));
+        }
+        if let Err(error) = aperture.close() {
+            return cycle.stop(&mut guard).and(Err(error));
+        }
+        drop(guard);
+        let result = operation(&mut cycle);
+        let mut guard = unsafe { lease.lock_register_io()? };
+        cycle.stop(&mut guard).and(result)
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-#[inline(never)]
-fn run_acr_transaction(
-    aperture: &mut Aperture<'_>, shadow: u64, code: u64, instance: u64,
-    wpr_image: &ImageBuffer, firmware: &ImageBuffer, page_tables: &ImageBuffer,
-    acr: &AcrFirmware<'_>, unload: &AcrFirmware<'_>, unload_image: &ImageBuffer,
-    original: &ImageBuffer, before: [(u64, u64); 2], sec2_mask: u32, sec2_pmc: u32, graphics: Option<&NonContextInit>, scratch: Option<u64>,
-) -> Result<(), i32> {
-    let mut state = AcrState::default();
-    let tested = start_acr_transaction(
-        aperture, shadow, code, instance, wpr_image, firmware, page_tables,
-        acr, unload, sec2_mask, graphics, scratch, &mut state,
-    );
-    restore_acr_transaction(
-        aperture, shadow, code, instance, unload, unload_image, original,
-        before, sec2_mask, sec2_pmc, scratch.is_some(), state,
-    ).and(tested)
+struct ActiveAcrCycle<'firmware> {
+    shadow: u64,
+    code: u64,
+    instance: u64,
+    unload: &'firmware AcrFirmware<'firmware>,
+    unload_image: ImageBuffer,
+    original: ImageBuffer,
+    before: [(u64, u64); 2],
+    sec2_mask: u32,
+    sec2_pmc: u32,
+    scratch: bool,
+    state: AcrState,
+    flush: Option<ContextFlushPage>,
+}
+
+impl ActiveAcrCycle<'_> {
+    #[inline(never)]
+    fn stop(&mut self, guard: &mut LockedGpuRegisters) -> Result<(), i32> {
+        let mut aperture = Aperture::open(guard)?;
+        let restored = self.restore(&mut aperture);
+        aperture.close().and(restored)
+    }
+
+    #[inline(never)]
+    fn restore(&mut self, aperture: &mut Aperture<'_>) -> Result<(), i32> {
+        let restored = restore_acr_transaction(
+            aperture, self.shadow, self.code, self.instance, self.unload,
+            &self.unload_image, &self.original, self.before, self.sec2_mask,
+            self.sec2_pmc, self.scratch, &self.state,
+        );
+        let flushed = self.flush.take().map(|page| page.restore(aperture.guard)).transpose();
+        flushed.and(restored)
+    }
 }
 
 #[derive(Default)]
@@ -1578,7 +1621,7 @@ fn start_acr_transaction(
 fn restore_acr_transaction(
     aperture: &mut Aperture<'_>, shadow: u64, code: u64, instance: u64,
     unload: &AcrFirmware<'_>, unload_image: &ImageBuffer, original: &ImageBuffer,
-    before: [(u64, u64); 2], sec2_mask: u32, sec2_pmc: u32, scratch: bool, state: AcrState,
+    before: [(u64, u64); 2], sec2_mask: u32, sec2_pmc: u32, scratch: bool, state: &AcrState,
 ) -> Result<(), i32> {
     let pci = aperture.guard.pci_token();
     let sec2_reset = if state.touched_sec2 {
