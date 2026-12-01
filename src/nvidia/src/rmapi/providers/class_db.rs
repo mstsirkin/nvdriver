@@ -45,8 +45,13 @@ const GP107_P2000_CLASSES: [u32; 105] = [
 pub fn gp107_p2000_classes(params: &mut [u8]) -> NvStatus {
     let (count, entries) = params.split_at_mut(4);
     count.copy_from_slice(&(GP107_P2000_CLASSES.len() as u32).to_le_bytes());
-    for (word, &class) in entries.chunks_exact_mut(4).zip(GP107_P2000_CLASSES.iter()) {
-        word.copy_from_slice(&core::hint::black_box(class).to_le_bytes());
+    for (word, &class) in entries
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(&GP107_P2000_CLASSES)
+    {
+        *word = core::hint::black_box(class).to_le_bytes();
     }
     status::OK
 }
