@@ -1489,41 +1489,54 @@ impl LiveEngine {
         if self.gr_ctx_vram == 0 || main_sz == 0 {
             return (0, 0);
         }
+        // GP107's FECS image ends partway through a page. UVM must map that
+        // page too, while the clone copies only the bytes FECS produced.
+        let mapping_size = if self.gp107.is_some() {
+            main_sz.div_ceil(0x1000) * 0x1000
+        } else {
+            main_sz
+        };
         for slot in self.tsg_gr_ctxs.iter() {
             if slot.active && slot.group_id == group_id {
-                return (slot.vram, main_sz);
+                return (slot.vram, mapping_size);
             }
         }
         if let Some(pos) = self.tsg_gr_ctxs.iter().position(|s| !s.active) {
             let vram = if self.tsg_gr_ctxs.as_slice()[pos].vram != 0 {
                 self.tsg_gr_ctxs.as_slice()[pos].vram
             } else {
-                match self.alloc_vram(main_sz, 0x1000) {
+                match self.alloc_vram(mapping_size, 0x1000) {
                     Some(v) => v,
                     None => return (self.gr_ctx_vram, main_sz),
                 }
             };
             self.pramin_copy(vram, self.gr_ctx_vram, main_sz);
+            if mapping_size > main_sz {
+                self.pramin_zero(vram + main_sz, mapping_size - main_sz);
+            }
             self.flush_bus();
             self.tsg_gr_ctxs.as_mut_slice()[pos] = TsgGrCtx {
                 active: true,
                 group_id,
                 vram,
             };
-            return (vram, main_sz);
+            return (vram, mapping_size);
         }
-        let vram = match self.alloc_vram(main_sz, 0x1000) {
+        let vram = match self.alloc_vram(mapping_size, 0x1000) {
             Some(v) => v,
             None => return (self.gr_ctx_vram, main_sz),
         };
         self.pramin_copy(vram, self.gr_ctx_vram, main_sz);
+        if mapping_size > main_sz {
+            self.pramin_zero(vram + main_sz, mapping_size - main_sz);
+        }
         self.flush_bus();
         let _ = self.tsg_gr_ctxs.push(TsgGrCtx {
             active: true,
             group_id,
             vram,
         });
-        (vram, main_sz)
+        (vram, mapping_size)
     }
 
     /// Returns `(va, phys, size)` triples for the 3 global GR circular buffers
