@@ -1158,6 +1158,13 @@ fn run_acr_transaction(
                         (0x4c47_005c, FECS + 0x100),
                         (0x4c47_005d, FECS + 0xb00),
                         (0x4c47_005e, 0x40060c),
+                        (0x4c47_00a0, 0x100e60),
+                        (0x4c47_00a1, 0x259c),
+                        (0x4c47_00a2, 0x400100),
+                        (0x4c47_00a3, 0x400108),
+                        (0x4c47_00a4, 0x400138),
+                        (0x4c47_00a5, GPCCS + 0x800),
+                        (0x4c47_00a6, 0x2640),
                     ] {
                         if let Ok(value) = aperture.guard.read(register) {
                             unsafe { nv_rs_bringup_note(pci, code, value) };
