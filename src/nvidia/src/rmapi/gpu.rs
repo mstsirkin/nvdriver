@@ -2864,6 +2864,7 @@ pub fn pci_bar_info(bars: &PciBars, params: &mut [u8]) -> NvStatus {
 pub fn gpu_name_string(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
     let flags = get(params, 0);
     let name: &[u8] = match gpu.pci_device_id >> 16 {
+        0x1cba => b"Quadro P2000",
         0x1db5 => b"Tesla V100-SXM2-32GB",
         0x1db1 => b"Tesla V100-SXM2-16GB",
         0x1db4 => b"Tesla V100-PCIE-16GB",
@@ -2894,10 +2895,13 @@ pub fn gpu_name_string(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
 
 /// 0x20800111 `NV2080_CTRL_CMD_GPU_GET_SHORT_NAME_STRING` (`_nv057842rm` [A], 64 bytes).
 pub fn gpu_short_name_string(params: &mut [u8]) -> NvStatus {
+    write_gpu_short_name(b"GV100GL-A", params)
+}
+
+fn write_gpu_short_name(short: &[u8], params: &mut [u8]) -> NvStatus {
     clear(params);
-    let short = b"GV100GL-A";
     for (index, &byte) in short.iter().enumerate() {
-        params[index] = byte;
+        params[index] = core::hint::black_box(byte);
     }
     status::OK
 }
@@ -5394,6 +5398,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     return bif::supported_gpu_atomics(&gpu.props.atomics, params);
                 }
                 CMD_SIMULATION_INFO => return simulation_info(&gpu.props, params),
+                CMD_GPU_NAME_STRING => return gpu_name_string(gpu, params),
+                CMD_GPU_SHORT_NAME_STRING => {
+                    return write_gpu_short_name(b"GP107GL-A", params);
+                }
                 CMD_PCI_BAR_INFO => {
                     let Some(bars) = &gpu.bars else {
                         return status::NOT_SUPPORTED;
