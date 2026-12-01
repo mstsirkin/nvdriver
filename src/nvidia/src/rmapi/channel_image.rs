@@ -61,6 +61,20 @@ pub struct PdbWords {
 }
 
 impl PdbWords {
+    pub fn gp107(directory: &PageDir) -> Self {
+        use crate::gpu::legacy_hal::mmu_v2_pascal::{encode_inst_pdb, Aperture};
+        let aperture = if directory.sysmem {
+            Aperture::SysMemCoh
+        } else {
+            Aperture::VideoMemory
+        };
+        let pdb = encode_inst_pdb(directory.address, aperture, directory.sysmem, true, 0, 0);
+        Self {
+            lo: pdb.word_200,
+            hi: pdb.word_204,
+        }
+    }
+
     /// `kgmmuInstBlkPageDirBaseGet_GV100`: version-2 page tables with 64 KiB big pages;
     /// the fault-replay bits when the space takes replayable faults. A directory in
     /// system memory is taken as coherent and volatile (the original derives both from
