@@ -3348,11 +3348,20 @@ pub fn gr_info_for_arch(
         tpc_count += mask.count_ones();
     }
     let (sms_per_tpc, sm_version) = gr_arch_sm_params(arch);
+    let gp107 = arch[..2] == [0x130, 7];
     let sm_count = tpc_count * sms_per_tpc;
     for i in 0..count {
         let idx = get(nested, 8 * i);
         if idx > 0x39 {
             return status::INVALID_ARGUMENT;
+        }
+        if gp107 {
+            put(
+                nested,
+                8 * i + 4,
+                gp107_gr_info_word(idx, gpc_count, tpc_count),
+            );
+            continue;
         }
         let val: u32 = match idx {
             0x00 => 0x8,
@@ -3383,6 +3392,29 @@ pub fn gr_info_for_arch(
         put(nested, 8 * i + 4, val);
     }
     status::OK
+}
+
+/// GP107's graphics limits and one SM per active TPC. The table follows the
+/// same NV2080 GR indices as the stock P2000 CUDA discovery transcript.
+fn gp107_gr_info_word(index: u32, gpc_count: u32, tpc_count: u32) -> u32 {
+    match index {
+        0x00 | 0x2a => 8,
+        0x03 => 0x200,
+        0x05 => 0x10,
+        0x07 => gpc_count,
+        0x08 | 0x09 => tpc_count,
+        0x0c => 0x601,
+        0x0d => 0x40,
+        0x0e | 0x11 | 0x12 => 0x20,
+        0x0f | 0x10 => 0xa0,
+        0x14 | 0x15 | 0x1b | 0x1f | 0x2c | 0x2d | 0x2e => 2,
+        0x16 | 0x19 | 0x25 => 4,
+        0x17 | 0x1e => 3,
+        0x18 | 0x1a | 0x1c | 0x20 | 0x35 => 1,
+        0x1d => tpc_count * 128,
+        0x34 => 0xf,
+        _ => 0,
+    }
 }
 
 /// 0x20801227 `NV2080_CTRL_CMD_GR_GET_CAPS_V2` (`_nv058160rm` [D], 48 bytes).
@@ -5501,6 +5533,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 CMD_ARCH_INFO => return arch_info(gpu, params),
                 CMD_PCI_INFO => return pci_info(gpu, params),
                 CMD_GPU_INFO_V2 => return gpu_info_v2_for_device(None, params),
+                CMD_GR_INFO => {
+                    let Some(fs) = &gpu.gr_fs else {
+                        return status::NOT_SUPPORTED;
+                    };
+                    return gr_info_for_arch(gpu.arch(), fs, params, self.nested);
+                }
                 CMD_GPU_GID_INFO if gpu.uuid != [0; 16] => {
                     return gpu_gid_info(entry.gpu_id, gpu, params);
                 }
