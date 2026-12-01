@@ -762,10 +762,13 @@ impl ScratchChannel {
         // only this runlist while the probe owns it (Nouveau gk104_runl_allow).
         masked_write(guard, 0x2630, 1 << self.runlist, 0)?;
         let _ = guard.read(0x2630)?;
+        self.note_fifo_state(guard, 0x4c47_0070)?;
         guard.write(control, inst_block_word_vidmem(self.instance))?;
+        self.note_fifo_state(guard, 0x4c47_0080)?;
         masked_write(guard, control + 4, 0x400, 0x400)?;
         let submitted = self.submit(guard, 2);
         if submitted.is_err() {
+            self.note_fifo_state(guard, 0x4c47_0090)?;
             unsafe {
                 nv_rs_bringup_note(
                     guard.pci_token(), 0x4c47_0067, guard.read(0x2284 + self.runlist * 8)?,
@@ -780,6 +783,18 @@ impl ScratchChannel {
             return Err(-5);
         }
         unsafe { nv_rs_bringup_note(guard.pci_token(), 0x4c47_0060, self.runlist << 16 | self.chid) };
+        Ok(())
+    }
+
+    fn note_fifo_state(&self, guard: &mut LockedGpuRegisters, code: u32) -> Result<(), i32> {
+        let control = 0x800000 + self.chid * 8;
+        for (index, register) in [
+            0x2100, 0x252c, control, control + 4, 0x2a04, 0x2270,
+            0x2280 + self.runlist * 8, 0x2284 + self.runlist * 8,
+        ].into_iter().enumerate() {
+            let value = guard.read(register)?;
+            unsafe { nv_rs_bringup_note(guard.pci_token(), code + index as u32, value) };
+        }
         Ok(())
     }
 
