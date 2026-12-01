@@ -2553,8 +2553,6 @@ pub struct GpuProps {
     pub sw_state_persistence: bool,
     /// GPU+0x1e38: compute-prohibited / drain-and-reset toggle (`0x20800143` `_nv057903rm`, `0x20800144` `_nv057811rm`).
     pub byte_1e38: bool,
-    /// Per-device CUDA limit refcount (`0x801909` `_nv022243rm` `device+0x198`).
-    pub cuda_limit_refs: u32,
     /// `perf+0x881c8`: active clocking / power-mizer boost refcount (`0x2080a005`/`0x2080a006`).
     pub perf_boost_count: u32,
     /// `_nv029075rm+0x16c[0..3]`: resource lock counts (`0x20808163`/`0x20808164`).
@@ -2601,7 +2599,6 @@ impl GpuProps {
             watchdog: Watchdog::new(),
             sw_state_persistence: false,
             byte_1e38: false,
-            cuda_limit_refs: 0,
             perf_boost_count: 0,
             resource_locks: [0; 3],
             rc_clean_err_hist: [0; 2],
@@ -3600,6 +3597,8 @@ pub struct Entry {
     pub watchdog: Requests,
     /// VA mode of a device (`NV_DEVICE_ALLOCATION_VAMODE_*`).
     pub va_mode: u32,
+    /// CUDA limit requests on this RM device object (`_nv022243rm`, Device+0x198).
+    pub cuda_limit_refs: u32,
     /// A device made without VA flags and sizes: its default address space is the plain one.
     pub va_plain: bool,
 }
@@ -3947,6 +3946,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             cache_instance: self.gpus.instance_of(gpu_id).map(|instance| instance as u8),
             watchdog: Requests::default(),
             va_mode: get(params, 48),
+            cuda_limit_refs: 0,
             va_plain: flags == 0 && va_size == 0 && va_start == 0 && va_limit == 0,
         })
     }
@@ -3979,6 +3979,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             cache_instance: device.cache_instance,
             watchdog: Requests::default(),
             va_mode: 0,
+            cuda_limit_refs: 0,
             va_plain: false,
         })
     }
@@ -4930,6 +4931,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             cache_instance: None,
             watchdog: Requests::default(),
             va_mode: 0,
+            cuda_limit_refs: 0,
             va_plain: false,
         })
     }
@@ -5365,6 +5367,19 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         match method.id {
             CMD_HOST_CAPS => return host_caps(&system, &gpu.props, params),
             CMD_VIRTUALIZATION_MODE => return virtualization_mode(&system, &gpu.props, params),
+            CMD_PERF_SET_CUDA_LIMIT if gpu.is_gv100() || gp107_p2000 => {
+                let Some(device) = self.classes.find_mut(object.client, object.handle) else {
+                    return status::INVALID_OBJECT;
+                };
+                if params[0] != 0 {
+                    device.cuda_limit_refs = device.cuda_limit_refs.wrapping_add(1);
+                } else if device.cuda_limit_refs == 0 {
+                    return status::INVALID_REQUEST;
+                } else {
+                    device.cuda_limit_refs -= 1;
+                }
+                return status::OK;
+            }
             // _nv017850rm: CUDA's licensing query reports no virtual-GPU entries.
             CMD_BINARY_API_108 if gpu.is_gv100() || gp107_p2000 => {
                 params[0] = 0;
@@ -5731,18 +5746,6 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_GPU_COMPUTE_POLICY => {
                 clear(params);
                 put(params, 0, 1);
-                status::OK
-            }
-            // 0x801909 `_nv022243rm` [D]: per-device CUDA limit refcount.
-            CMD_PERF_SET_CUDA_LIMIT => {
-                if params[0] == 0 {
-                    if gpu.props.cuda_limit_refs == 0 {
-                        return NvStatus(0x3f);
-                    }
-                    gpu.props.cuda_limit_refs -= 1;
-                } else {
-                    gpu.props.cuda_limit_refs = gpu.props.cuda_limit_refs.saturating_add(1);
-                }
                 status::OK
             }
             CMD_PERF_BOOST => status::OK,
