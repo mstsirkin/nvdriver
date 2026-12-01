@@ -5181,6 +5181,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             // The GPU left the driver while the object was alive.
             return status::INVALID_STATE;
         };
+        // These queries use system PCI and virtualization facts rather than
+        // GV100 engine state. Share the handlers with the legacy device path.
+        match method.id {
+            CMD_HOST_CAPS => return host_caps(&system, &gpu.props, params),
+            CMD_VIRTUALIZATION_MODE => return virtualization_mode(&system, &gpu.props, params),
+            _ => {}
+        }
         if !gpu.is_gv100() {
             // The bodies below were established for a GV100 only.
             return status::NOT_SUPPORTED;
@@ -5227,7 +5234,6 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 put(params, 12, NVLINK_MASK);
                 status::OK
             }
-            CMD_VIRTUALIZATION_MODE => virtualization_mode(&system, &gpu.props, params),
             CMD_SIMULATION_INFO => simulation_info(&gpu.props, params),
             CMD_QUERY_COMPUTE_MODE_RULES => {
                 put(params, 0, gpu.props.compute_mode_rules);
@@ -6018,7 +6024,6 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 put(params, 4, 100);
                 status::OK
             }
-            CMD_HOST_CAPS => host_caps(&system, &gpu.props, params),
             CMD_ENGINES => {
                 let stage = gpu.engine_stage();
                 // The handler takes the GPU's device lock itself (`_nv054100rm`), which
