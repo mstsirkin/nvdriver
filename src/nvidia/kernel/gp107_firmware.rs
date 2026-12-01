@@ -1423,6 +1423,7 @@ impl PreparedFirmware {
                 template_bytes: cycle.state.context_bytes as u64,
                 globals: channel.data + GOLDEN_BUFFER_OFFSET as u64,
                 userd_pool: channel.userd_pool(),
+                userd_bar_va: channel.userd_bar_va,
                 graphics_runlist: channel.runlist,
             })
         })
@@ -1575,12 +1576,17 @@ pub(crate) struct Gp107RuntimeResources {
     pub(crate) template_bytes: u64,
     globals: u64,
     userd_pool: u64,
+    userd_bar_va: u64,
     pub(crate) graphics_runlist: u32,
 }
 
 impl Gp107RuntimeResources {
     pub(crate) fn userd_slot(&self, chid: u32) -> Option<u64> {
         (chid < USERD_CHANNELS).then(|| self.userd_pool + u64::from(chid) * USERD_STRIDE)
+    }
+
+    pub(crate) fn userd_bar1_slot(&self, chid: u32) -> Option<u64> {
+        (chid < USERD_CHANNELS).then(|| self.userd_bar_va + u64::from(chid) * USERD_STRIDE)
     }
 
     pub(crate) fn global_mappings(&self) -> [(u64, u64, u64); 3] {

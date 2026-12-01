@@ -4651,6 +4651,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 gpu: device.gpu_id,
                 admin: scope.caller.admin,
                 owner,
+                mapping_owner: scope.caller.owner,
                 params,
                 internal: scope.internal,
             },
@@ -5066,6 +5067,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             Some(Kind::Channel) => {
                 let channel = self.classes.channels.channel(object.client, object.handle);
+                self.classes
+                    .memory
+                    .drop_mappings(object.client, object.handle, |_| {});
                 self.classes
                     .channels
                     .channel_free(&mut *self.engine, object.client, object.handle);

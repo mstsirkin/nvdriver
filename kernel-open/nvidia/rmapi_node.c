@@ -153,6 +153,9 @@ struct nv_rs_rmapi_file {
      * must not count for a later GPU that reuses the minor number. */
     unsigned int generation;
     struct file *control;
+    /* USERD can be mapped before REGISTER_FD. Hold a separate reference
+     * to the requesting control file until the device file and its VMAs close. */
+    struct file *userd_control;
     wait_queue_head_t wait;
     /* bit 0 = a dataless OS event was posted to this file (nv_rs_rmapi_file_post) */
     unsigned long events;
@@ -527,6 +530,8 @@ u32 nv_rs_rmapi_os_add_context(s32 descriptor, u32 protection, u64 token, u64 pa
 u32 nv_rs_rmapi_os_map_register(u64 offset, u64 length, bool write_only, s32 descriptor,
                                 u64 *address);
 u32 nv_rs_rmapi_os_map_video(u64 offset, u64 length, s32 descriptor, u64 *address);
+u32 nv_rs_rmapi_os_map_userd(u64 owner, u32 gpu, u64 offset, u64 length,
+                             s32 descriptor, u32 protection, u64 *address);
 u32 nv_rs_rmapi_os_kernel_write(u64 token, u64 offset, const u8 *bytes, size_t length);
 u32 nv_rs_rmapi_os_page_phys(u64 token, u64 page_index, u64 *phys);
 u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out);
@@ -1138,6 +1143,84 @@ u32 nv_rs_rmapi_os_map_video(u64 offset, u64 length, s32 descriptor, u64 *addres
     return status;
 }
 
+struct nv_rs_userd_control_lookup {
+    u64 owner;
+    struct file *file;
+};
+
+static int nv_rs_find_userd_control(const void *data, struct file *file, unsigned int fd)
+{
+    struct nv_rs_userd_control_lookup *lookup = (void *)data;
+    struct nv_rs_rmapi_file *context = file->private_data;
+    (void)fd;
+    if (file->f_op != &nv_rs_rmapi_operations || !context || context->owner != lookup->owner)
+        return 0;
+    lookup->file = get_file(file);
+    return 1;
+}
+
+u32 nv_rs_rmapi_os_map_userd(u64 owner, u32 gpu, u64 offset, u64 length,
+                            s32 descriptor, u32 protection, u64 *address)
+{
+    struct nv_rs_userd_control_lookup lookup = { .owner = owner };
+    struct nv_rs_rmapi_gpu_node *node;
+    struct nv_rs_rmapi_file *context;
+    struct nv_rs_rmapi_file *control;
+    struct file *target;
+    u64 page = offset & PAGE_MASK;
+    u32 device_id;
+    u32 status = NV_RS_STATUS_INVALID_ARGUMENT;
+
+    if (!address || !length || length > PAGE_SIZE - (offset & ~PAGE_MASK))
+        return status;
+    target = fget(descriptor);
+    if (!target)
+        return status;
+    context = target->private_data;
+    if (target->f_op != &nv_rs_rmapi_gpu_operations || !context || context->gpu < 0 ||
+        context->gpu >= NV_RS_RMAPI_MAX_GPUS)
+        goto done;
+    node = &nv_rs_rmapi_gpu_nodes[context->gpu];
+    if (!node->live || node->generation != context->generation || !node->bar1 ||
+        !node->pdev || page > node->bar1_size || PAGE_SIZE > node->bar1_size - page)
+        goto done;
+    device_id = ((u32)pci_domain_nr(node->pdev->bus) & 0xffffu) << 16 |
+                (u32)node->pdev->bus->number << 8 | PCI_SLOT(node->pdev->devfn);
+    if (device_id != gpu)
+        goto done;
+    if (context->control) {
+        control = context->control->private_data;
+        if (control->owner != owner)
+            goto done;
+    }
+    if (context->mapping.valid) {
+        /* Eight channel objects refer to slots in this same CPU page. */
+        status = NV_RS_STATUS_STATE_IN_USE;
+        if (!context->userd_control || context->mapping.io_phys != node->bar1 + page ||
+            context->mapping.protection != protection)
+            goto done;
+        control = context->userd_control->private_data;
+        if (control->owner != owner)
+            goto done;
+    } else {
+        iterate_fd(current->files, 0, nv_rs_find_userd_control, &lookup);
+        if (!lookup.file)
+            goto done;
+        context->userd_control = lookup.file;
+        context->mapping.is_io = true;
+        context->mapping.io_phys = node->bar1 + page;
+        context->mapping.io_bytes = PAGE_SIZE;
+        context->mapping.protection = protection;
+        context->mapping.caching = 6;
+        smp_store_release(&context->mapping.valid, 1);
+    }
+    *address = node->bar1 + offset;
+    status = 0;
+done:
+    fput(target);
+    return status;
+}
+
 /* The release of GPU-cacheable system memory. The original writes 1 to the BAR0
  * registers 0x70000, 0x70010 and 0x70004 and polls each; that needs the GPU's register
  * mapping, which these nodes do not have. Counted, nothing else. */
@@ -1261,6 +1344,8 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
     mutex_unlock(&nv_rs_rmapi_lock);
     if (context->control)
         fput(context->control);
+    if (context->userd_control)
+        fput(context->userd_control);
     kfree(context);
     /* Return pooled system pages to the OS after client teardown (both control-fd
      * and per-GPU device-fd closes run through here), outside nv_rs_rmapi_lock. */

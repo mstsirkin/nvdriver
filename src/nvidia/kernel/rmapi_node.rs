@@ -269,6 +269,12 @@ pub(crate) fn bar1_video_offset(gpu_id: u32, offset: u64) -> Option<u64> {
     Some(offset.wrapping_add(bar1_identity_base(gpu_id)))
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn gp107_userd_bar1(gpu_id: u32, chid: u32) -> Option<u64> {
+    let pool = unsafe { &*ptr::addr_of!(LIVE_ENGINES) };
+    pool.by_gpu(gpu_id)?.gp107_userd_bar1(chid)
+}
+
 /// Returns the PCIe bus physical base of `gpu_id`'s BAR1 identity window
 /// (`bar1_phys + bar1_identity_base`) for direct hardware PCIe BAR1 P2P mappings.
 #[cfg(not(nv_rs_edu_guest))]

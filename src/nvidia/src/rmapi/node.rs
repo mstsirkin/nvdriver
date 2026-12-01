@@ -646,6 +646,55 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if !matches!(parent.kind, Kind::Device | Kind::Subdevice) {
             return status::INVALID_OBJECT_PARENT;
         }
+        if target.kind == Kind::Channel {
+            let Some(channel) = self.classes.channels.channel(client, handle) else {
+                return status::INVALID_STATE;
+            };
+            if channel.gpu != parent.gpu_id {
+                return status::INVALID_OBJECT_PARENT;
+            }
+            if channel.userd_base.is_some() {
+                return status::NOT_SUPPORTED;
+            }
+            let flags = match memory::map_flags(sent) {
+                Ok(flags) => flags,
+                Err(error) => return error,
+            };
+            if let Err(error) = memory::map_range(crate::fifo::USERD_BYTES as u64, offset, length) {
+                return error;
+            }
+            if !self.classes.memory.mapping_room() {
+                return status::INSUFFICIENT_RESOURCES;
+            }
+            let pin = match self.classes.channels.pin_userd_page(&channel, caller.owner) {
+                Ok(pin) => pin,
+                Err(error) => return error,
+            };
+            let address = match os.map_userd(&memory::UserdMap {
+                owner: caller.owner,
+                gpu: channel.gpu,
+                chid: channel.id,
+                offset,
+                length,
+                descriptor,
+                protection: memory::map_protection(flags),
+            }) {
+                Ok(address) => address,
+                Err(error) => {
+                    self.classes.channels.cancel_userd_pin(pin);
+                    return error;
+                }
+            };
+            top[32..40].copy_from_slice(&address.to_le_bytes());
+            set_word(top, 44, flags);
+            let _ = self.classes.memory.add_mapping(memory::Mapping {
+                client,
+                memory: handle,
+                address,
+                video: true,
+            });
+            return status::OK;
+        }
         let object = match target.kind {
             Kind::Memory => match self.classes.memory.find(client, handle) {
                 Some(object) => object,
@@ -1960,7 +2009,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             engine,
             nested: &mut [],
         };
-        self.server.close_owner(owner, &mut bound)
+        let result = self.server.close_owner(owner, &mut bound);
+        self.classes.channels.close_userd_pages(owner);
+        result
     }
 
     /// A file of the device node with this minor number was opened. The first open

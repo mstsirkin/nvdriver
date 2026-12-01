@@ -1183,6 +1183,16 @@ pub struct MappingContext {
     pub caching: u32,
 }
 
+pub struct UserdMap {
+    pub owner: u64,
+    pub gpu: u32,
+    pub chid: u32,
+    pub offset: u64,
+    pub length: u64,
+    pub descriptor: i32,
+    pub protection: u32,
+}
+
 /// The operating-system side of memory objects: the functions of the open kernel interface
 /// layer the original calls on these paths, plus the two hardware operations of this slice.
 pub trait OsMemory {
@@ -1264,6 +1274,11 @@ pub trait OsMemory {
     ) -> Result<u64, NvStatus>;
     /// Hardware: the end of such a mapping.
     fn unmap_video(&mut self, gpu: u32, address: u64);
+    /// Attach an uncached USERD mapping to a device file, keeping its control
+    /// file alive for as long as that mapping can be used.
+    fn map_userd(&mut self, _mapping: &UserdMap) -> Result<u64, NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
     /// Hardware: a CPU mapping of a BAR0 register window (`0xc361` usermode doorbell or
     /// `0x90e6` PMC page); returns the physical address (`BAR0 + offset`) and attaches an
     /// IO mapping context to `descriptor` (the device-node file).

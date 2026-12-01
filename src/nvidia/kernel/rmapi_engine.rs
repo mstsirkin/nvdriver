@@ -516,6 +516,10 @@ pub struct LiveEngine {
 }
 
 impl LiveEngine {
+    pub(crate) fn gp107_userd_bar1(&self, chid: u32) -> Option<u64> {
+        self.gp107.as_ref()?.userd_bar1_slot(chid)
+    }
+
     pub const fn new() -> Self {
         Self {
             active: false,
