@@ -772,6 +772,11 @@ pub(crate) unsafe fn activate_legacy_runtime(
     extern "C" {
         fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
         fn nv_rs_pci_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
+        fn nv_rs_pci_link_capabilities(
+            pci: *mut core::ffi::c_void,
+            endpoint: *mut u32,
+            upstream: *mut u32,
+        );
     }
     let node_ptr = RMAPI_NODE_PTR;
     if node_ptr.is_null() {
@@ -811,6 +816,9 @@ pub(crate) unsafe fn activate_legacy_runtime(
         facts.gp107_framebuffer_bytes = gp107.map(|_| fb_size);
         if let Some(resources) = gp107 {
             facts.gr_fs = Some(resources.floorsweeping);
+            let (mut endpoint, mut upstream) = (0, 0);
+            nv_rs_pci_link_capabilities(pci, &mut endpoint, &mut upstream);
+            facts.gp107_pcie_link_caps = Some([endpoint, upstream]);
         }
         if let Some(uuid) = uuid {
             facts.uuid = uuid;
@@ -839,6 +847,7 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) {
                 facts.video = None;
                 if facts.gp107_framebuffer_bytes.is_some() {
                     facts.gr_fs = None;
+                    facts.gp107_pcie_link_caps = None;
                 }
                 facts.gp107_framebuffer_bytes = None;
             }
