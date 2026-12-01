@@ -41,6 +41,7 @@ pub const CLASS_SHARE: u32 = 0x9067;
 pub const CLASS_CHANNEL: u32 = 0xc36f;
 pub const CLASS_CHANNEL_MAXWELL: u32 = 0xb06f;
 pub const CLASS_CHANNEL_PASCAL: u32 = 0xc06f;
+pub const CLASS_GP107_CHANNEL: u32 = CLASS_CHANNEL_PASCAL;
 pub const CLASS_COMPUTE: u32 = 0xc3c0;
 pub const CLASS_COMPUTE_MAXWELL_A: u32 = 0xb0c0;
 pub const CLASS_COMPUTE_MAXWELL_B: u32 = 0xb1c0;

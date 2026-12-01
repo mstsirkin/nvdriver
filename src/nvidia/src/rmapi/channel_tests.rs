@@ -751,7 +751,12 @@ impl World {
         );
     }
     fn channel(&mut self, group: u32, handle: u32, params: &ChannelParams) -> (u32, Vec<u8>) {
-        self.alloc(group, handle, channel::CLASS_CHANNEL, &params.bytes())
+        let class = if self.engine.gp107 {
+            channel::CLASS_GP107_CHANNEL
+        } else {
+            channel::CLASS_CHANNEL
+        };
+        self.alloc(group, handle, class, &params.bytes())
     }
     fn id(&self, handle: u32) -> u32 {
         self.node
@@ -988,6 +993,26 @@ fn gp107_channel_uses_the_pascal_base_directory() {
     assert_eq!(world.engine.word(instance, 0x204), Some(7));
     assert_eq!(world.engine.word(instance, 0x298), None);
     assert_eq!(world.engine.word(instance, 0x2a0), None);
+}
+
+#[test]
+fn gp107_fifo_class_is_selected_only_for_gp107() {
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    let params = ChannelParams::workload(0, NOTIFIER, SHARE).bytes();
+    assert_eq!(
+        world.alloc(TSG, CH0, channel::CLASS_GP107_CHANNEL, &params).0,
+        status::NOT_SUPPORTED.0
+    );
+    world.engine.gp107 = true;
+    assert_eq!(
+        world.alloc(TSG, CH0, channel::CLASS_CHANNEL, &params).0,
+        status::NOT_SUPPORTED.0
+    );
+    assert_eq!(
+        world.alloc(TSG, CH0, channel::CLASS_GP107_CHANNEL, &params).0,
+        0
+    );
 }
 
 #[test]

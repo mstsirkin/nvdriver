@@ -4622,6 +4622,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             Ok(device) => device,
             Err(status) => return status,
         };
+        if (object.class == channel::CLASS_GP107_CHANNEL) != self.engine.is_gp107(device.gpu_id) {
+            return status::NOT_SUPPORTED;
+        }
         let parent_is_group = self
             .classes
             .find(object.client, object.parent)
