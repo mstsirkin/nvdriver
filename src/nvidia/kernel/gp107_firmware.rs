@@ -860,18 +860,56 @@ impl ScratchChannel {
         Ok(())
     }
 
-    #[inline(never)]
-    fn bind_userd_bar(&self, aperture: &mut Aperture<'_>) -> Result<(), i32> {
-        let bar_instance = self.runlist_address + PAGE;
-        let pci = aperture.guard.pci_token();
-        let block = 0x8000_0000 | (bar_instance >> 12) as u32;
+    fn activate_bar1(aperture: &mut Aperture<'_>, instance: u64) -> Result<(), i32> {
+        let block = 0x8000_0000 | (instance >> 12) as u32;
         aperture.guard.write(BAR1_BLOCK, block)?;
         wait_register(aperture.guard, BAR_BIND_STATUS, |value| value & 3 == 0)?;
         if aperture.guard.read(BAR1_BLOCK)? != block {
             return Err(-5);
         }
-        invalidate_context_table(aperture.guard, bar_instance + PAGE, true)?;
+        invalidate_context_table(aperture.guard, instance + PAGE, true)
+    }
 
+    #[inline(never)]
+    fn verify_bar1_word(
+        aperture: &mut Aperture<'_>, page: u64, offset: u64, physical: u64, note: u32,
+    ) -> Result<(), i32> {
+        const MARKER: u32 = 0x719a_53ef;
+        let pci = aperture.guard.pci_token();
+        aperture.write(physical, MARKER)?;
+        if aperture.read(physical)? != MARKER {
+            return Err(-5);
+        }
+        let error = unsafe { nv_rs_pci_bar1_map(pci, page, PAGE) };
+        if error != 0 {
+            return Err(error);
+        }
+        let mut observed = 0;
+        let error = unsafe { nv_rs_pci_bar1_read32(pci, offset, &mut observed) };
+        unsafe {
+            nv_rs_pci_bar1_unmap(pci);
+            nv_rs_bringup_note(pci, note, observed);
+        }
+        aperture.write(physical, 0)?;
+        if error != 0 {
+            return Err(error);
+        }
+        if aperture.read(physical)? != 0 || observed != MARKER {
+            return Err(-5);
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn bind_userd_bar(&self, aperture: &mut Aperture<'_>) -> Result<(), i32> {
+        // Prove that the hub can walk the actual graphics PDB and read the
+        // context page before asking FECS to access the same mapping.
+        Self::activate_bar1(aperture, self.instance)?;
+        let context_va = GRAPHICS_VA + CONTEXT_PREFIX as u64;
+        let context = self.data + CONTEXT_PREFIX as u64;
+        Self::verify_bar1_word(aperture, context_va, 0, context, 0x4c47_00b6)?;
+
+        Self::activate_bar1(aperture, self.runlist_address + PAGE)?;
         // BAR1_USERD_BASE is indexed in 512-byte slots by CHID. Arrange its
         // base so that the one slot owned here lands inside our mapped page.
         let userd_array = CODE_VA + self.userd_offset() - u64::from(self.chid) * USERD_STRIDE;
@@ -881,29 +919,8 @@ impl ScratchChannel {
             return Err(-5);
         }
         let marker = self.userd_offset() + USERD_STRIDE - 4;
-        let phys = self.runlist_address - PAGE + marker;
-        aperture.write(phys, 0x719a_53ef)?;
-        if aperture.read(phys)? != 0x719a_53ef {
-            return Err(-5);
-        }
-        let error = unsafe { nv_rs_pci_bar1_map(pci, CODE_VA, PAGE) };
-        if error != 0 {
-            return Err(error);
-        }
-        let mut observed = 0;
-        let error = unsafe { nv_rs_pci_bar1_read32(pci, marker, &mut observed) };
-        unsafe {
-            nv_rs_pci_bar1_unmap(pci);
-            nv_rs_bringup_note(pci, 0x4c47_0069, observed);
-        }
-        aperture.write(phys, 0)?;
-        if error != 0 {
-            return Err(error);
-        }
-        if aperture.read(phys)? != 0 || observed != 0x719a_53ef {
-            return Err(-5);
-        }
-        Ok(())
+        let physical = self.runlist_address - PAGE + marker;
+        Self::verify_bar1_word(aperture, CODE_VA, marker, physical, 0x4c47_0069)
     }
 
     fn publish(&self, guard: &mut LockedGpuRegisters) -> Result<(), i32> {
@@ -1252,6 +1269,10 @@ fn run_acr_transaction(
                         (0x4c47_00a4, 0x400138),
                         (0x4c47_00a5, GPCCS + 0x800),
                         (0x4c47_00a6, 0x2640),
+                        (0x4c47_00a7, FECS + 0xa04),
+                        (0x4c47_00a8, FECS + 0xa0c),
+                        (0x4c47_00a9, FECS + 0xa10),
+                        (0x4c47_00aa, FECS + 0xa1c),
                     ] {
                         if let Ok(value) = aperture.guard.read(register) {
                             unsafe { nv_rs_bringup_note(pci, code, value) };
