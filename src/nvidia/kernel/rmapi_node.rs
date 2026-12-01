@@ -257,6 +257,18 @@ pub(crate) fn bar1_identity_base(gpu_id: u32) -> u64 {
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn bar1_video_offset(gpu_id: u32, offset: u64) -> Option<u64> {
+    use nv_rs_core::rmapi::channel::Engine;
+    let pool = unsafe { &*ptr::addr_of!(LIVE_ENGINES) };
+    // GP107 begins with a BAR1 mapping for the preallocated USERD only.
+    // A framebuffer allocation must be mapped before CPU access is granted.
+    if pool.is_gp107(gpu_id) {
+        return None;
+    }
+    Some(offset.wrapping_add(bar1_identity_base(gpu_id)))
+}
+
 /// Returns the PCIe bus physical base of `gpu_id`'s BAR1 identity window
 /// (`bar1_phys + bar1_identity_base`) for direct hardware PCIe BAR1 P2P mappings.
 #[cfg(not(nv_rs_edu_guest))]
@@ -885,23 +897,24 @@ pub(crate) unsafe fn activate_legacy_runtime(
     pci: *mut core::ffi::c_void,
     profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
     main_ctx_size: u64,
-    vram_bytes: u64,
-) {
+    fb_size: u64,
+    gp107: Option<&crate::gp107_firmware::Gp107RuntimeResources>,
+) -> Result<(), i32> {
     unsafe {
         unsafe extern "C" {
             fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
         }
         let node_ptr = RMAPI_NODE_PTR;
         if node_ptr.is_null() {
-            return;
+            return Err(-19);
         }
         let node = &mut *node_ptr;
         let gpu_id = nv_rs_pci_gpu_id(pci);
         if gpu_id == u32::MAX {
-            return;
+            return Err(-19);
         }
-        let total_vram = if vram_bytes >= 256 * 1024 * 1024 {
-            vram_bytes
+        let total_vram = if fb_size >= 256 * 1024 * 1024 {
+            fb_size
         } else {
             16 * 1024 * 1024 * 1024
         };
@@ -917,24 +930,17 @@ pub(crate) unsafe fn activate_legacy_runtime(
             legacy_uuid = facts.uuid;
             legacy_pci_dev_id = facts.pci_device_id;
         }
-        (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).activate_legacy(
-            gpu_id,
-            pci,
-            profile,
-            main_ctx_size,
-            total_vram,
-        );
-        crate::uvm_interface_ffi::register_live_gv100(
-            gpu_id,
-            legacy_uuid,
-            legacy_pci_dev_id,
-            total_vram,
-            0,
-            0,
-            0,
-            0,
-        );
+        let engine = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+        if !engine.activate_legacy(gpu_id, pci, profile, main_ctx_size, total_vram, gp107) {
+            return Err(-28);
+        }
+        if gp107.is_none() {
+            crate::uvm_interface_ffi::register_live_gv100(
+                gpu_id, legacy_uuid, legacy_pci_dev_id, total_vram, 0, 0, 0, 0,
+            );
+        }
         crate::modeset_ffi::register_live_gpu(gpu_id);
+        Ok(())
     }
 }
 

@@ -8,7 +8,7 @@ use nv_rs_core::gpu::{
     gp107_wpr::{self, GraphicsFirmware, Sec2Firmware},
 };
 
-use crate::{dma::LinuxDma, firmware_pack::FirmwareBytes, gp107_gr::{NonContextInit, GOLDEN_BUFFER_BYTES}, gpu::{GpuLease, LockedGpuRegisters}};
+use crate::{dma::LinuxDma, firmware_pack::FirmwareBytes, gp107_gr::{NonContextInit, BUNDLE_BYTES, PAGEPOOL_BYTES, GOLDEN_BUFFER_BYTES}, gpu::{GpuLease, LockedGpuRegisters}};
 
 const REGION_BYTES: u32 = 0x40000;
 
@@ -1407,6 +1407,27 @@ impl PreparedFirmware {
         self.with_acr_cycle(lease, shadow, fb_bytes, graphics, probe_context, |_| Ok(()))
     }
 
+    #[inline(never)]
+    pub(crate) fn run_runtime(
+        &self, lease: &GpuLease, shadow: u64, fb_bytes: u64, graphics: &NonContextInit,
+        run: impl FnOnce(&Gp107RuntimeResources) -> Result<(), i32>,
+    ) -> Result<(), i32> {
+        self.with_acr_cycle(lease, shadow, fb_bytes, Some(graphics), true, |cycle| {
+            let channel = cycle.state.channel.as_ref().ok_or(-5)?;
+            if cycle.state.context_bytes == 0 {
+                return Err(-5);
+            }
+            run(&Gp107RuntimeResources {
+                vram_limit: shadow,
+                template: channel.data + CONTEXT_PREFIX as u64,
+                template_bytes: cycle.state.context_bytes as u64,
+                globals: channel.data + GOLDEN_BUFFER_OFFSET as u64,
+                userd_pool: channel.userd_pool(),
+                graphics_runlist: channel.runlist,
+            })
+        })
+    }
+
     /// Runs an operation with the signed firmware, graphics buffers and DMA
     /// mapping owned by this scope. The operation runs outside the register
     /// lock and rollback runs after reacquiring it.
@@ -1542,6 +1563,37 @@ struct AcrState {
     touched_sec2: bool,
     graphics_state: Option<(u32, u32)>,
     channel: Option<ScratchChannel>,
+    context_bytes: usize,
+}
+
+/// GPU allocations borrowed from the active firmware transaction. The RM
+/// engine must be unpublished and drained before the transaction restores VRAM.
+#[derive(Clone, Copy)]
+pub(crate) struct Gp107RuntimeResources {
+    pub(crate) vram_limit: u64,
+    pub(crate) template: u64,
+    pub(crate) template_bytes: u64,
+    globals: u64,
+    userd_pool: u64,
+    pub(crate) graphics_runlist: u32,
+}
+
+impl Gp107RuntimeResources {
+    pub(crate) fn userd_slot(&self, chid: u32) -> Option<u64> {
+        (chid < USERD_CHANNELS).then(|| self.userd_pool + u64::from(chid) * USERD_STRIDE)
+    }
+
+    pub(crate) fn global_mappings(&self) -> [(u64, u64, u64); 3] {
+        let va = GRAPHICS_VA + GOLDEN_BUFFER_OFFSET as u64;
+        let bundle = u64::from(BUNDLE_BYTES);
+        let pagepool = u64::from(PAGEPOOL_BYTES);
+        [
+            (va, self.globals, bundle),
+            (va + bundle, self.globals + bundle, pagepool),
+            (va + bundle + pagepool, self.globals + bundle + pagepool,
+                GOLDEN_BUFFER_BYTES as u64 - bundle - pagepool),
+        ]
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1629,6 +1681,7 @@ fn start_acr_transaction(
                 }
             }
             result?;
+            state.context_bytes = main_bytes;
         }
     }
     Ok(())

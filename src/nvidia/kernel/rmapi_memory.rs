@@ -208,7 +208,7 @@ impl OsMemory for KernelOs {
     ) -> Result<u64, NvStatus> {
         let mut address = 0u64;
         #[cfg(not(nv_rs_edu_guest))]
-        let bar1_offset = offset.wrapping_add(super::bar1_identity_base(gpu));
+        let bar1_offset = super::bar1_video_offset(gpu, offset).ok_or(status::NOT_SUPPORTED)?;
         #[cfg(nv_rs_edu_guest)]
         let bar1_offset = {
             let _ = gpu;

@@ -1862,6 +1862,9 @@ fn boot_maxwell_pascal_pre_gsp(
         let fb = guard.read(0x10_0ce0)?;
         let fb_bytes = u64::from(((fb >> 4) & 0x3f) << (fb & 0xf)) << 20;
         let fb_bytes = if fb & (1 << 30) != 0 { fb_bytes / 16 * 15 } else { fb_bytes };
+        if fb_bytes <= 512 << 20 {
+            return Err(-19);
+        }
         let debug = guard.read(0x8_7408)? & 0x0010_0000 != 0;
         drop(guard);
         let shadow = fb_bytes.checked_sub(0x0800_0000).ok_or(-19)?;
@@ -1873,7 +1876,8 @@ fn boot_maxwell_pascal_pre_gsp(
             nv_rs_bringup_note(pci, 0x4c47_0011, load_bytes);
             nv_rs_bringup_note(pci, 0x4c47_0012, unload_bytes);
         }
-        if unsafe { nv_rs_gp107_vram_probe() } {
+        let vram_probe = unsafe { nv_rs_gp107_vram_probe() };
+        if vram_probe {
             let mut guard = unsafe { lease.lock_register_io()? };
             let staged = firmware.verify_staging(&mut guard, shadow, fb_bytes)?;
             unsafe { nv_rs_bringup_note(pci, 0x4c47_0013, staged) };
@@ -1893,8 +1897,26 @@ fn boot_maxwell_pascal_pre_gsp(
                 probe_context,
             )?;
             unsafe { nv_rs_bringup_note(pci, 0x4c47_0035, 1) };
+            return Err(-95);
         }
-        return Err(-95);
+        if vram_probe {
+            return Err(-95);
+        }
+        let graphics = unsafe { crate::gp107_gr::NonContextInit::request(pci, true)? };
+        firmware.run_runtime(lease, shadow, fb_bytes, &graphics, |resources| {
+            unsafe {
+                let _api = ApiGuard::acquire();
+                crate::rmapi_node::activate_legacy_runtime(
+                    pci, profile, resources.template_bytes, fb_bytes, Some(resources),
+                )?;
+                nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
+                nv_rs_runtime_park(pci);
+                crate::rmapi_node::deactivate_runtime(pci);
+            }
+            Ok(())
+        })?;
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_0035, 1) };
+        return Ok(());
     }
 
     // 0. 3-tier VRAM sizing (`_nv005925rm`: Maxwell `0x10f20c`, Pascal `0x100ce0` bitfield),
@@ -2006,7 +2028,9 @@ fn boot_maxwell_pascal_pre_gsp(
             // deactivate, as the GV100 path (`ApiGuard`) and `ga10x::open` do. Without
             // it this thread exits holding the lock and the next remove deadlocks.
             let _api = ApiGuard::acquire();
-            crate::rmapi_node::activate_legacy_runtime(pci, profile, main_ctx_size, vram_bytes);
+            crate::rmapi_node::activate_legacy_runtime(
+                pci, profile, main_ctx_size, vram_bytes, None,
+            )?;
             crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
             nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
             loop {
