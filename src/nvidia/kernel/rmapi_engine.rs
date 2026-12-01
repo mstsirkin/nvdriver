@@ -2537,14 +2537,15 @@ impl Engine for LiveEngine {
         status::OK
     }
 
-    fn enable(&mut self, _gpu: u32, channel: u32) -> NvStatus {
+    fn enable(&mut self, gpu: u32, channel: u32) -> NvStatus {
         self.record_channel(channel);
         let reg = CCSR_BASE + 4 + 8 * u64::from(channel);
         let cur = self.rd32(reg);
-        if self.arch_mode.is_legacy_8b_runlist() {
+        // GP107 uses _nv040207rm (0x400) with its eight-byte runlists.
+        if self.arch_mode.is_legacy_8b_runlist() && !self.is_gp107(gpu) {
             self.exec_legacy_mmio(legacy_fifo::ccsr_enable_mmio(channel, cur));
         } else {
-            self.wr32(reg, cur | 0x400);
+            self.wr32(reg, nv_rs_core::fifo::ccsr_enable_command(cur, true));
         }
         let _ = self.rd32(reg);
         status::OK
