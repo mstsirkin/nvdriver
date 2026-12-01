@@ -2188,6 +2188,7 @@ impl<A: RmAlloc> Table<A> {
         if result != status::OK {
             return result;
         }
+        let gp107 = engine.is_gp107(gpu);
         let mut prev_group: Option<u32> = None;
         loop {
             let next_group = self
@@ -2207,17 +2208,26 @@ impl<A: RmAlloc> Table<A> {
             };
             prev_group = Some(group.id);
             let listed = |channel: &&Channel| channel.on_runlist && channel.runlist == runlist;
-            let count = self
-                .members(group.client, group.handle)
-                .filter(listed)
-                .count();
-            let (timeout, scale) = Self::encode_timeslice(group.timeslice_us);
-            let result = engine.runlist_group(
-                gpu,
-                image::runlist_header(timeout, scale, count as u32, group.id),
-            );
-            if result != status::OK {
-                return result;
+            // On GP107, a standalone channel still has internal ownership
+            // state. Stock submits only the channel entry for that state.
+            if !gp107
+                || self
+                    .members(group.client, group.handle)
+                    .filter(listed)
+                    .any(|channel| channel.rm_group == 0)
+            {
+                let count = self
+                    .members(group.client, group.handle)
+                    .filter(listed)
+                    .count();
+                let (timeout, scale) = Self::encode_timeslice(group.timeslice_us);
+                let result = engine.runlist_group(
+                    gpu,
+                    image::runlist_header(timeout, scale, count as u32, group.id),
+                );
+                if result != status::OK {
+                    return result;
+                }
             }
             let mut prev_ch: Option<u32> = None;
             loop {
@@ -2912,7 +2922,7 @@ impl<A: RmAlloc> Table<A> {
     fn stop_channel(&mut self, engine: &mut dyn Engine, index: usize) {
         // Only scalars are taken out: a copy of the whole record made this frame larger
         // than the kernel build allows.
-        let Some((gpu, id, client, group_handle, runlist, on_runlist, flag_3b0)) =
+        let Some((gpu, id, client, group_handle, runlist, on_runlist, flag_3b0, direct)) =
             self.channels[index].as_ref().map(|channel| {
                 (
                     channel.gpu,
@@ -2922,12 +2932,17 @@ impl<A: RmAlloc> Table<A> {
                     channel.runlist,
                     channel.on_runlist,
                     channel.flag_3b0,
+                    channel.rm_group != 0,
                 )
             })
         else {
             return;
         };
-        let group_id = self.group(client, group_handle).map(|group| group.id);
+        let group_id = if direct && engine.is_gp107(gpu) {
+            None
+        } else {
+            self.group(client, group_handle).map(|group| group.id)
+        };
         // The members are read from the table at each visit: a local copy of the list
         // needs a zeroed buffer, which the kernel build cannot have on the stack. Nothing
         // below changes another member's record, and this channel's own enabled bit is
