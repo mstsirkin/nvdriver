@@ -5404,6 +5404,17 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_VIRTUALIZATION_MODE => return virtualization_mode(&system, &gpu.props, params),
             _ => {}
         }
+        if gpu.pci_device_id == 0x1cba_10de && gpu.arch()[..2] == [0x130, 7] {
+            match method.id {
+                CMD_CLASS_LIST => return class_db::gp107_p2000_classes(params),
+                CMD_NUM_SUBDEVICES => {
+                    put(params, 0, 1);
+                    return status::OK;
+                }
+                CMD_ARCH_INFO => return arch_info(gpu, params),
+                _ => {}
+            }
+        }
         match method.id {
             // One GPU per device: this driver builds no multi-GPU devices.
             CMD_NUM_SUBDEVICES => {

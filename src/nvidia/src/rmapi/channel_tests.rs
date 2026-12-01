@@ -1035,7 +1035,9 @@ fn gp107_reports_pascal_compute_class_and_graphics_engine() {
     let object = 0x5c00_0050;
     let compute = [0; 16];
     assert_eq!(
-        world.alloc(CH0, object, channel::CLASS_GP107_COMPUTE, &compute).0,
+        world
+            .alloc(CH0, object, channel::CLASS_GP107_COMPUTE, &compute)
+            .0,
         0
     );
     let mut params = [0; 16];
@@ -1046,6 +1048,27 @@ fn gp107_reports_pascal_compute_class_and_graphics_engine() {
     assert_eq!(word(&reply, 8), channel::CLASS_GP107_COMPUTE);
     assert_eq!(word(&reply, 12), 1);
     assert_eq!(world.free(object), 0);
+}
+
+#[test]
+fn cuda_discovery_reports_the_captured_p2000_class_list() {
+    let mut world = World::new();
+    let gpu = world.node.gpus.facts_mut(GPU).unwrap();
+    gpu.boot0 = 0x1370_00a1;
+    gpu.pci_device_id = 0x1cba_10de;
+    gpu.display_fuse = None;
+
+    let (status, reply) = world.control(DEVICE, super::gpu::CMD_CLASS_LIST, &[0; 804]);
+    assert_eq!(status, 0);
+    assert_eq!(word(&reply, 0), 105);
+    assert_eq!(word(&reply, 4), 0xf);
+    assert_eq!(word(&reply, 4 + 29 * 4), 0);
+    assert_eq!(word(&reply, 4 + 99 * 4), channel::CLASS_GP107_CHANNEL);
+    assert_eq!(word(&reply, 4 + 100 * 4), channel::CLASS_GP107_COMPUTE);
+    let (status, reply) = world.control(DEVICE, super::gpu::CMD_NUM_SUBDEVICES, &[0; 4]);
+    assert_eq!((status, word(&reply, 0)), (0, 1));
+    let (status, reply) = world.control(SUBDEVICE, super::gpu::CMD_ARCH_INFO, &[0; 16]);
+    assert_eq!((status, word(&reply, 0), word(&reply, 4)), (0, 0x130, 7));
 }
 
 #[test]
