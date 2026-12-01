@@ -144,6 +144,7 @@ const PRAMIN: u32 = 0x70_0000;
 const WPR_INDEX: u32 = 0x10_0cd4;
 const PAGE: u64 = 0x1000;
 const CODE_VA: u64 = 0x10000;
+const CONTEXT_PATCH_VA: u64 = CODE_VA + PAGE;
 const CONTEXT_PREFIX: usize = 0x80000;
 const CONTEXT_LIMIT: usize = 0x100000;
 const SCRATCH_MAPPED_BYTES: usize = CONTEXT_PREFIX + CONTEXT_LIMIT + PAGE as usize;
@@ -748,12 +749,23 @@ impl ScratchChannel {
     #[inline(never)]
     fn stage(&self, aperture: &mut Aperture<'_>) -> Result<(), i32> {
         let mut memory = ImageBuffer::allocate(SCRATCH_MAPPED_BYTES + 2 * PAGE as usize)?;
-        memory.bytes_mut()[0x1c] = 1;
         let mut tables = ImageBuffer::allocate(INSTANCE_BYTES)?;
         let context_pointer = (CODE_VA + CONTEXT_PREFIX as u64) | 4;
         instance_image(
             self.instance, self.data, SCRATCH_MAPPED_BYTES, context_pointer, tables.bytes_mut(),
         )?;
+
+        // The running NVIDIA GP107 driver maps the GR context with the
+        // privileged bit on its 4 KiB leaf PTE. Scope this to our context
+        // and patch buffers. BAR1 USERD and the empty GPFIFO use ordinary PTEs.
+        let ptes = &mut tables.bytes_mut()[5 * PAGE as usize..];
+        let privilege = nv_rs_core::uvm::mmu_v2::PTE_PRIVILEGE_TRUE as u8;
+        let leaves = (CODE_VA as usize + CONTEXT_PREFIX) / PAGE as usize
+            ..(CODE_VA as usize + CONTEXT_PREFIX + CONTEXT_LIMIT) / PAGE as usize;
+        for index in leaves {
+            ptes[index * 8] |= privilege;
+        }
+        ptes[(CONTEXT_PATCH_VA / PAGE) as usize * 8] |= privilege;
 
         // The last mapped page contains an empty GPFIFO. The following
         // unmapped physical pages hold USERD and the two runlist entries.
@@ -761,13 +773,14 @@ impl ScratchChannel {
         let userd_page = self.runlist_address - PAGE;
         let userd = userd_page + self.userd_offset();
         let ramfc = tables.bytes_mut();
+        // Captured at the stock FECS bind call. VA and CHID are filled
+        // from the scratch owner rather than copied from that channel.
         for (offset, value) in [
             (0x08, userd as u32), (0x0c, (userd >> 32) as u32), (0x10, 0xface),
-            (0x30, 0xffff_f902), (0x48, gpfifo_va as u32),
-            (0x4c, ((gpfifo_va >> 32) as u32) | (5 << 16)),
+            (0x30, 0x7fff_f902), (0x48, gpfifo_va as u32),
+            (0x4c, ((gpfifo_va >> 32) as u32) | (2 << 16)),
             (0x84, 0x2040_0000), (0x94, 0x3000_0001), (0x9c, 0x100),
-            (0xac, 0x1f), (0xb8, 0xf800_0000), (0xe4, 0), (0xe8, self.chid),
-            (0xf8, 0x1000_3080), (0xfc, 0x1000_0010),
+            (0xe4, 0x20), (0xe8, self.chid), (0xf4, 0x100), (0xf8, 0x1000_3080),
         ] {
             ramfc[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
         }
@@ -1010,6 +1023,23 @@ fn verify_context_transfer(
 
     let pci = aperture.guard.pci_token();
     unsafe { nv_rs_bringup_note(pci, 0x4c47_0051, main_bytes as u32) };
+    let image = channel.data + CONTEXT_PREFIX as u64;
+    let gpcs = aperture.guard.read(0x409604)? & 0x1f;
+    // Stock's size field comes from the FECS 0x10 reply. The patch count
+    // starts at zero and ZCULL is disabled for this scratch context.
+    for (offset, value) in [
+        (0x04, main_bytes as u32), (0x08, gpcs),
+        (0x14, CONTEXT_PATCH_VA as u32), (0x18, (CONTEXT_PATCH_VA >> 32) as u32),
+        (0x1c, 1),
+    ] {
+        aperture.write(image + offset, value)?;
+        if aperture.read(image + offset)? != value {
+            return Err(-5);
+        }
+    }
+    aperture.guard.write(0x70000, 1)?;
+    wait_register(aperture.guard, 0x70000, |value| value & 2 == 0)?;
+    unsafe { nv_rs_bringup_note(pci, 0x4c47_006f, gpcs) };
     reset_context_switch(aperture.guard)?;
     aperture.guard.write(0x40802c, 1)?;
     unsafe { nv_rs_bringup_note(pci, 0x4c47_0052, 1) };
@@ -1023,9 +1053,9 @@ fn verify_context_transfer(
     context_method(aperture.guard, FECS_METHOD_GOLDEN_SAVE, instance_word, 3, 1, 2)?;
     masked_write(aperture.guard, FECS + 0xb00, 0x8000_0000, 0)?;
 
-    let image = channel.data + CONTEXT_PREFIX as u64;
     let mut changed = 0;
-    for offset in (0..main_bytes).step_by(4) {
+    // The probe seeded only the header. Require FECS to write beyond it.
+    for offset in (0x20..main_bytes).step_by(4) {
         if aperture.read(image + offset as u64)? != 0 {
             changed += 1;
         }
