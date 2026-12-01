@@ -3449,17 +3449,14 @@ pub fn gr_caps_v2(params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
-/// _nv058160rm: an initial query marks the active graphics caps as valid.
-/// Subsequent queries copy the GP107 capabilities from the loaded graphics state.
+/// The live GP107 control returns the loaded capability bytes and marks them
+/// valid on the first userspace request.
 fn gp107_gr_caps_v2(params: &mut [u8]) -> NvStatus {
-    if params[0x28] == 0 {
-        params[0x28] = 1;
-        return status::OK;
-    }
     let words = [0x2eb0, 0x0100_0000, 0x1000_0000, 0x1000_0801, 0x10, 0x8204];
     for (i, word) in words.into_iter().enumerate() {
         put(params, i * 4, word);
     }
+    params[0x28] = 1;
     status::OK
 }
 
