@@ -3442,6 +3442,7 @@ pub fn gr_global_sm_order_for_arch(
     params: &mut [u8],
 ) -> NvStatus {
     let (sms_per_tpc, _) = gr_arch_sm_params(arch);
+    let gp107 = arch[..2] == [0x130, 7];
     let gpc_count = (fs.gpc_mask.count_ones() as usize).min(fs.tpc_masks.len());
     let mut num_tpc = 0u16;
     let mut num_sm = 0u16;
@@ -3462,12 +3463,27 @@ pub fn gr_global_sm_order_for_arch(
             }
             if let Some(tpc_id) = found_tpc {
                 any = true;
+                let (local_tpc, virtual_tpc) = if gp107 {
+                    (tpc_round as u16, tpc_round as u16)
+                } else {
+                    (tpc_id, 0)
+                };
                 for sm_in_tpc in 0..(sms_per_tpc as u16) {
                     if num_sm >= 0x200 {
                         break;
                     }
                     let base = usize::from(num_sm) * 18;
-                    let words: [u16; 9] = [gpc as u16, tpc_id, sm_in_tpc, num_tpc, 0, 0, 0, 0, 0];
+                    let words: [u16; 9] = [
+                        gpc as u16,
+                        local_tpc,
+                        sm_in_tpc,
+                        num_tpc,
+                        0,
+                        0,
+                        0,
+                        0,
+                        virtual_tpc,
+                    ];
                     for (w_idx, &w) in words.iter().enumerate() {
                         let lo = (w & 0xff) as u8;
                         let hi = (w >> 8) as u8;
@@ -5538,6 +5554,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         return status::NOT_SUPPORTED;
                     };
                     return gr_info_for_arch(gpu.arch(), fs, params, self.nested);
+                }
+                CMD_GR_GLOBAL_SM_ORDER => {
+                    let Some(fs) = &gpu.gr_fs else {
+                        return status::NOT_SUPPORTED;
+                    };
+                    return gr_global_sm_order_for_arch(gpu.arch(), fs, params);
                 }
                 CMD_GPU_GID_INFO if gpu.uuid != [0; 16] => {
                     return gpu_gid_info(entry.gpu_id, gpu, params);
