@@ -1134,6 +1134,37 @@ fn cuda_discovery_reports_the_captured_p2000_class_list() {
 }
 
 #[test]
+fn gp107_cuda_limit_is_counted_per_device() {
+    let mut world = World::new();
+    let gpu = world.node.gpus.facts_mut(GPU).unwrap();
+    gpu.boot0 = 0x1370_00a1;
+    gpu.pci_device_id = 0x1cba_10de;
+
+    let other = DEVICE + 0x100;
+    let mut params = [0; 56];
+    put(&mut params, 4, world.client);
+    params[48] = 2;
+    assert_eq!(
+        world
+            .alloc(world.client, other, super::gpu::CLASS_DEVICE, &params)
+            .0,
+        0
+    );
+
+    let command = super::gpu::CMD_PERF_SET_CUDA_LIMIT;
+    assert_eq!(world.control(DEVICE, command, &[1]).0, status::OK.0);
+    assert_eq!(
+        world.control(other, command, &[0]).0,
+        status::INVALID_REQUEST.0
+    );
+    assert_eq!(world.control(DEVICE, command, &[0]).0, status::OK.0);
+    assert_eq!(
+        world.control(DEVICE, command, &[0]).0,
+        status::INVALID_REQUEST.0
+    );
+}
+
+#[test]
 fn p2000_framebuffer_queries_report_detected_capacity_and_board_properties() {
     let mut world = World::new();
     let gpu = world.node.gpus.facts_mut(GPU).unwrap();
