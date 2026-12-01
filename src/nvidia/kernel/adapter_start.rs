@@ -1675,8 +1675,9 @@ fn boot_maxwell_pascal_pre_gsp(
             unsafe { nv_rs_bringup_note(pci, 0x4c47_0013, staged) };
         }
         if unsafe { nv_rs_gp107_acr_probe() } {
+            let probe_context = unsafe { nv_rs_gp107_context_probe() };
             let graphics = if unsafe { nv_rs_gp107_fecs_probe() } {
-                Some(unsafe { crate::gp107_gr::NonContextInit::request(pci)? })
+                Some(unsafe { crate::gp107_gr::NonContextInit::request(pci, probe_context)? })
             } else {
                 None
             };
@@ -1686,7 +1687,7 @@ fn boot_maxwell_pascal_pre_gsp(
                 shadow,
                 fb_bytes,
                 graphics.as_ref(),
-                unsafe { nv_rs_gp107_context_probe() },
+                probe_context,
             )?;
             unsafe { nv_rs_bringup_note(pci, 0x4c47_0035, 1) };
         }

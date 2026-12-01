@@ -8,7 +8,7 @@ use nv_rs_core::gpu::{
     gp107_wpr::{self, GraphicsFirmware, Sec2Firmware},
 };
 
-use crate::{dma::LinuxDma, firmware_pack::FirmwareBytes, gp107_gr::NonContextInit, gpu::LockedGpuRegisters};
+use crate::{dma::LinuxDma, firmware_pack::FirmwareBytes, gp107_gr::{NonContextInit, GOLDEN_BUFFER_BYTES}, gpu::LockedGpuRegisters};
 
 const REGION_BYTES: u32 = 0x40000;
 
@@ -151,11 +151,13 @@ const GRAPHICS_VA: u64 = 0x400000;
 const CONTEXT_PREFIX: usize = 0x80000;
 const CONTEXT_LIMIT: usize = 0x100000;
 const GPFIFO_BYTES: usize = 2 * PAGE as usize;
-const SCRATCH_MAPPED_BYTES: usize = CONTEXT_PREFIX + CONTEXT_LIMIT + GPFIFO_BYTES;
+const GOLDEN_BUFFER_OFFSET: usize = CONTEXT_PREFIX + CONTEXT_LIMIT + GPFIFO_BYTES;
+const SCRATCH_MAPPED_BYTES: usize = GOLDEN_BUFFER_OFFSET + GOLDEN_BUFFER_BYTES;
 const INSTANCE_BYTES: usize = 6 * PAGE as usize;
+const GRAPHICS_INSTANCE_BYTES: usize = INSTANCE_BYTES + PAGE as usize;
 const MMU_BUFFER_BYTES: usize = 0x20000;
 const SCRATCH_BYTES: usize =
-    2 * INSTANCE_BYTES + SCRATCH_MAPPED_BYTES + 2 * PAGE as usize + 2 * MMU_BUFFER_BYTES;
+    GRAPHICS_INSTANCE_BYTES + INSTANCE_BYTES + SCRATCH_MAPPED_BYTES + 2 * PAGE as usize + 2 * MMU_BUFFER_BYTES;
 const BAR1_BLOCK: u32 = 0x1704;
 const BAR_BIND_STATUS: u32 = 0x1710;
 const FIFO_USERD_BAR: u32 = 0x2254;
@@ -492,10 +494,11 @@ fn instance_image(
 ) -> Result<(), i32> {
     const REGION: u64 = 0x200000;
     let offset = virtual_base % REGION;
-    if image.len() != INSTANCE_BYTES
-        || (instance | data | virtual_base) & (PAGE - 1) != 0
-        || virtual_base >= 0x20000000
-        || bytes == 0 || bytes as u64 > REGION - offset
+    let leaves = (offset + bytes as u64).div_ceil(REGION);
+    if (instance | data | virtual_base) & (PAGE - 1) != 0
+        || virtual_base >= 0x20000000 || bytes == 0 || leaves > 2
+        || virtual_base / REGION + leaves > 256
+        || image.len() != (5 + leaves as usize) * PAGE as usize
     {
         return Err(-22);
     }
@@ -506,10 +509,14 @@ fn instance_image(
     store(image, 0x200, root | (1 << 10) | (1 << 11));
     store(image, 0x208, (1u64 << 49) - 1);
     store(image, 0x210, engine_pointer);
-    for page in 1..=4 {
-        let entry = if page == 4 { (virtual_base / REGION) * 16 + 8 } else { 0 };
+    for page in 1..=3 {
         let next = instance + (page + 1) * PAGE;
-        store(image, (page * PAGE + entry) as usize, (next >> 4) | 2);
+        store(image, (page * PAGE) as usize, (next >> 4) | 2);
+    }
+    for leaf in 0..leaves {
+        let entry = (virtual_base / REGION + leaf) * 16 + 8;
+        let next = instance + (5 + leaf) * PAGE;
+        store(image, (4 * PAGE + entry) as usize, (next >> 4) | 2);
     }
     for page in 0..bytes.div_ceil(PAGE as usize) {
         let address = data + page as u64 * PAGE;
@@ -804,7 +811,7 @@ impl ScratchChannel {
                 break;
             }
         }
-        let data = instance + INSTANCE_BYTES as u64;
+        let data = instance + GRAPHICS_INSTANCE_BYTES as u64;
         let runlist_address = data + SCRATCH_MAPPED_BYTES as u64 + PAGE;
         let previous_runlist_base = guard.read(0x2270)?;
         let previous_runlist_block = guard.read(0x2630)?;
@@ -848,16 +855,16 @@ impl ScratchChannel {
     #[inline(never)]
     fn stage(&self, aperture: &mut Aperture<'_>) -> Result<(), i32> {
         let mut memory = ImageBuffer::allocate(SCRATCH_MAPPED_BYTES + 2 * PAGE as usize)?;
-        let mut tables = ImageBuffer::allocate(INSTANCE_BYTES)?;
+        let mut tables = ImageBuffer::allocate(GRAPHICS_INSTANCE_BYTES)?;
         let context_pointer = (GRAPHICS_VA + CONTEXT_PREFIX as u64) | 4;
         instance_image(
             self.instance, self.data, GRAPHICS_VA, SCRATCH_MAPPED_BYTES, context_pointer,
             tables.bytes_mut(),
         )?;
 
-        // The last two mapped pages contain an empty GPFIFO. The following
-        // unmapped physical pages hold USERD and the two runlist entries.
-        let gpfifo_va = GRAPHICS_VA + (SCRATCH_MAPPED_BYTES - GPFIFO_BYTES) as u64;
+        // The empty GPFIFO precedes the global graphics buffers. USERD and
+        // the runlist use the unmapped physical pages after the whole range.
+        let gpfifo_va = GRAPHICS_VA + (GOLDEN_BUFFER_OFFSET - GPFIFO_BYTES) as u64;
         let userd_page = self.runlist_address - PAGE;
         let userd = userd_page + self.userd_offset();
         let ramfc = tables.bytes_mut();
@@ -995,6 +1002,8 @@ impl ScratchChannel {
         let context_va = GRAPHICS_VA + CONTEXT_PREFIX as u64;
         let context = self.data + CONTEXT_PREFIX as u64;
         Self::verify_bar1_word(aperture, context_va, 0, context, 0x4c47_00b6)?;
+        let last_page = SCRATCH_MAPPED_BYTES as u64 - PAGE;
+        Self::verify_bar1_word(aperture, GRAPHICS_VA + last_page, 0, self.data + last_page, 0x4c47_00ba)?;
 
         Self::activate_bar1(aperture, self.runlist_address + PAGE)?;
         // BAR1_USERD_BASE is indexed in 512-byte slots by CHID. Arrange its
@@ -1169,7 +1178,7 @@ fn reset_context_switch(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
 /// stops both FIFO and GR before restoring this instance and backing pages.
 #[inline(never)]
 fn verify_context_transfer(
-    aperture: &mut Aperture<'_>, channel: &ScratchChannel, main_bytes: usize,
+    aperture: &mut Aperture<'_>, channel: &ScratchChannel, main_bytes: usize, graphics: &NonContextInit,
 ) -> Result<(), i32> {
     use nv_rs_core::gpu::gr_golden::{
         inst_block_word_vidmem, FECS_METHOD_BIND, FECS_METHOD_GOLDEN_SAVE,
@@ -1195,6 +1204,7 @@ fn verify_context_transfer(
     if aperture.read(channel.data + 0x1c)? != 1 {
         return Err(-5);
     }
+    graphics.initialize_context(aperture.guard, GRAPHICS_VA + GOLDEN_BUFFER_OFFSET as u64)?;
     context_method(aperture.guard, FECS_METHOD_GOLDEN_SAVE, instance_word, 1, 2)?;
     masked_write(aperture.guard, FECS + 0xb00, 0x8000_0000, 0)?;
 
@@ -1347,7 +1357,7 @@ fn run_acr_transaction(
             non_context.initialize(aperture.guard)?;
             let main_bytes = verify_graphics_falcons(aperture.guard)?;
             if let Some(prepared) = channel.as_ref() {
-                let result = verify_context_transfer(aperture, prepared, main_bytes);
+                let result = verify_context_transfer(aperture, prepared, main_bytes, non_context);
                 if let Err(error) = result {
                     unsafe { nv_rs_bringup_note(pci, 0x4c47_005b, error as u32) };
                     for (code, register) in [
