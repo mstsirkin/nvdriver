@@ -962,6 +962,8 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 let (mut endpoint, mut upstream) = (0, 0);
                 nv_rs_pci_link_capabilities(pci, &mut endpoint, &mut upstream);
                 facts.gp107_pcie_link_caps = Some([endpoint, upstream]);
+                // _nv057845rm indexes the initialized feature byte table.
+                facts.props.byte_table[0x25] = 1;
             }
             if let Some(uuid) = uuid {
                 facts.uuid = uuid;
@@ -1004,6 +1006,7 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) {
                     if facts.gp107_framebuffer_bytes.is_some() {
                         facts.gr_fs = None;
                         facts.gp107_pcie_link_caps = None;
+                        facts.props.byte_table[0x25] = 0;
                     }
                     facts.gp107_framebuffer_bytes = None;
                 }
