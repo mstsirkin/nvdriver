@@ -1060,6 +1060,7 @@ fn cuda_discovery_reports_the_captured_p2000_class_list() {
     gpu.boot0 = 0x1370_00a1;
     gpu.pci_device_id = 0x1cba_10de;
     gpu.display_fuse = None;
+    gpu.uuid = [0x5a; 16];
 
     let (status, reply) = world.control(DEVICE, super::gpu::CMD_CLASS_LIST, &[0; 804]);
     assert_eq!(status, 0);
@@ -1072,6 +1073,13 @@ fn cuda_discovery_reports_the_captured_p2000_class_list() {
     assert_eq!((status, word(&reply, 0)), (0, 1));
     let (status, reply) = world.control(SUBDEVICE, super::gpu::CMD_ARCH_INFO, &[0; 16]);
     assert_eq!((status, word(&reply, 0), word(&reply, 4)), (0, 0x130, 7));
+    let (status, reply) = world.control(SUBDEVICE, super::gpu::CMD_PCI_INFO, &[0; 16]);
+    assert_eq!((status, word(&reply, 0)), (0, 0x1cba_10de));
+    let mut input = [0; 268];
+    put(&mut input, 4, 2);
+    let (status, reply) = world.control(SUBDEVICE, super::gpu::CMD_GPU_GID_INFO, &input);
+    assert_eq!((status, word(&reply, 8)), (0, 16));
+    assert_eq!(reply[12..28], [0x5a; 16]);
 }
 
 #[test]

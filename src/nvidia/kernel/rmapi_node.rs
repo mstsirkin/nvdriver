@@ -908,6 +908,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
 ) -> Result<(), i32> {
     unsafe {
         unsafe extern "C" {
+            fn nv_rs_pci_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
             fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
         }
         let node_ptr = RMAPI_NODE_PTR;
@@ -919,6 +920,23 @@ pub(crate) unsafe fn activate_legacy_runtime(
         if gpu_id == u32::MAX {
             return Err(-19);
         }
+        let uuid = if gp107.is_some() {
+            let mut values = [0; 9];
+            for (register, value) in [0x2125c, 0x21260, 0x21264, 0x21268, 0x2126c, 0x21270, 0x21274, 0, 0xa00]
+                .into_iter().zip(values.iter_mut())
+            {
+                let status = nv_rs_pci_read32(pci, register, value);
+                if status != 0 {
+                    return Err(status);
+                }
+            }
+            let [vendor, fab, lot0, lot1, wafer, x, y, boot0, boot42] = values;
+            Some(nv_rs_core::rmapi::gpu::compute_gpu_uuid_from_fuses(
+                vendor, fab, lot0, lot1, wafer, x, y, boot0, boot42,
+            ))
+        } else {
+            None
+        };
         let total_vram = if fb_size >= 256 * 1024 * 1024 {
             fb_size
         } else {
@@ -934,6 +952,9 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 last: user_top.saturating_sub(1),
             });
             facts.gp107_framebuffer_bytes = gp107.map(|_| fb_size);
+            if let Some(uuid) = uuid {
+                facts.uuid = uuid;
+            }
             legacy_uuid = facts.uuid;
             legacy_pci_dev_id = facts.pci_device_id;
         }
