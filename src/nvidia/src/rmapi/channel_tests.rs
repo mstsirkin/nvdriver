@@ -1026,6 +1026,29 @@ fn gp107_fifo_class_is_selected_only_for_gp107() {
 }
 
 #[test]
+fn gp107_reports_pascal_compute_class_and_graphics_engine() {
+    let mut world = World::new();
+    world.engine.gp107 = true;
+    world.compute_group(TSG, SHARE);
+    let params = ChannelParams::workload(0, NOTIFIER, SHARE);
+    assert_eq!(world.channel(TSG, CH0, &params).0, 0);
+    let object = 0x5c00_0050;
+    let compute = [0; 16];
+    assert_eq!(
+        world.alloc(CH0, object, channel::CLASS_GP107_COMPUTE, &compute).0,
+        0
+    );
+    let mut params = [0; 16];
+    put(&mut params, 0, object);
+    let (status, reply) = world.control(CH0, channel::CMD_CLASS_ENGINE_ID, &params);
+    assert_eq!(status, 0);
+    assert_eq!(word(&reply, 4), channel::CLASS_GP107_COMPUTE);
+    assert_eq!(word(&reply, 8), channel::CLASS_GP107_COMPUTE);
+    assert_eq!(word(&reply, 12), 1);
+    assert_eq!(world.free(object), 0);
+}
+
+#[test]
 fn gp107_userd_mapping_keeps_the_page_with_its_control_owner() {
     let mut world = World::new();
     world.engine.gp107 = true;

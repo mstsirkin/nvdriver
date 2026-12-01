@@ -47,6 +47,7 @@ pub const CLASS_COMPUTE_MAXWELL_A: u32 = 0xb0c0;
 pub const CLASS_COMPUTE_MAXWELL_B: u32 = 0xb1c0;
 pub const CLASS_COMPUTE_PASCAL_A: u32 = 0xc0c0;
 pub const CLASS_COMPUTE_PASCAL_B: u32 = 0xc1c0;
+pub const CLASS_GP107_COMPUTE: u32 = CLASS_COMPUTE_PASCAL_B;
 pub const CLASS_COPY: u32 = 0xc3b5;
 pub const CLASS_COPY_MAXWELL: u32 = 0xb0b5;
 pub const CLASS_COPY_PASCAL_A: u32 = 0xc0b5;
@@ -79,6 +80,10 @@ pub const fn is_copy_class(class: u32) -> bool {
 pub const CLASS_GROUP_CONTEXT: u32 = 0x93;
 pub const CLASS_GRAPHICS_CONTEXT: u32 = 0x90;
 pub const CLASS_PHYSICAL_CHANNEL: u32 = 0xc572;
+
+fn is_compute_class(class: u32) -> bool {
+    matches!(class, CLASS_COMPUTE | CLASS_GP107_COMPUTE)
+}
 
 pub const CMD_SCHEDULE: u32 = 0xa06c_0101;
 pub const CMD_SET_TIMESLICE: u32 = 0xa06c_0103;
