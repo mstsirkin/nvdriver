@@ -2011,7 +2011,10 @@ unsafe fn resolve_bringup_mode() -> (bool, u32) {
 /// A published owner serializes device-node access against destruction of
 /// the key storage. This entry runs in sleepable VFS context.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> i32 {
+pub unsafe extern "C" fn nv_rs_gpu_first_open(
+    key: *const gpu_registry::Key,
+    runtime_worker: bool,
+) -> i32 {
     unsafe {
         if key.is_null()
             || !(key as usize).is_multiple_of(core::mem::align_of::<gpu_registry::Key>())
@@ -2046,6 +2049,13 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
                     nv_rs_core::gpu::legacy_hal::chip::profile_for_pmc_boot(boot.boot0, boot.boot42)
                 {
                     let (runtime, level) = resolve_bringup_mode();
+                    let (runtime, level) = if runtime && !runtime_worker
+                        && legacy_profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107
+                    {
+                        (false, 0)
+                    } else {
+                        (runtime, level)
+                    };
                     return boot_maxwell_pascal_pre_gsp(&lease, legacy_profile, level, runtime);
                 }
                 let (pci_token, _irq) = {
