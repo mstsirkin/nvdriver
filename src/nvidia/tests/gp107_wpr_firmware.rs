@@ -99,5 +99,23 @@ fn installed_acr_image_uses_the_correct_segments_and_regions() {
     assert_eq!(acr.prepare_load(0xf7fc0000, 0xf8000010, 0x40000, false, &mut output), Err(Error::Region));
     assert_eq!(acr.prepare_load(0xf7fc0000, 0xf8000000, 0x40000, false, &mut output[..64]), Err(Error::Output));
     assert!(AcrFirmware::parse(&load[..0x200], &boot).is_err());
-    println!("GP107 signed ACR loader image and region descriptors validated");
+    let mut descriptor = [0xcc; 76];
+    acr.boot_descriptor(0x10000, &mut descriptor).unwrap();
+    fields(&descriptor, 0, &[0; 8]);
+    fields(&descriptor, 32, &[1, 0x10000, 0, 0, 0x100, 0x100, 0x2800, 0, 0x12900, 0, 0x1000]);
+    assert_eq!(acr.boot_descriptor(0x10001, &mut descriptor), Err(Error::Placement));
+
+    let unload_blob = firmware("acr/ucode_unload");
+    let unload_boot = firmware("acr/unload_bl");
+    let unload = AcrFirmware::parse(&unload_blob, &unload_boot).unwrap();
+    assert_eq!(unload.image_size(), 0xb00);
+    let mut output = vec![0u8; unload.image_size()];
+    unload.prepare_unload(false, &mut output).unwrap();
+    let mut debug_output = vec![0u8; unload.image_size()];
+    unload.prepare_unload(true, &mut debug_output).unwrap();
+    let signature_bytes = output.iter().zip(&debug_output)
+        .filter(|(production, debug)| production != debug).count();
+    assert!((1..=16).contains(&signature_bytes));
+    assert_eq!(unload.prepare_unload(false, &mut output[..64]), Err(Error::Output));
+    println!("GP107 signed ACR load and unload images and boot descriptor validated");
 }

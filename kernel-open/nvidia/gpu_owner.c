@@ -614,3 +614,13 @@ void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
 static bool gp107_vram_probe;
 module_param(gp107_vram_probe, bool, 0400);
 bool nv_rs_gp107_vram_probe(void) { return gp107_vram_probe; }
+
+static bool gp107_acr_probe;
+module_param(gp107_acr_probe, bool, 0400);
+MODULE_PARM_DESC(gp107_acr_probe, "Run the signed GP107 ACR load/unload diagnostic cycle");
+bool nv_rs_gp107_acr_probe(void) { return gp107_acr_probe; }
+
+static bool gp107_fecs_probe;
+module_param(gp107_fecs_probe, bool, 0400);
+MODULE_PARM_DESC(gp107_fecs_probe, "Also test GP107 SEC2 graphics bootstrap during the ACR cycle");
+bool nv_rs_gp107_fecs_probe(void) { return gp107_fecs_probe; }

@@ -508,8 +508,15 @@ impl UvmInterfaceRegistry {
             .as_ref()
             .ok_or(NV_ERR_GPU_UUID_NOT_FOUND)?
             .desc;
-        let (host_class, ce_class, compute_class, access_cntr_buffer_count) =
+        let (mut host_class, mut ce_class, mut compute_class, access_cntr_buffer_count) =
             arch_uvm_classes(g.family);
+        if g.family == ArchFamily::Pascal {
+            if let Some(profile) = crate::gpu::chip_arch::profile_for(g.gpu_arch >> 4, g.gpu_implementation) {
+                host_class = u32::from(profile.channel_class);
+                ce_class = u32::from(profile.copy_engine_class);
+                compute_class = u32::from(profile.compute_class);
+            }
+        }
         Ok(UvmGpuInfo {
             name: g.name,
             uuid: g.uuid,
@@ -2066,6 +2073,26 @@ pub const fn usermode_time_bar0_offsets(family: ArchFamily) -> (u64, u64) {
 mod tests {
     use super::*;
     use crate::gpu::multi_gpu::{arch_nvlink_uvm_type, nvlink_line_rate_mbps};
+
+    #[test]
+    fn gp107_gpu_info_reports_its_pascal_classes() {
+        let uuid = [0x17; 16];
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let descriptor = UvmGpuDescriptor {
+            family: ArchFamily::Pascal,
+            gpu_arch: 0x130,
+            gpu_implementation: 7,
+            ..UvmGpuDescriptor::tesla_v100_32gb(uuid)
+        };
+        reg.add_probed_gpu(descriptor).unwrap();
+        let info = reg.get_gpu_info(
+            &uuid, UvmGpuClientInfo { h_client: 0, h_smc_part_ref: 0 },
+        ).unwrap();
+        assert_eq!(
+            (info.host_class, info.ce_class, info.compute_class, info.access_cntr_buffer_count),
+            (0xc06f, 0xc1b5, 0xc1c0, 0),
+        );
+    }
 
     #[test]
     fn uvm_interface_lifecycle_and_gv100_queries() {

@@ -9,6 +9,7 @@ use core::ops::Range;
 pub enum Error {
     Firmware,
     Region,
+    Placement,
     Output,
 }
 
@@ -116,16 +117,7 @@ impl<'a> AcrFirmware<'a> {
         if descriptor_end > self.dmem.end as usize {
             return Err(Error::Firmware);
         }
-        let output = output.get_mut(..self.image.len()).ok_or(Error::Output)?;
-        for (byte, source) in output.iter_mut().zip(self.image.iter()) {
-            *byte = core::hint::black_box(*source);
-        }
-        let signature = if debug_device { self.debug } else { self.production };
-        for (byte, source) in output[self.signature_offset..self.signature_offset + signature.len()]
-            .iter_mut().zip(signature.iter())
-        {
-            *byte = core::hint::black_box(*source);
-        }
+        let output = self.copy_signed_image(debug_device, output)?;
         let descriptor = &mut output[offset..descriptor_end];
         for (offset, value) in [
             (0x210, 1),
@@ -142,6 +134,53 @@ impl<'a> AcrFirmware<'a> {
         }
         Ok(())
     }
+    /// Copies an unmodified ACR unload payload and installs its selected signature.
+    pub fn prepare_unload(&self, debug_device: bool, output: &mut [u8]) -> Result<(), Error> {
+        self.copy_signed_image(debug_device, output).map(|_| ())
+    }
+
+    fn copy_signed_image<'b>(&self, debug_device: bool, output: &'b mut [u8])
+        -> Result<&'b mut [u8], Error>
+    {
+        let output = output.get_mut(..self.image.len()).ok_or(Error::Output)?;
+        for (byte, source) in output.iter_mut().zip(self.image.iter()) {
+            *byte = core::hint::black_box(*source);
+        }
+        let signature = if debug_device { self.debug } else { self.production };
+        for (byte, source) in output[self.signature_offset..self.signature_offset + signature.len()]
+            .iter_mut().zip(signature.iter())
+        {
+            *byte = core::hint::black_box(*source);
+        }
+        Ok(output)
+    }
+
+    /// Packed v1 Falcon bootloader DMEM record, interpreted by the signed
+    /// bootloader. The two DMA addresses use the bound GPU virtual address space.
+    pub fn boot_descriptor(&self, image_address: u64, output: &mut [u8; 76]) -> Result<(), Error> {
+        if image_address & 0xff != 0 {
+            return Err(Error::Placement);
+        }
+        let data_address = image_address.checked_add(u64::from(self.dmem.start))
+            .ok_or(Error::Placement)?;
+        let secure_offset = self.secure_code.start.checked_next_multiple_of(0x100)
+            .ok_or(Error::Firmware)?;
+        for word in output.chunks_exact_mut(4) {
+            word.copy_from_slice(&core::hint::black_box(0u32).to_le_bytes());
+        }
+        for (offset, value) in [
+            (32, 1), (36, image_address as u32), (40, (image_address >> 32) as u32),
+            (44, self.non_secure_code.start),
+            (48, self.non_secure_code.end - self.non_secure_code.start),
+            (52, secure_offset), (56, self.secure_code.end - self.secure_code.start),
+            (64, data_address as u32), (68, (data_address >> 32) as u32),
+            (72, self.dmem.end - self.dmem.start),
+        ] {
+            output[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        Ok(())
+    }
+
 }
 
 /// The two graphics processors GP107 asks SEC2 to bootstrap.
