@@ -5358,8 +5358,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             // The GPU left the driver while the object was alive.
             return status::INVALID_STATE;
         };
-        // These queries use system PCI and virtualization facts rather than
-        // GV100 engine state. Share the handlers with the legacy device path.
+        // These queries can use facts from either the GV100 or legacy device.
         match method.id {
             CMD_HOST_CAPS => return host_caps(&system, &gpu.props, params),
             CMD_VIRTUALIZATION_MODE => return virtualization_mode(&system, &gpu.props, params),
@@ -5441,6 +5440,21 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     return gr_global_sm_order_for_device(fs, true, params);
                 }
                 CMD_GR_CAPS_V2 if gpu.gr_fs.is_some() => return gp107_gr_caps_v2(params),
+                CMD_GRMGR_FS_INFO => {
+                    let Some(fs) = &gpu.gr_fs else {
+                        return status::NOT_SUPPORTED;
+                    };
+                    return grmgr_fs_info(fs, params);
+                }
+                CMD_FB_CAPS_V2 => {
+                    params[..3].copy_from_slice(&[0x0b, 0x01, 0x12]);
+                    return status::OK;
+                }
+                CMD_GSP_FEATURES => {
+                    // _nv057957rm clears bGspRmEnabled on a non-GSP GPU.
+                    params[4] = 0;
+                    return status::OK;
+                }
                 CMD_ENGINES if gpu.gp107_framebuffer_bytes.is_some() => {
                     return kernel_ce::gp107_p2000_engines(params);
                 }
