@@ -143,6 +143,8 @@ const PAGE: u64 = 0x1000;
 const CODE_VA: u64 = 0x10000;
 const CONTEXT_PREFIX: usize = 0x80000;
 const CONTEXT_LIMIT: usize = 0x100000;
+const SCRATCH_MAPPED_BYTES: usize = CONTEXT_PREFIX + CONTEXT_LIMIT + PAGE as usize;
+const SCRATCH_BYTES: usize = INSTANCE_BYTES + SCRATCH_MAPPED_BYTES + 2 * PAGE as usize;
 const INSTANCE_BYTES: usize = 6 * PAGE as usize;
 
 struct Aperture<'a> {
@@ -666,68 +668,185 @@ fn invalidate_context_table(guard: &mut LockedGpuRegisters, root: u64) -> Result
     wait_register(guard, 0x100c80, |value| value & 0x8000 != 0)
 }
 
-#[inline(never)]
-fn prepare_context_controller(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
-    // Nouveau v6.8 ctxgf100.c and gf100_gr_fecs_reset: force FE clocks
-    // during the context-switch controller reset, then return to auto.
-    let prepared = (|| {
-        guard.write(0x404170, 0x12)?;
-        wait_register(guard, 0x404170, |value| value & 0x10 == 0)?;
-        guard.write(FECS + 0x614, 0x70)?;
-        unsafe { nv_rs_os_busy_us(10) };
-        masked_write(guard, FECS + 0x614, 0x700, 0x700)?;
-        unsafe { nv_rs_os_busy_us(10) };
-        let _ = guard.read(FECS + 0x614)?;
-        Ok(())
-    })();
-    let auto = guard.write(0x404170, 0x10)
-        .and_then(|()| wait_register(guard, 0x404170, |value| value & 0x10 == 0));
-    auto.and(prepared)?;
-    guard.write(0x40802c, 1)
+/// An empty RAMFC and runlist entry owned by this diagnostic. Every address
+/// lies in the framebuffer area already backed up by the ACR transaction.
+struct ScratchChannel {
+    instance: u64,
+    data: u64,
+    chid: u32,
+    runlist: u32,
+    runlist_address: u64,
+    previous_runlist_base: u32,
 }
 
-/// Bind and save an inactive context to establish GPU DMA in both directions.
-/// The caller stops GR before restoring this instance and its backing pages.
+impl ScratchChannel {
+    fn locate(guard: &mut LockedGpuRegisters, instance: u64) -> Result<Self, i32> {
+        let runlist = gr_runlist(guard)?;
+        // CCSR instances with any value set belong to existing hardware state;
+        // the probe borrows only an unused slot. No existing queue is reused.
+        let mut chid = None;
+        for candidate in 1..128 {
+            let control = 0x800000 + candidate * 8;
+            if guard.read(control)? == 0 && guard.read(control + 4)? & 1 == 0 {
+                chid = Some(candidate);
+                break;
+            }
+        }
+        let data = instance + INSTANCE_BYTES as u64;
+        let runlist_address = data + SCRATCH_MAPPED_BYTES as u64 + PAGE;
+        let previous_runlist_base = guard.read(0x2270)?;
+        // Never replace an active or pending runlist. It is empty after a
+        // clean stock-driver unbind, which the VM harness verifies first.
+        let status = guard.read(0x2284 + runlist * 8)?;
+        unsafe { nv_rs_bringup_note(guard.pci_token(), 0x4c47_0061, status) };
+        if status & 0x0010_ffff != 0 {
+            return Err(-16);
+        }
+        Ok(Self {
+            instance, data, chid: chid.ok_or(-16)?, runlist, runlist_address,
+            previous_runlist_base,
+        })
+    }
+
+    #[inline(never)]
+    fn stage(&self, aperture: &mut Aperture<'_>) -> Result<(), i32> {
+        let mut memory = ImageBuffer::allocate(SCRATCH_MAPPED_BYTES + 2 * PAGE as usize)?;
+        memory.bytes_mut()[0x1c] = 1;
+        let mut tables = ImageBuffer::allocate(INSTANCE_BYTES)?;
+        let context_pointer = (CODE_VA + CONTEXT_PREFIX as u64) | 4;
+        instance_image(
+            self.instance, self.data, SCRATCH_MAPPED_BYTES, context_pointer, tables.bytes_mut(),
+        )?;
+
+        // The last mapped page contains an empty GPFIFO. The following
+        // unmapped physical pages hold USERD and the two runlist entries.
+        let gpfifo_va = CODE_VA + (SCRATCH_MAPPED_BYTES as u64 - PAGE);
+        let userd = self.data + SCRATCH_MAPPED_BYTES as u64;
+        let ramfc = tables.bytes_mut();
+        for (offset, value) in [
+            (0x08, userd as u32), (0x0c, (userd >> 32) as u32), (0x10, 0xface),
+            (0x30, 0xffff_f902), (0x48, gpfifo_va as u32),
+            (0x4c, ((gpfifo_va >> 32) as u32) | (5 << 16)),
+            (0x84, 0x2040_0000), (0x94, 0x3000_0001), (0x9c, 0x100),
+            (0xac, 0x1f), (0xb8, 0xf800_0000), (0xe4, 0), (0xe8, self.chid),
+            (0xf8, 0x1000_3080), (0xfc, 0x1000_0010),
+        ] {
+            ramfc[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+
+        let list = &mut memory.bytes_mut()[SCRATCH_MAPPED_BYTES + PAGE as usize..];
+        let group = (1u32 << 26) | (128 << 18) | (3 << 14) | 0x2000 | self.chid;
+        list[0..4].copy_from_slice(&group.to_le_bytes());
+        list[8..12].copy_from_slice(&self.chid.to_le_bytes());
+        list[12..16].copy_from_slice(&((self.instance >> 12) as u32).to_le_bytes());
+        write_image(aperture, self.data, memory.bytes())?;
+        write_image(aperture, self.instance, tables.bytes())?;
+        check_image(aperture, self.instance, tables.bytes())?;
+        check_image(aperture, self.runlist_address, &memory.bytes()[SCRATCH_MAPPED_BYTES + PAGE as usize..][..16])?;
+        let _ = aperture.read(userd)?;
+        invalidate_context_table(aperture.guard, self.instance + PAGE)
+    }
+
+    fn publish(&self, guard: &mut LockedGpuRegisters) -> Result<(), i32> {
+        use nv_rs_core::gpu::gr_golden::inst_block_word_vidmem;
+
+        let control = 0x800000 + self.chid * 8;
+        guard.write(control, inst_block_word_vidmem(self.instance))?;
+        masked_write(guard, control + 4, 0x400, 0x400)?;
+        self.submit(guard, 2)?;
+        let status = guard.read(0x2284 + self.runlist * 8)?;
+        unsafe { nv_rs_bringup_note(guard.pci_token(), 0x4c47_0063, status) };
+        if status & 0xffff != 2 || guard.read(control)? & 0x8000_0000 == 0 {
+            return Err(-5);
+        }
+        unsafe { nv_rs_bringup_note(guard.pci_token(), 0x4c47_0060, self.runlist << 16 | self.chid) };
+        Ok(())
+    }
+
+    fn submit(&self, guard: &mut LockedGpuRegisters, entries: u32) -> Result<(), i32> {
+        let pending = 0x2284 + self.runlist * 8;
+        wait_register(guard, pending, |value| value & 0x0010_0000 == 0)?;
+        guard.write(0x2270, (self.runlist_address >> 12) as u32)?;
+        guard.write(0x2274, (self.runlist << 20) | entries)?;
+        wait_register(guard, pending, |value| value & 0x0010_0000 == 0)
+    }
+
+    #[inline(never)]
+    fn stop(&self, guard: &mut LockedGpuRegisters) -> Result<(), i32> {
+        let control = 0x800000 + self.chid * 8;
+        masked_write(guard, control + 4, 0x800, 0x800)?;
+        // GP100 uses hardware channel groups. Preempt this TSG and wait for
+        // Host to drain it before removing the runlist and clearing CCSR.
+        let preempt = guard.write(0x2634, 0x0100_0000 | self.chid)
+            .and_then(|()| wait_register(guard, 0x2634, |value| value & 0x0010_0000 == 0));
+        self.submit(guard, 0)?;
+        preempt?;
+        guard.write(control, 0)?;
+        let detached = guard.read(control)? & 0x8000_0000 == 0;
+        let empty = guard.read(0x2284 + self.runlist * 8)? & 0x0010_ffff == 0;
+        guard.write(0x2270, self.previous_runlist_base)?;
+        if !detached || !empty {
+            return Err(-5);
+        }
+        unsafe { nv_rs_bringup_note(guard.pci_token(), 0x4c47_0062, self.chid) };
+        Ok(())
+    }
+}
+
+/// Parse the GP107 TOP engine records the same way as Nouveau's gk104 TOP
+/// reader, selecting the runlist associated with GR engine type zero.
+fn gr_runlist(guard: &mut LockedGpuRegisters) -> Result<u32, i32> {
+    let mut runlist = None;
+    let mut engine = None;
+    for index in 0..64 {
+        let entry = guard.read(0x22700 + index * 4)?;
+        match entry & 3 {
+            0 => continue,
+            2 if entry & 0x10 != 0 => runlist = Some((entry >> 21) & 15),
+            3 => engine = Some((entry >> 2) & 0x1fff_ffff),
+            _ => (),
+        }
+        if entry & 0x8000_0000 == 0 {
+            if engine == Some(0) {
+                return runlist.ok_or(-19);
+            }
+            runlist = None;
+            engine = None;
+        }
+    }
+    Err(-19)
+}
+
+/// Bind and save the inactive context. The caller owns the empty channel and
+/// stops both FIFO and GR before restoring this instance and backing pages.
 #[inline(never)]
 fn verify_context_transfer(
-    aperture: &mut Aperture<'_>, instance: u64, main_bytes: usize,
+    aperture: &mut Aperture<'_>, channel: &ScratchChannel, main_bytes: usize,
 ) -> Result<(), i32> {
-    use nv_rs_core::gpu::gr_golden::{inst_block_word_vidmem, FECS_METHOD_BIND, FECS_METHOD_GOLDEN_SAVE};
-
+    use nv_rs_core::gpu::gr_golden::{
+        inst_block_word_vidmem, FECS_METHOD_BIND, FECS_METHOD_GOLDEN_SAVE,
+    };
     if !(0x1000..=CONTEXT_LIMIT).contains(&main_bytes) || main_bytes & 3 != 0 {
         return Err(-22);
     }
-    let bytes = (CONTEXT_PREFIX + main_bytes).next_multiple_of(PAGE as usize);
-    let data = instance + INSTANCE_BYTES as u64;
-    let mut tables = ImageBuffer::allocate(INSTANCE_BYTES)?;
-    let context_pointer = (CODE_VA + CONTEXT_PREFIX as u64) | 4;
-    instance_image(instance, data, bytes, context_pointer, tables.bytes_mut())?;
-
-    let mut contents = ImageBuffer::allocate(bytes)?;
-    contents.bytes_mut()[0x1c] = 1;
-    write_image(aperture, data, contents.bytes())?;
-    write_image(aperture, instance, tables.bytes())?;
-    check_image(aperture, instance, tables.bytes())?;
-    let _ = aperture.read(data + bytes as u64 - 4)?;
 
     let pci = aperture.guard.pci_token();
-    unsafe { nv_rs_bringup_note(pci, 0x4c47_0051, bytes as u32) };
-    invalidate_context_table(aperture.guard, instance + PAGE)?;
-    prepare_context_controller(aperture.guard)?;
+    unsafe { nv_rs_bringup_note(pci, 0x4c47_0051, main_bytes as u32) };
+    aperture.guard.write(0x40802c, 1)?;
     unsafe { nv_rs_bringup_note(pci, 0x4c47_0052, 1) };
-    let instance_word = inst_block_word_vidmem(instance);
+    let instance_word = inst_block_word_vidmem(channel.instance);
     context_method(aperture.guard, FECS_METHOD_BIND, instance_word, 0x10, 0x20)?;
     context_method(aperture.guard, FECS_METHOD_GOLDEN_SAVE, instance_word, 1, 2)?;
     masked_write(aperture.guard, FECS + 0xb00, 0x8000_0000, 0)?;
 
-    let image = data + CONTEXT_PREFIX as u64;
+    let image = channel.data + CONTEXT_PREFIX as u64;
     let mut changed = 0;
     for offset in (0..main_bytes).step_by(4) {
         if aperture.read(image + offset as u64)? != 0 {
             changed += 1;
         }
     }
-    unsafe { nv_rs_bringup_note(aperture.guard.pci_token(), 0x4c47_005a, changed) };
+    unsafe { nv_rs_bringup_note(pci, 0x4c47_005a, changed) };
     if changed == 0 {
         return Err(-5);
     }
@@ -751,7 +870,7 @@ impl PreparedFirmware {
             None
         };
         let end = if let Some(context_instance) = scratch {
-            context_instance.checked_add((INSTANCE_BYTES + CONTEXT_PREFIX + CONTEXT_LIMIT) as u64)
+            context_instance.checked_add(SCRATCH_BYTES as u64)
                 .ok_or(-22)?
         } else {
             firmware_end
@@ -811,6 +930,7 @@ fn run_acr_transaction(
     let mut started = false;
     let mut touched_sec2 = false;
     let mut graphics_state = None;
+    let mut channel = None;
     let tested = (|| {
         for (address, image) in [
             (shadow, wpr_image.bytes()), (code, firmware.bytes()), (instance, page_tables.bytes()),
@@ -851,12 +971,27 @@ fn run_acr_transaction(
             let _ = aperture.guard.read(PMC_ENABLE)?;
             masked_write(aperture.guard, PMC_ENABLE, mask, mask)?;
             let _ = aperture.guard.read(PMC_ENABLE)?;
+            if let Some(context_instance) = scratch {
+                let prepared = ScratchChannel::locate(aperture.guard, context_instance)?;
+                prepared.stage(aperture)?;
+                channel = Some(prepared);
+                channel.as_ref().ok_or(-5)?.publish(aperture.guard)?;
+            }
             non_context.initialize(aperture.guard)?;
             let main_bytes = verify_graphics_falcons(aperture.guard)?;
-            if let Some(context_instance) = scratch {
-                let result = verify_context_transfer(aperture, context_instance, main_bytes);
+            if let Some(prepared) = channel.as_ref() {
+                let result = verify_context_transfer(aperture, prepared, main_bytes);
                 if let Err(error) = result {
                     unsafe { nv_rs_bringup_note(pci, 0x4c47_005b, error as u32) };
+                    for (code, register) in [
+                        (0x4c47_005c, FECS + 0x100),
+                        (0x4c47_005d, FECS + 0xb00),
+                        (0x4c47_005e, 0x40060c),
+                    ] {
+                        if let Ok(value) = aperture.guard.read(register) {
+                            unsafe { nv_rs_bringup_note(pci, code, value) };
+                        }
+                    }
                 }
                 result?;
             }
@@ -868,6 +1003,11 @@ fn run_acr_transaction(
         let reset = reset_falcon(aperture.guard, SEC2);
         let clocks = masked_write(aperture.guard, PMC_ENABLE, sec2_mask, sec2_pmc);
         reset.and(clocks)
+    } else {
+        Ok(())
+    };
+    let stop_channel = if let Some(prepared) = channel.as_ref() {
+        prepared.stop(aperture.guard)
     } else {
         Ok(())
     };
@@ -893,6 +1033,7 @@ fn run_acr_transaction(
         }
         sec2_reset?;
         stop_graphics?;
+        stop_channel?;
         unload_result?;
         write_image(aperture, shadow, original.bytes())?;
         check_image(aperture, shadow, original.bytes())
