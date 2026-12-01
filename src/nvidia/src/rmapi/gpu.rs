@@ -5390,6 +5390,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         }
         if gpu.is_gv100() || gp107_p2000 {
             match method.id {
+                CMD_BYTE_TABLE => return byte_table(&gpu.props, params),
+                CMD_PREDICATE => {
+                    params[0] = gpu.props.byte_541f;
+                    return status::OK;
+                }
                 CMD_QUERY_COMPUTE_MODE_RULES => {
                     put(params, 0, gpu.props.compute_mode_rules);
                     return status::OK;
@@ -6236,11 +6241,6 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             // The handler clears the block and the GV100 bus object adds nothing.
             CMD_C2C_INFO | CMD_GSP_FEATURES => {
                 clear(params);
-                status::OK
-            }
-            CMD_BYTE_TABLE => byte_table(&gpu.props, params),
-            CMD_PREDICATE => {
-                params[0] = gpu.props.byte_541f;
                 status::OK
             }
             CMD_CLASS_LIST => match gpu.class_stage() {
