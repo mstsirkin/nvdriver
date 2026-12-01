@@ -1677,15 +1677,37 @@ fn boot_maxwell_pascal_pre_gsp(
         }
     }
 
-    // 4. FECS golden context size discovery (`FECS_METHOD_DISCOVER_IMAGE_SIZE = 0x10`).
-    let fecs_ops =
-        pre_gsp_boot::fecs_method_push_mmio(pre_gsp_boot::FECS_METHOD_DISCOVER_IMAGE_SIZE, 0);
-    let fecs_size = exec_legacy_mmio_ops(&mut guard, &fecs_ops)?;
-    let main_ctx_size = if fecs_size >= 0x1000 && fecs_size != u32::MAX {
-        u64::from(fecs_size)
-    } else {
-        0x18_0000
-    };
+    // Read the context size from the FECS method mailbox. A zero reply
+    // does not establish that firmware is initialized.
+    let mut main_ctx_size = 0;
+    if runtime {
+        use nv_rs_core::gpu::gr_golden::{
+            FECS_MAILBOX0, FECS_MAILBOX0_CLEAR, FECS_METHOD_DATA, FECS_METHOD_PUSH,
+        };
+        extern "C" {
+            fn msleep(msecs: u32);
+        }
+
+        guard.write(FECS_MAILBOX0_CLEAR, u32::MAX)?;
+        guard.write(FECS_METHOD_DATA, 0)?;
+        guard.write(FECS_METHOD_PUSH, pre_gsp_boot::FECS_METHOD_DISCOVER_IMAGE_SIZE)?;
+        for _ in 0..200 {
+            let reply = guard.read(FECS_MAILBOX0)?;
+            if (0x1000..=0x100_0000).contains(&reply) {
+                main_ctx_size = u64::from(reply);
+                break;
+            }
+            unsafe { msleep(10) };
+        }
+
+        if main_ctx_size == 0 {
+            unsafe {
+                nv_rs_bringup_note(pci, 0x4c47_000b, guard.read(FECS_MAILBOX0)?);
+                nv_rs_bringup_note(pci, 0x4c47_000c, guard.read(0x40_9100)?);
+            }
+            return Err(-110);
+        }
+    }
     unsafe {
         nv_rs_bringup_note(pci, NOTE_LEGACY_FECS_SZ, main_ctx_size as u32);
         nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 2);
@@ -1706,7 +1728,7 @@ fn boot_maxwell_pascal_pre_gsp(
             }
             nv_rs_bringup_note(pci, 0x4c47_0005, fb_config);
             nv_rs_bringup_note(pci, 0x4c47_0006, fb_mib);
-            nv_rs_bringup_note(pci, 0x4c47_0007, fecs_size);
+            nv_rs_bringup_note(pci, 0x4c47_0007, main_ctx_size as u32);
             let mut rom = [0u8; 4];
             let mut rom_status = u32::MAX;
             let acpi_error = nv_rs_rom_acpi_read(pci, 0, 4, rom.as_mut_ptr().cast(), &mut rom_status);
