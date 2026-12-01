@@ -124,6 +124,9 @@ impl Engine for RecordingEngine {
             .map(|base| base + u64::from(channel) * fifo::USERD_BYTES as u64)
     }
     fn engine_runlist(&mut self, _: u32, engine: u32) -> Option<u32> {
+        if self.gp107 && matches!(engine, 11 | 12) {
+            return Some(engine - 6);
+        }
         test_runlist(engine)
     }
     fn ramfc_policy(&mut self, _: u32) -> RamfcPolicy {
@@ -1062,6 +1065,43 @@ fn gp107_reports_pascal_compute_class_and_graphics_engine() {
     assert_eq!(word(&reply, 4), channel::CLASS_GP107_COPY);
     assert_eq!(word(&reply, 8), channel::CLASS_GP107_COPY);
     assert_eq!(word(&reply, 12), 10);
+}
+
+#[test]
+fn gp107_direct_copy_channel_has_no_hardware_group() {
+    let mut world = World::new();
+    world.engine.gp107 = true;
+    let params = ChannelParams {
+        space: SPACE,
+        ..ChannelParams::workload(0, NOTIFIER, 0)
+    };
+    assert_eq!(world.channel(DEVICE, CH0, &params).0, 0);
+    assert_eq!(
+        world
+            .alloc(
+                CH0,
+                0x5c00_0050,
+                channel::CLASS_GP107_COPY,
+                &copy_params(0, 2)
+            )
+            .0,
+        0
+    );
+    world.engine.take();
+    assert_eq!(
+        world
+            .control(CH0, channel::CMD_CHANNEL_SCHEDULE, &[1, 0, 0])
+            .0,
+        0
+    );
+    let ops = world.engine.take();
+    assert!(ops.iter().any(|op| op.starts_with("runlist-channel ")));
+    assert!(ops.iter().any(|op| op == "runlist-submit rl=5"));
+    assert!(!ops.iter().any(|op| op.starts_with("runlist-group ")));
+    assert_eq!(world.free(CH0), 0);
+    let ops = world.engine.take();
+    assert!(ops.iter().any(|op| op == "runlist-submit rl=5"));
+    assert!(!ops.iter().any(|op| op.starts_with("preempt ")));
 }
 
 #[test]
