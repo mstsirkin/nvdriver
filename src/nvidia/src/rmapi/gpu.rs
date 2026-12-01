@@ -3343,6 +3343,11 @@ pub fn gr_caps_v2(params: &mut [u8]) -> NvStatus {
 /// 0x2080121b `NV2080_CTRL_CMD_GR_GET_GLOBAL_SM_ORDER` (`_nv058169rm` [D], 9240 bytes):
 /// round-robin across active GPCs and their active TPCs, 2 SMs per TPC, 9 x u16 per SM.
 pub fn gr_global_sm_order(fs: &GrFloorsweeping, params: &mut [u8]) -> NvStatus {
+    gr_global_sm_order_for_device(fs, false, params)
+}
+
+fn gr_global_sm_order_for_device(fs: &GrFloorsweeping, gp107: bool, params: &mut [u8]) -> NvStatus {
+    let sms_per_tpc = if gp107 { 1u16 } else { 2u16 };
     let gpc_count = (fs.gpc_mask.count_ones() as usize).min(fs.tpc_masks.len());
     let mut num_tpc = 0u16;
     let mut num_sm = 0u16;
@@ -3363,12 +3368,27 @@ pub fn gr_global_sm_order(fs: &GrFloorsweeping, params: &mut [u8]) -> NvStatus {
             }
             if let Some(tpc_id) = found_tpc {
                 any = true;
-                for sm_in_tpc in 0..2u16 {
+                let (local_tpc, virtual_tpc) = if gp107 {
+                    (tpc_round as u16, tpc_round as u16)
+                } else {
+                    (tpc_id, 0)
+                };
+                for sm_in_tpc in 0..sms_per_tpc {
                     if num_sm >= 0x200 {
                         break;
                     }
                     let base = usize::from(num_sm) * 18;
-                    let words: [u16; 9] = [gpc as u16, tpc_id, sm_in_tpc, num_tpc, 0, 0, 0, 0, 0];
+                    let words: [u16; 9] = [
+                        gpc as u16,
+                        local_tpc,
+                        sm_in_tpc,
+                        num_tpc,
+                        0,
+                        0,
+                        0,
+                        0,
+                        virtual_tpc,
+                    ];
                     for (w_idx, &w) in words.iter().enumerate() {
                         let lo = (w & 0xff) as u8;
                         let hi = (w >> 8) as u8;
@@ -5346,6 +5366,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         return status::NOT_SUPPORTED;
                     };
                     return gr_info_for_device(fs, true, params, self.nested);
+                }
+                CMD_GR_GLOBAL_SM_ORDER => {
+                    let Some(fs) = &gpu.gr_fs else {
+                        return status::NOT_SUPPORTED;
+                    };
+                    return gr_global_sm_order_for_device(fs, true, params);
                 }
                 CMD_GPU_GID_INFO if gpu.uuid != [0; 16] => {
                     return gpu_gid_info(entry.gpu_id, gpu, params);
