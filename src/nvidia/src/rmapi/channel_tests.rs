@@ -991,6 +991,60 @@ fn gp107_channel_uses_the_pascal_base_directory() {
 }
 
 #[test]
+fn gp107_client_ramfc_matches_stock_for_root_and_unprivileged_cuda() {
+    for admin in [false, true] {
+        let mut world = World::new();
+        world.who.admin = admin;
+        world.engine.gp107 = true;
+        world.engine.kernel.channel_blocks = 1;
+        world.engine.userd_pool = Some(0xfee0_0000);
+        world.compute_group(TSG, SHARE);
+        let params = ChannelParams {
+            gpfifo: 0x2_0020_0000,
+            userd: 0,
+            userd_offset: 0,
+            ..ChannelParams::workload(0, NOTIFIER, SHARE)
+        };
+        assert_eq!(world.channel(TSG, CH0, &params).0, 0);
+        let instance = world
+            .node
+            .classes
+            .channels
+            .channel(world.client, CH0)
+            .unwrap()
+            .instance
+            .address;
+        let stock = [
+            (0x08, 0xfee0_1000),
+            (0x10, 0xface),
+            (0x30, 0x7fff_f902),
+            (0x48, 0x0020_0000),
+            (0x4c, 0x000a_0002),
+            (0x84, 0x2040_0000),
+            (0x94, 0x3000_0001),
+            (0x9c, 0x100),
+            (0xe4, if admin { 0x20 } else { 0 }),
+            (0xe8, 8),
+            (0xf4, if admin { 0x100 } else { 0 }),
+            (0xf8, 0x1000_3080),
+        ];
+        for offset in (0..0x200).step_by(4) {
+            let expected = stock
+                .iter()
+                .find(|(address, _)| *address == offset)
+                .map_or(0, |(_, word)| *word);
+            assert_eq!(
+                world.engine.word(instance, offset).unwrap_or(0),
+                expected,
+                "RAMFC mismatch at {offset:#x}, admin={admin}"
+            );
+        }
+        assert_eq!(world.engine.word(instance, 0x218), None);
+        assert_eq!(world.engine.word(instance, 0x220), None);
+    }
+}
+
+#[test]
 fn channel_validation_order() {
     let mut world = World::new();
     world.compute_group(TSG, SHARE);

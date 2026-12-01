@@ -1881,7 +1881,11 @@ impl<A: RmAlloc> Table<A> {
         }
         let mut result = engine.instance_zero(gpu, instance, 0, image::RAMFC_BYTES);
         if result == status::OK {
-            result = ramfc(&parameters, &mut |op| apply(engine, gpu, instance, op));
+            result = if gp107 {
+                image::gp107_ramfc(parameters, &mut |op| apply(engine, gpu, instance, op))
+            } else {
+                ramfc(&parameters, &mut |op| apply(engine, gpu, instance, op))
+            };
         }
         engine.instance_end(gpu, instance, Phase::Ramfc);
         if result != status::OK {
