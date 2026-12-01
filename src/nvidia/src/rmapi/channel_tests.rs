@@ -1113,6 +1113,35 @@ fn p2000_framebuffer_queries_report_detected_capacity_and_board_properties() {
 }
 
 #[test]
+fn gp107_accepts_both_cuda_va_space_requests() {
+    let mut world = World::new();
+    world.engine.gp107 = true;
+    let gpu = world.node.gpus.facts_mut(GPU).unwrap();
+    gpu.boot0 = 0x1370_00a1;
+    gpu.pci_device_id = 0x1cba_10de;
+    for (i, (flags, base, size)) in [
+        (0x48, 0x1000u64, 0x1_ffff_ffff_f000),
+        (0, 0x0500_0000, 0x1_ffff_fb00_0000),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut params = [0; 56];
+        put(&mut params, 4, flags);
+        params[40..48].copy_from_slice(&base.to_le_bytes());
+        let (status, reply) = world.alloc(
+            DEVICE,
+            0x5c00_0060 + i as u32,
+            vaspace::CLASS_VASPACE,
+            &params,
+        );
+        assert_eq!(status, 0);
+        assert_eq!(u64::from_le_bytes(reply[8..16].try_into().unwrap()), size);
+        assert_eq!(u64::from_le_bytes(reply[40..48].try_into().unwrap()), base);
+    }
+}
+
+#[test]
 fn gp107_userd_mapping_keeps_the_page_with_its_control_owner() {
     let mut world = World::new();
     world.engine.gp107 = true;

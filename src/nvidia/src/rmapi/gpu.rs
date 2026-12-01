@@ -4000,10 +4000,11 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         else {
             return status::INVALID_OBJECT_PARENT;
         };
-        if !self
-            .gpus
-            .facts_mut(device.gpu_id)
-            .is_some_and(|facts| facts.boot0 != 0)
+        if !self.engine.is_gp107(device.gpu_id)
+            && !self
+                .gpus
+                .facts_mut(device.gpu_id)
+                .is_some_and(|facts| facts.boot0 != 0)
         {
             return status::NOT_SUPPORTED;
         }
