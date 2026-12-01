@@ -5460,6 +5460,16 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         match method.id {
             CMD_HOST_CAPS => return host_caps(&system, &gpu.props, params),
             CMD_VIRTUALIZATION_MODE => return virtualization_mode(&system, &gpu.props, params),
+            // _nv017850rm: CUDA's licensing query reports no virtual-GPU entries.
+            CMD_BINARY_API_108
+                if gpu.is_gv100()
+                    || (gpu.pci_device_id == 0x1cba_10de && gpu.arch()[..2] == [0x130, 7]) =>
+            {
+                params[0] = 0;
+                put(params, 0x84, 0);
+                params[0x3d8] = 0;
+                return status::OK;
+            }
             // _nv058170rm and _nv058182rm query the loaded graphics topology.
             CMD_GR_GPC_MASK => {
                 let Some(fs) = &gpu.gr_fs else {
@@ -6284,13 +6294,6 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_BYTE_TABLE => byte_table(&gpu.props, params),
             CMD_PREDICATE => {
                 params[0] = gpu.props.byte_541f;
-                status::OK
-            }
-            // No entries: the flag byte, the entry count and the trailing byte are cleared.
-            CMD_BINARY_API_108 => {
-                params[0] = 0;
-                put(params, 0x84, 0);
-                params[0x3d8] = 0;
                 status::OK
             }
             CMD_CLASS_LIST => match gpu.class_stage() {
