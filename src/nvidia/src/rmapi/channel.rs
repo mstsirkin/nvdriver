@@ -53,6 +53,7 @@ pub const CLASS_COPY_MAXWELL: u32 = 0xb0b5;
 pub const CLASS_COPY_PASCAL_A: u32 = 0xc0b5;
 pub const CLASS_COPY_PASCAL_B: u32 = 0xc1b5;
 pub const CLASS_FAULT_BUFFER_MAXWELL: u32 = 0xb069;
+pub const CLASS_GP107_COPY: u32 = CLASS_COPY_PASCAL_A;
 pub const CLASS_NVDEC: u32 = 0xc3b0;
 pub const CLASS_NVENC: u32 = 0xc3b7;
 

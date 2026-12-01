@@ -4773,7 +4773,11 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             Err(status) => return status,
         };
         let gp107 = self.engine.is_gp107(device.gpu_id);
-        if gp107 && object.class != channel::CLASS_GP107_COMPUTE {
+        let pascal_class = matches!(
+            object.class,
+            channel::CLASS_GP107_COMPUTE | channel::CLASS_GP107_COPY
+        );
+        if gp107 && !pascal_class {
             return status::NOT_SUPPORTED;
         }
         // The class database of the GPU says which engines still own the class.
@@ -4784,11 +4788,15 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         else {
             return status::NOT_SUPPORTED;
         }
-        // The GP107 TOP graphics runlist was admitted during firmware setup.
-        // Only Compute B has a supported legacy engine-object constructor.
+        // GP107 graphics and copy runlists were read from TOP at firmware
+        // startup. The constructor checks that the chosen engine is present.
         let class_on = |class: u32, descriptor: u32| {
             if gp107 {
-                return class == channel::CLASS_GP107_COMPUTE && descriptor == channel::ENGDESC_GR0;
+                return match class {
+                    channel::CLASS_GP107_COMPUTE => descriptor == channel::ENGDESC_GR0,
+                    channel::CLASS_GP107_COPY => descriptor & !0xff == channel::ENGDESC_COPY,
+                    _ => false,
+                };
             }
             class_db::records_for_arch(arch, stage).any(|record| record == (class, descriptor))
         };

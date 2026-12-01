@@ -1051,6 +1051,17 @@ fn gp107_reports_pascal_compute_class_and_graphics_engine() {
     assert_eq!(word(&reply, 8), channel::CLASS_GP107_COMPUTE);
     assert_eq!(word(&reply, 12), 1);
     assert_eq!(world.free(object), 0);
+    assert_eq!(
+        world
+            .alloc(CH0, object, channel::CLASS_GP107_COPY, &copy_params(0, 1))
+            .0,
+        0
+    );
+    let (status, reply) = world.control(CH0, channel::CMD_CLASS_ENGINE_ID, &params);
+    assert_eq!(status, 0);
+    assert_eq!(word(&reply, 4), channel::CLASS_GP107_COPY);
+    assert_eq!(word(&reply, 8), channel::CLASS_GP107_COPY);
+    assert_eq!(word(&reply, 12), 10);
 }
 
 #[test]
