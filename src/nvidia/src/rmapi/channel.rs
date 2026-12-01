@@ -39,6 +39,7 @@ use nv_rs_abi::NvStatus;
 pub const CLASS_GROUP: u32 = 0xa06c;
 pub const CLASS_SHARE: u32 = 0x9067;
 pub const CLASS_CHANNEL: u32 = 0xc36f;
+pub const CLASS_GP107_CHANNEL: u32 = 0xc06f;
 pub const CLASS_COMPUTE: u32 = 0xc3c0;
 pub const CLASS_COPY: u32 = 0xc3b5;
 pub const CLASS_NVDEC: u32 = 0xc3b0;

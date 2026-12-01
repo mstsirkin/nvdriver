@@ -4488,6 +4488,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             Ok(device) => device,
             Err(status) => return status,
         };
+        if (object.class == channel::CLASS_GP107_CHANNEL) != self.engine.is_gp107(device.gpu_id) {
+            return status::NOT_SUPPORTED;
+        }
         let parent_is_group = self
             .classes
             .find(object.client, object.parent)
@@ -4827,7 +4830,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             memory::CLASS_SUBDEVICE_MASTER => self.register_window(object, 0, 0x1000, false),
             channel::CLASS_GROUP => self.channel_group(object, params, scope),
             channel::CLASS_SHARE => self.context_share(object, params),
-            channel::CLASS_CHANNEL => self.gpfifo_channel(object, params, scope),
+            channel::CLASS_CHANNEL | channel::CLASS_GP107_CHANNEL => {
+                self.gpfifo_channel(object, params, scope)
+            }
             channel::CLASS_COMPUTE
             | channel::CLASS_COPY
             | channel::CLASS_NVDEC
