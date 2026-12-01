@@ -6,7 +6,7 @@ use nv_rs_core::gpu::{
     gp107_wpr::{self, GraphicsFirmware, Sec2Firmware},
 };
 
-use crate::{firmware_pack::FirmwareBytes, gpu::LockedGpuRegisters};
+use crate::{firmware_pack::FirmwareBytes, gp107_gr::NonContextInit, gpu::LockedGpuRegisters};
 
 const REGION_BYTES: u32 = 0x40000;
 
@@ -609,7 +609,7 @@ impl PreparedFirmware {
     /// through signed unload and readback of the restored framebuffer.
     #[inline(never)]
     pub(crate) fn verify_acr_cycle(
-        &self, guard: &mut LockedGpuRegisters, shadow: u64, fb_bytes: u64, test_graphics: bool,
+        &self, guard: &mut LockedGpuRegisters, shadow: u64, fb_bytes: u64, graphics: Option<&NonContextInit>,
     ) -> Result<(), i32> {
         let protected = shadow.checked_add(u64::from(REGION_BYTES)).ok_or(-22)?;
         let code = protected.checked_add(u64::from(REGION_BYTES)).ok_or(-22)?;
@@ -650,7 +650,7 @@ impl PreparedFirmware {
             Ok(()) => run_acr_transaction(
                 &mut aperture, shadow, code, instance, &self.shadow, &self.load,
                 &page_tables, &acr, &unload, &unload_image, &original,
-                before, sec2_mask, sec2_pmc, test_graphics,
+                before, sec2_mask, sec2_pmc, graphics,
             ),
             Err(error) => Err(error),
         };
@@ -664,7 +664,7 @@ fn run_acr_transaction(
     aperture: &mut Aperture<'_>, shadow: u64, code: u64, instance: u64,
     wpr_image: &ImageBuffer, firmware: &ImageBuffer, page_tables: &ImageBuffer,
     acr: &AcrFirmware<'_>, unload: &AcrFirmware<'_>, unload_image: &ImageBuffer,
-    original: &ImageBuffer, before: [(u64, u64); 2], sec2_mask: u32, sec2_pmc: u32, test_graphics: bool,
+    original: &ImageBuffer, before: [(u64, u64); 2], sec2_mask: u32, sec2_pmc: u32, graphics: Option<&NonContextInit>,
 ) -> Result<(), i32> {
     let pci = aperture.guard.pci_token();
     let mut started = false;
@@ -703,13 +703,14 @@ fn run_acr_transaction(
             return Err(-5);
         }
         unsafe { nv_rs_bringup_note(pci, 0x4c47_0034, (lo >> 16) as u32) };
-        if test_graphics {
+        if let Some(non_context) = graphics {
             let mask = engine_pmc_mask(aperture.guard, 0)?;
             graphics_state = Some((mask, aperture.guard.read(PMC_ENABLE)?));
             masked_write(aperture.guard, PMC_ENABLE, mask, 0)?;
             let _ = aperture.guard.read(PMC_ENABLE)?;
             masked_write(aperture.guard, PMC_ENABLE, mask, mask)?;
             let _ = aperture.guard.read(PMC_ENABLE)?;
+            non_context.initialize(aperture.guard)?;
             verify_graphics_falcons(aperture.guard)?;
         }
         Ok(())

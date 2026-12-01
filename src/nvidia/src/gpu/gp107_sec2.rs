@@ -3,7 +3,9 @@
 //! Register and queue formats follow Linux v6.8 Nouveau nvkm/engine/sec2/gp102.c,
 //! nvkm/falcon/{cmdq,msgq,gp102}.c, and include/nvfw/sec2.h.
 
-use super::gp107_acr::{bootstrap_command, check_bootstrap_reply, BootstrapReplyError, GraphicsFalcon};
+use super::gp107_acr::{
+    bootstrap_command, check_bootstrap_reply, BootstrapReplyError, GraphicsFalcon,
+};
 use super::registers::RegisterIo;
 use nv_rs_abi::NvStatus;
 
@@ -41,8 +43,11 @@ impl Ring {
         let start = u32::from_le_bytes(entry[..4].try_into().map_err(|_| Error::Malformed)?);
         let size = u32::from(u16::from_le_bytes([entry[4], entry[5]]));
         let end = start.checked_add(size).ok_or(Error::Malformed)?;
-        if entry[6] != 0 || start < EMEM_BASE || end > EMEM_BASE + 0x1_0000
-            || size < 32 || (start | size) & 3 != 0
+        if entry[6] != 0
+            || start < EMEM_BASE
+            || end > EMEM_BASE + 0x1_0000
+            || size < 32
+            || (start | size) & 3 != 0
         {
             return Err(Error::Malformed);
         }
@@ -56,7 +61,7 @@ impl Ring {
 
 fn read_emem(io: &mut impl RegisterIo, address: u32, bytes: &mut [u8]) -> Result<(), Error> {
     io.write32(EMEM_CONTROL, (1 << 25) | (address - EMEM_BASE))?;
-    for part in bytes.chunks_exact_mut(4) {
+    for part in bytes.as_chunks_mut::<4>().0 {
         part.copy_from_slice(&io.read32(EMEM_DATA)?.to_le_bytes());
     }
     Ok(())
@@ -64,11 +69,8 @@ fn read_emem(io: &mut impl RegisterIo, address: u32, bytes: &mut [u8]) -> Result
 
 fn write_emem(io: &mut impl RegisterIo, address: u32, bytes: &[u8]) -> Result<(), Error> {
     io.write32(EMEM_CONTROL, (1 << 24) | (address - EMEM_BASE))?;
-    for part in bytes.chunks_exact(4) {
-        io.write32(
-            EMEM_DATA,
-            u32::from_le_bytes(part.try_into().map_err(|_| Error::Malformed)?),
-        )?;
+    for part in bytes.as_chunks::<4>().0 {
+        io.write32(EMEM_DATA, u32::from_le_bytes(*part))?;
     }
     Ok(())
 }
@@ -79,7 +81,11 @@ struct Queues {
 }
 
 impl Queues {
-    fn initialize(io: &mut impl RegisterIo, polls: usize, mut wait: impl FnMut()) -> Result<Self, Error> {
+    fn initialize(
+        io: &mut impl RegisterIo,
+        polls: usize,
+        mut wait: impl FnMut(),
+    ) -> Result<Self, Error> {
         for _ in 0..polls {
             let head = io.read32(MSG_HEAD)?;
             let tail = io.read32(MSG_TAIL)?;
@@ -87,7 +93,9 @@ impl Queues {
                 wait();
                 continue;
             }
-            if tail < EMEM_BASE || tail & 3 != 0 || head != tail.checked_add(32).ok_or(Error::Malformed)?
+            if tail < EMEM_BASE
+                || tail & 3 != 0
+                || head != tail.checked_add(32).ok_or(Error::Malformed)?
                 || head > EMEM_BASE + 0x1_0000
             {
                 return Err(Error::Malformed);
@@ -105,7 +113,8 @@ impl Queues {
                 _ => return Err(Error::Malformed),
             };
             if (command.start < message.end && message.start < command.end)
-                || !message.contains(tail) || !message.contains(head)
+                || !message.contains(tail)
+                || !message.contains(head)
             {
                 return Err(Error::Malformed);
             }
@@ -116,8 +125,11 @@ impl Queues {
     }
 
     fn send(
-        &self, io: &mut impl RegisterIo, command: &[u8; 16],
-        polls: usize, mut wait: impl FnMut(),
+        &self,
+        io: &mut impl RegisterIo,
+        command: &[u8; 16],
+        polls: usize,
+        mut wait: impl FnMut(),
     ) -> Result<(), Error> {
         for _ in 0..polls {
             let head = io.read32(CMD_HEAD)?;
@@ -145,8 +157,12 @@ impl Queues {
     }
 
     fn receive(
-        &self, io: &mut impl RegisterIo, falcon: GraphicsFalcon, sequence: u8,
-        polls: usize, mut wait: impl FnMut(),
+        &self,
+        io: &mut impl RegisterIo,
+        falcon: GraphicsFalcon,
+        sequence: u8,
+        polls: usize,
+        mut wait: impl FnMut(),
     ) -> Result<(), Error> {
         for _ in 0..polls {
             let head = io.read32(MSG_HEAD)?;
@@ -154,7 +170,11 @@ impl Queues {
             if !self.message.contains(head) || !self.message.contains(tail) {
                 return Err(Error::Malformed);
             }
-            let position = if head < tail { self.message.start } else { tail };
+            let position = if head < tail {
+                self.message.start
+            } else {
+                tail
+            };
             if head == position {
                 wait();
                 continue;
@@ -176,10 +196,15 @@ impl Queues {
 /// `wait` is supplied by the hardware owner. After an error the owner must
 /// stop the firmware before attempting to use the queues again.
 pub fn bootstrap_graphics(
-    io: &mut impl RegisterIo, polls: usize, mut wait: impl FnMut(),
+    io: &mut impl RegisterIo,
+    polls: usize,
+    mut wait: impl FnMut(),
 ) -> Result<(), Error> {
     let queues = Queues::initialize(io, polls, &mut wait)?;
-    for (sequence, falcon) in [GraphicsFalcon::Fecs, GraphicsFalcon::Gpccs].into_iter().enumerate() {
+    for (sequence, falcon) in [GraphicsFalcon::Fecs, GraphicsFalcon::Gpccs]
+        .into_iter()
+        .enumerate()
+    {
         let sequence = sequence as u8;
         queues.send(io, &bootstrap_command(falcon, sequence), polls, &mut wait)?;
         queues.receive(io, falcon, sequence, polls, &mut wait)?;
@@ -208,8 +233,12 @@ mod tests {
             init[8..16].copy_from_slice(&[0, 0, 0, 1, 0x80, 0, 0, 0]);
             init[16..24].copy_from_slice(&[0x80, 0, 0, 1, 0x80, 0, 0, 1]);
             Self {
-                memory, position: 0, command_head: EMEM_BASE,
-                message_head: EMEM_BASE + 0xa0, message_tail: EMEM_BASE + 0x80, started: 0,
+                memory,
+                position: 0,
+                command_head: EMEM_BASE,
+                message_head: EMEM_BASE + 0xa0,
+                message_tail: EMEM_BASE + 0x80,
+                started: 0,
             }
         }
     }
@@ -222,7 +251,9 @@ mod tests {
                 MSG_TAIL => self.message_tail,
                 EMEM_DATA => {
                     let value = u32::from_le_bytes(
-                        self.memory[self.position..self.position + 4].try_into().unwrap()
+                        self.memory[self.position..self.position + 4]
+                            .try_into()
+                            .unwrap(),
                     );
                     self.position += 4;
                     value
@@ -236,17 +267,36 @@ mod tests {
                 MSG_TAIL => self.message_tail = value,
                 EMEM_CONTROL => self.position = (value & 0xffff) as usize,
                 EMEM_DATA => {
-                    self.memory[self.position..self.position + 4].copy_from_slice(&value.to_le_bytes());
+                    self.memory[self.position..self.position + 4]
+                        .copy_from_slice(&value.to_le_bytes());
                     self.position += 4;
                 }
                 CMD_HEAD => {
                     let start = (self.command_head - EMEM_BASE) as usize;
                     let id = 2 + self.started;
-                    assert_eq!(&self.memory[start..start+16],
-                               &[8, 16, 3, self.started, 0, 0, 0, 0, 0, 0, 0, 0, id, 0, 0, 0]);
+                    assert_eq!(
+                        &self.memory[start..start + 16],
+                        &[8, 16, 3, self.started, 0, 0, 0, 0, 0, 0, 0, 0, id, 0, 0, 0]
+                    );
                     let message = (self.message_head - EMEM_BASE) as usize;
-                    self.memory[message..message+16]
-                        .copy_from_slice(&[8, 16, 0, self.started, 0, 0, 0, 0, 0, 0, 0, 0, id, 0, 0, 0]);
+                    self.memory[message..message + 16].copy_from_slice(&[
+                        8,
+                        16,
+                        0,
+                        self.started,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        id,
+                        0,
+                        0,
+                        0,
+                    ]);
                     self.started += 1;
                     self.message_head += 16;
                     self.command_head = value;
@@ -266,12 +316,18 @@ mod tests {
 
         let mut controller = Sec2::new();
         controller.memory[0x85] = 3;
-        assert_eq!(bootstrap_graphics(&mut controller, 10, || {}), Err(Error::Malformed));
+        assert_eq!(
+            bootstrap_graphics(&mut controller, 10, || {}),
+            Err(Error::Malformed)
+        );
         assert_eq!(controller.started, 0);
         assert_eq!(controller.message_tail, EMEM_BASE + 0x80);
 
         let mut controller = Sec2::new();
         controller.message_head = controller.message_tail;
-        assert_eq!(bootstrap_graphics(&mut controller, 2, || {}), Err(Error::Timeout));
+        assert_eq!(
+            bootstrap_graphics(&mut controller, 2, || {}),
+            Err(Error::Timeout)
+        );
     }
 }

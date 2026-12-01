@@ -68,9 +68,12 @@ fn aligned(value: u32, alignment: u32) -> Result<u32, Error> {
 }
 
 fn word(input: &[u8], offset: usize) -> Result<u32, Error> {
-    let field = input.get(offset..offset.checked_add(4).ok_or(Error::Firmware)?)
+    let field = input
+        .get(offset..offset.checked_add(4).ok_or(Error::Firmware)?)
         .ok_or(Error::Firmware)?;
-    Ok(u32::from_le_bytes(field.try_into().map_err(|_| Error::Firmware)?))
+    Ok(u32::from_le_bytes(
+        field.try_into().map_err(|_| Error::Firmware)?,
+    ))
 }
 
 fn signed_for(signature: &[u8], id: u32) -> Result<Signature<'_>, Error> {
@@ -85,30 +88,58 @@ fn signed_for(signature: &[u8], id: u32) -> Result<Signature<'_>, Error> {
 fn graphics(input: GraphicsFirmware<'_>, id: u32) -> Result<Client<'_>, Error> {
     let descriptor = word(input.bootloader, 12)? as usize;
     let image_start = word(input.bootloader, 16)? as usize;
-    let Some(descriptor) = input.bootloader.get(descriptor..)
-        .and_then(|bytes| bytes.get(..24)) else { return Err(Error::Firmware) };
+    let Some(descriptor) = input
+        .bootloader
+        .get(descriptor..)
+        .and_then(|bytes| bytes.get(..24))
+    else {
+        return Err(Error::Firmware);
+    };
     let bootloader_size = aligned(word(descriptor, 12)?, 256)?;
     let available = word(input.bootloader, 20)?;
-    if bootloader_size == 0 || bootloader_size > available
-        || input.instructions.is_empty() || input.data.is_empty()
+    if bootloader_size == 0
+        || bootloader_size > available
+        || input.instructions.is_empty()
+        || input.data.is_empty()
     {
         return Err(Error::Firmware);
     }
-    let bootloader_end = image_start.checked_add(bootloader_size as usize).ok_or(Error::Firmware)?;
-    let bootloader = input.bootloader.get(image_start..bootloader_end).ok_or(Error::Firmware)?;
-    let bootloader_imem_offset = word(descriptor, 0)?.checked_mul(256).ok_or(Error::Firmware)?;
-    let code_size = aligned(u32::try_from(input.instructions.len()).map_err(|_| Error::Firmware)?, 256)?;
-    let data_size = aligned(u32::try_from(input.data.len()).map_err(|_| Error::Firmware)?, 256)?;
+    let bootloader_end = image_start
+        .checked_add(bootloader_size as usize)
+        .ok_or(Error::Firmware)?;
+    let bootloader = input
+        .bootloader
+        .get(image_start..bootloader_end)
+        .ok_or(Error::Firmware)?;
+    let bootloader_imem_offset = word(descriptor, 0)?
+        .checked_mul(256)
+        .ok_or(Error::Firmware)?;
+    let code_size = aligned(
+        u32::try_from(input.instructions.len()).map_err(|_| Error::Firmware)?,
+        256,
+    )?;
+    let data_size = aligned(
+        u32::try_from(input.data.len()).map_err(|_| Error::Firmware)?,
+        256,
+    )?;
     let app_size = code_size.checked_add(data_size).ok_or(Error::Firmware)?;
     Ok(Client {
         signature: signed_for(input.signature, id)?,
         loader: Loader {
-            bootloader_size, bootloader_imem_offset,
-            app_start: bootloader_size, app_size, app_entry: 0,
-            code_offset: 0, code_size, data_offset: code_size, data_size,
+            bootloader_size,
+            bootloader_imem_offset,
+            app_start: bootloader_size,
+            app_size,
+            app_entry: 0,
+            code_offset: 0,
+            code_size,
+            data_offset: code_size,
+            data_size,
         },
         parts: [bootloader, input.instructions, input.data],
-        image_bytes: bootloader_size.checked_add(app_size).ok_or(Error::Firmware)?,
+        image_bytes: bootloader_size
+            .checked_add(app_size)
+            .ok_or(Error::Firmware)?,
     })
 }
 
@@ -129,12 +160,23 @@ fn sec2(input: Sec2Firmware<'_>) -> Result<Client<'_>, Error> {
         data_offset: word(desc, 124)?,
         data_size: word(desc, 128)?,
     };
-    let image_bytes = loader.app_start.checked_add(loader.app_size).ok_or(Error::Firmware)?;
-    let code_end = loader.code_offset.checked_add(loader.code_size).ok_or(Error::Firmware)?;
-    let data_end = loader.data_offset.checked_add(loader.data_size).ok_or(Error::Firmware)?;
-    if image_bytes as usize != input.image.len() || loader.app_start < loader.bootloader_size
+    let image_bytes = loader
+        .app_start
+        .checked_add(loader.app_size)
+        .ok_or(Error::Firmware)?;
+    let code_end = loader
+        .code_offset
+        .checked_add(loader.code_size)
+        .ok_or(Error::Firmware)?;
+    let data_end = loader
+        .data_offset
+        .checked_add(loader.data_size)
+        .ok_or(Error::Firmware)?;
+    if image_bytes as usize != input.image.len()
+        || loader.app_start < loader.bootloader_size
         || (loader.app_start | loader.code_offset | loader.data_offset) & 255 != 0
-        || code_end > loader.data_offset || data_end > loader.app_size
+        || code_end > loader.data_offset
+        || data_end > loader.app_size
     {
         return Err(Error::Firmware);
     }
@@ -155,11 +197,18 @@ fn next_entry(cursor: u32, bytes: u32) -> Result<u32, Error> {
 
 #[inline(never)]
 fn write_entry(
-    client: &Client<'_>, cursor: u32, index: usize, wpr_address: u64, output: &mut [u8],
+    client: &Client<'_>,
+    cursor: u32,
+    index: usize,
+    wpr_address: u64,
+    output: &mut [u8],
 ) -> Result<u32, Error> {
     let controller = client.signature.falcon_id() == FALCON_SEC2;
     let mut entry = Entry::from_loader(
-        client.signature, client.loader, client.image_bytes, Policy {
+        client.signature,
+        client.loader,
+        client.image_bytes,
+        Policy {
             bootstrap_owner: BootstrapOwner::Seven,
             falcon_3a2: !controller,
             owner_513: false,
@@ -167,20 +216,28 @@ fn write_entry(
     );
     let placement = entry.place(cursor).map_err(|_| Error::Placement)?;
     let (table, records) = output.split_at_mut(placement.lsb_offset as usize);
-    entry.write_headers(&mut table[index * 24..], records, true)
+    entry
+        .write_headers(&mut table[index * 24..], records, true)
         .map_err(|_| Error::Placement)?;
     let img = placement.image_offset as usize;
     let code = img + (client.loader.app_start + client.loader.code_offset) as usize;
     let data = img + (client.loader.app_start + client.loader.data_offset) as usize;
     for (offset, payload) in [img, code, data].into_iter().zip(client.parts.iter()) {
-        for (byte, source) in output[offset..offset + payload.len()].iter_mut().zip(payload.iter()) {
+        for (byte, source) in output[offset..offset + payload.len()]
+            .iter_mut()
+            .zip(payload.iter())
+        {
             *byte = core::hint::black_box(*source);
         }
     }
-    entry.write_boot_descriptor(wpr_address, if controller { SEC2_UCODE_DMA } else { 0 },
-        controller.then_some(SEC2_EMEM_ARGUMENT),
-        &mut output[placement.bootloader_data_offset as usize..],
-    ).map_err(|_| Error::Placement)?;
+    entry
+        .write_boot_descriptor(
+            wpr_address,
+            if controller { SEC2_UCODE_DMA } else { 0 },
+            controller.then_some(SEC2_EMEM_ARGUMENT),
+            &mut output[placement.bootloader_data_offset as usize..],
+        )
+        .map_err(|_| Error::Placement)?;
     Ok(placement.next_offset)
 }
 
@@ -195,13 +252,23 @@ fn inspect_sec2(input: Sec2Firmware<'_>) -> Result<u32, Error> {
     Ok(sec2(input)?.image_bytes)
 }
 #[inline(never)]
-fn write_graphics(input: GraphicsFirmware<'_>, id: u32, cursor: u32,
-                  index: usize, wpr_address: u64, output: &mut [u8]) -> Result<u32, Error> {
+fn write_graphics(
+    input: GraphicsFirmware<'_>,
+    id: u32,
+    cursor: u32,
+    index: usize,
+    wpr_address: u64,
+    output: &mut [u8],
+) -> Result<u32, Error> {
     write_entry(&graphics(input, id)?, cursor, index, wpr_address, output)
 }
 #[inline(never)]
-fn write_sec2(input: Sec2Firmware<'_>, cursor: u32, wpr_address: u64,
-              output: &mut [u8]) -> Result<u32, Error> {
+fn write_sec2(
+    input: Sec2Firmware<'_>,
+    cursor: u32,
+    wpr_address: u64,
+    output: &mut [u8],
+) -> Result<u32, Error> {
     write_entry(&sec2(input)?, cursor, 2, wpr_address, output)
 }
 
@@ -209,8 +276,11 @@ fn write_sec2(input: Sec2Firmware<'_>, cursor: u32, wpr_address: u64,
 /// address. The returned size is one region; the paired shadow and protected
 /// regions each occupy that many bytes. Signature verification belongs to ACR.
 pub fn compose(
-    fecs: GraphicsFirmware<'_>, gpccs: GraphicsFirmware<'_>, controller: Sec2Firmware<'_>,
-    wpr_address: u64, output: &mut [u8],
+    fecs: GraphicsFirmware<'_>,
+    gpccs: GraphicsFirmware<'_>,
+    controller: Sec2Firmware<'_>,
+    wpr_address: u64,
+    output: &mut [u8],
 ) -> Result<u32, Error> {
     if wpr_address & u64::from(WPR_ALIGNMENT - 1) != 0 {
         return Err(Error::Placement);
@@ -219,7 +289,9 @@ pub fn compose(
     let next = next_entry(next, inspect_graphics(gpccs, FALCON_GPCCS)?)?;
     let next = next_entry(next, inspect_sec2(controller)?)?;
     let region = aligned(next, WPR_ALIGNMENT)?;
-    wpr_address.checked_add(u64::from(region)).ok_or(Error::Placement)?;
+    wpr_address
+        .checked_add(u64::from(region))
+        .ok_or(Error::Placement)?;
     let output = output.get_mut(..region as usize).ok_or(Error::Output)?;
     for byte in output.iter_mut() {
         *byte = core::hint::black_box(0);

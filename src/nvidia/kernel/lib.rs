@@ -64,6 +64,7 @@ mod acr_bringup;
 mod bar1_bringup;
 mod fifo_bringup;
 mod gp107_firmware;
+mod gp107_gr;
 mod gr_bringup;
 mod gsp_bringup;
 mod kernel_vec;
