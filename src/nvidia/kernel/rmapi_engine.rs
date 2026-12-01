@@ -2296,6 +2296,11 @@ impl Engine for LiveEngine {
         self.active && self.gpu_id == gpu
     }
 
+    fn is_gp107(&self, gpu: u32) -> bool {
+        self.present(gpu)
+            && matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp107))
+    }
+
     fn kernel_ids(&mut self, _gpu: u32) -> KernelIds {
         KernelIds {
             channel_blocks: 0,
@@ -3728,6 +3733,10 @@ impl LiveEnginePool {
 impl Engine for LiveEnginePool {
     fn present(&self, gpu: u32) -> bool {
         self.by_gpu(gpu).is_some()
+    }
+
+    fn is_gp107(&self, gpu: u32) -> bool {
+        self.by_gpu(gpu).is_some_and(|engine| engine.is_gp107(gpu))
     }
 
     fn kernel_ids(&mut self, gpu: u32) -> KernelIds {

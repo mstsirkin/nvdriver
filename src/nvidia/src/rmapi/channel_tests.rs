@@ -48,6 +48,7 @@ fn test_runlist(engine: u32) -> Option<u32> {
 /// The hardware side for tests: a log of every effect, in order.
 pub(super) struct RecordingEngine {
     pub present: bool,
+    pub gp107: bool,
     pub kernel: KernelIds,
     pub policy: RamfcPolicy,
     pub time: u64,
@@ -67,6 +68,7 @@ impl Default for RecordingEngine {
     fn default() -> Self {
         Self {
             present: true,
+            gp107: false,
             kernel: KernelIds {
                 channel_blocks: 0,
                 groups: 0,
@@ -108,6 +110,9 @@ impl RecordingEngine {
 impl Engine for RecordingEngine {
     fn present(&self, _: u32) -> bool {
         self.present
+    }
+    fn is_gp107(&self, _: u32) -> bool {
+        self.gp107
     }
     fn kernel_ids(&mut self, _: u32) -> KernelIds {
         self.kernel
@@ -940,6 +945,34 @@ fn channel_uses_driver_owned_userd_when_no_memory_handle_is_supplied() {
         Some(0xfee0_1000)
     );
     assert_eq!(world.free(CH0), 0);
+}
+
+#[test]
+fn gp107_channel_uses_the_pascal_base_directory() {
+    let mut world = World::new();
+    world.engine.gp107 = true;
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, NOTIFIER, SHARE))
+            .0,
+        0
+    );
+    let instance = world
+        .node
+        .classes
+        .channels
+        .channel(world.client, CH0)
+        .unwrap()
+        .instance
+        .address;
+    assert_eq!(
+        world.engine.word(instance, 0x200),
+        Some(DIRECTORY.address as u32 | 0xc30)
+    );
+    assert_eq!(world.engine.word(instance, 0x204), Some(7));
+    assert_eq!(world.engine.word(instance, 0x298), None);
+    assert_eq!(world.engine.word(instance, 0x2a0), None);
 }
 
 #[test]
