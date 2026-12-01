@@ -624,3 +624,8 @@ static bool gp107_fecs_probe;
 module_param(gp107_fecs_probe, bool, 0400);
 MODULE_PARM_DESC(gp107_fecs_probe, "Also test GP107 SEC2 graphics bootstrap during the ACR cycle");
 bool nv_rs_gp107_fecs_probe(void) { return gp107_fecs_probe; }
+
+static bool gp107_context_probe;
+module_param(gp107_context_probe, bool, 0400);
+MODULE_PARM_DESC(gp107_context_probe, "Test FECS transfers using an isolated GP107 context");
+bool nv_rs_gp107_context_probe(void) { return gp107_context_probe; }
