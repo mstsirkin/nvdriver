@@ -59,6 +59,7 @@ pub(super) struct RecordingEngine {
     pub fail: Option<(&'static str, NvStatus)>,
     pub timeslice: Option<(u8, u8)>,
     pub dummy: Option<u64>,
+    pub userd_pool: Option<u64>,
     instances: u64,
 }
 
@@ -83,6 +84,7 @@ impl Default for RecordingEngine {
             fail: None,
             timeslice: None,
             dummy: None,
+            userd_pool: None,
             instances: 0,
         }
     }
@@ -109,6 +111,10 @@ impl Engine for RecordingEngine {
     }
     fn kernel_ids(&mut self, _: u32) -> KernelIds {
         self.kernel
+    }
+    fn preallocated_userd(&mut self, _: u32, channel: u32) -> Option<u64> {
+        self.userd_pool
+            .map(|base| base + u64::from(channel) * fifo::USERD_BYTES as u64)
     }
     fn engine_runlist(&mut self, _: u32, engine: u32) -> Option<u32> {
         test_runlist(engine)
@@ -901,6 +907,39 @@ fn share_ids_and_the_page_directory_precondition() {
     assert_eq!(world.free(first_sync), 0);
     assert_eq!(share(&mut world, 0, 0).1, 0);
     assert!(world.engine.take().len() == 1);
+}
+
+#[test]
+fn channel_uses_driver_owned_userd_when_no_memory_handle_is_supplied() {
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    let params = ChannelParams {
+        userd: 0,
+        userd_offset: 0,
+        ..ChannelParams::workload(0, NOTIFIER, SHARE)
+    };
+    assert_eq!(world.channel(TSG, CH0, &params).0, status::NOT_SUPPORTED.0);
+
+    // Stock protects all eight slots sharing a CPU page under one owner.
+    // The first page here belongs to the kernel.
+    world.engine.kernel.channel_blocks = 1;
+    world.engine.userd_pool = Some(0xfee0_0000);
+    assert_eq!(world.channel(TSG, CH0, &params).0, 0);
+    let channel = world
+        .node
+        .classes
+        .channels
+        .channel(world.client, CH0)
+        .unwrap();
+    assert_eq!(channel.id, 8);
+    assert_eq!(channel.userd_memory, 0);
+    assert_eq!(channel.userd_base, None);
+    assert_eq!(channel.userd, 0xfee0_1000);
+    assert_eq!(
+        world.engine.word(channel.instance.address, 8),
+        Some(0xfee0_1000)
+    );
+    assert_eq!(world.free(CH0), 0);
 }
 
 #[test]

@@ -4873,14 +4873,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 // object that was freed meanwhile gives its frames back with the last
                 // such channel.
                 if let Some(channel) = channel.filter(|channel| channel.userd_memory == 0) {
-                    if !self
-                        .classes
-                        .channels
-                        .userd_orphan(channel.gpu, channel.userd_base)
-                    {
-                        self.classes
-                            .memory
-                            .drop_video_orphan(channel.gpu, channel.userd_base);
+                    if let Some(base) = channel.userd_base {
+                        if !self.classes.channels.userd_orphan(channel.gpu, base) {
+                            self.classes.memory.drop_video_orphan(channel.gpu, base);
+                        }
                     }
                 }
             }

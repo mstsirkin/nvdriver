@@ -216,6 +216,13 @@ pub trait Engine {
     /// `pChidMgr->channelGrpMgr.pHwIdInUse`). No hardware access. Level 6.
     fn kernel_ids(&mut self, gpu: u32) -> KernelIds;
 
+    /// Physical address of a driver-owned USERD slot. The engine keeps the
+    /// pool resident for the device's lifetime. A missing pool means that a
+    /// client-supplied memory handle is required.
+    fn preallocated_userd(&mut self, _gpu: u32, _channel: u32) -> Option<u64> {
+        None
+    }
+
     /// Runlist of an engine given by its NV2080 type: column 3 of the engine table
     /// (`kfifoEngineInfoXlate_GV100` `_nv040256rm`; `mmu/engine_discovery.rs`, built from
     /// the PTOP registers). `None` when the table has no such engine. Level 6.
@@ -799,10 +806,10 @@ pub struct Channel {
     /// `0xc36f010a` (`SET_WORK_SUBMIT_TOKEN_NOTIF_INDEX`; default `NOTIFY_WORK_SUBMIT_TOKEN` = 1).
     pub token_notif_index: u32,
     /// Client memory object that holds USERD (0 once that object was freed: the channel
-    /// keeps the frames, as the original's descriptor reference does), the framebuffer
-    /// offset of that allocation, and the framebuffer address of the 512 bytes.
+    /// keeps the frames, as the original's descriptor reference does). The
+    /// allocation offset is absent for slots in the driver-owned pool.
     pub userd_memory: u32,
-    pub userd_base: u64,
+    pub userd_base: Option<u64>,
     pub userd: u64,
     pub instance: Instance,
     pub gpfifo: u64,
@@ -1535,30 +1542,37 @@ impl<A: RmAlloc> Table<A> {
             cleanup_rm_group(self, engine);
             return status::NO_MEMORY;
         };
-        // kchannelCreateUserdMemDesc_GV100.
         let userd_memory = word(request.params, 0x20);
         let userd_offset = quad(request.params, 0x40);
-        if userd_memory == 0 {
-            cleanup_rm_group(self, engine);
-            // The preallocated USERD of the BAR1 block; not implemented.
-            return status::NOT_SUPPORTED;
-        }
-        let Some(memory) = resolver.memory(request.client, userd_memory) else {
-            cleanup_rm_group(self, engine);
-            return status::OBJECT_NOT_FOUND;
-        };
-        let Backing::Video { offset: base, .. } = memory.backing else {
-            cleanup_rm_group(self, engine);
-            // USERD in system memory is not established.
-            return status::NOT_SUPPORTED;
-        };
-        let Some(userd) = base.checked_add(userd_offset).filter(|_| {
-            (userd_offset & !0x1ff)
-                .checked_add(fifo::USERD_BYTES as u64)
-                .is_some_and(|end| end <= memory.size)
-        }) else {
-            cleanup_rm_group(self, engine);
-            return status::INVALID_ADDRESS;
+        let location = (|| {
+            if userd_memory == 0 {
+                return engine
+                    .preallocated_userd(request.gpu, id)
+                    .map(|address| (None, address))
+                    .ok_or(status::NOT_SUPPORTED);
+            }
+            let memory = resolver
+                .memory(request.client, userd_memory)
+                .ok_or(status::OBJECT_NOT_FOUND)?;
+            let Backing::Video { offset: base, .. } = memory.backing else {
+                return Err(status::NOT_SUPPORTED);
+            };
+            let userd = base
+                .checked_add(userd_offset)
+                .filter(|_| {
+                    (userd_offset & !0x1ff)
+                        .checked_add(fifo::USERD_BYTES as u64)
+                        .is_some_and(|end| end <= memory.size)
+                })
+                .ok_or(status::INVALID_ADDRESS)?;
+            Ok((Some(base), userd))
+        })();
+        let (userd_base, userd) = match location {
+            Ok(location) => location,
+            Err(error) => {
+                cleanup_rm_group(self, engine);
+                return error;
+            }
         };
         let Ok(userd_words) = fifo::userd_words(userd & !0x1ff, Aperture::Video) else {
             cleanup_rm_group(self, engine);
@@ -1650,7 +1664,7 @@ impl<A: RmAlloc> Table<A> {
             notifier,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             userd_memory,
-            userd_base: base,
+            userd_base,
             userd,
             instance,
             gpfifo,
@@ -3014,7 +3028,7 @@ impl<A: RmAlloc> Table<A> {
     /// Whether a channel still holds the frames of a freed memory object at `base`.
     pub fn userd_orphan(&self, gpu: u32, base: u64) -> bool {
         self.channels.iter().flatten().any(|channel| {
-            channel.gpu == gpu && channel.userd_memory == 0 && channel.userd_base == base
+            channel.gpu == gpu && channel.userd_memory == 0 && channel.userd_base == Some(base)
         })
     }
 
