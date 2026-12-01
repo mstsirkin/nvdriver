@@ -15,6 +15,7 @@ const REGION_BYTES: u32 = 0x40000;
 extern "C" {
     fn nv_rs_bringup_note(pci: *mut c_void, stage: u32, value: u32);
     fn nv_rs_pci_bus_master(pci: *mut c_void, enabled: bool) -> i32;
+    fn nv_rs_pci_bar1_bytes(pci: *mut c_void, bytes: *mut u64) -> i32;
     fn nv_rs_pci_bar1_map(pci: *mut c_void, offset: u64, bytes: u64) -> i32;
     fn nv_rs_pci_bar1_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_bar1_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
@@ -157,9 +158,6 @@ const SCRATCH_MAPPED_BYTES: usize = GOLDEN_BUFFER_OFFSET + GOLDEN_BUFFER_BYTES;
 const INSTANCE_BYTES: usize = 6 * PAGE as usize;
 const GRAPHICS_INSTANCE_BYTES: usize = INSTANCE_BYTES + PAGE as usize;
 const MMU_BUFFER_BYTES: usize = 0x20000;
-// The stock GP107 BAR1 USERD pool occupies 512 4 KiB pages across two
-// adjacent lower-directory entries in the VM's 256 MiB aperture.
-const USERD_BAR_VA: u64 = 0x0fdf_0000;
 const USERD_CHANNELS: u32 = 4096;
 const USERD_POOL_BYTES: usize = USERD_CHANNELS as usize * USERD_STRIDE as usize;
 const USERD_INSTANCE_BYTES: usize = INSTANCE_BYTES + PAGE as usize;
@@ -797,6 +795,7 @@ struct ScratchChannel {
     instance: u64,
     data: u64,
     chid: u32,
+    userd_bar_va: u64,
     runlist: u32,
     runlist_address: u64,
     previous_runlist_base: u32,
@@ -809,6 +808,18 @@ struct ScratchChannel {
 impl ScratchChannel {
     fn locate(guard: &mut LockedGpuRegisters, instance: u64) -> Result<Self, i32> {
         let (runlist, runlists) = gr_runlists(guard)?;
+        let mut aperture_bytes = 0;
+        let status = unsafe { nv_rs_pci_bar1_bytes(guard.pci_token(), &mut aperture_bytes) };
+        if status != 0 {
+            return Err(status);
+        }
+        // Stock FIFO post-load places the USERD array downwards at 64 KiB
+        // alignment below the reserved final page of the BAR1 aperture.
+        // The current BAR1 table builder owns one 512 MiB directory.
+        if !aperture_bytes.is_power_of_two() || !(0x400000..=0x20000000).contains(&aperture_bytes) {
+            return Err(-95);
+        }
+        let userd_bar_va = (aperture_bytes - PAGE - USERD_POOL_BYTES as u64) & !0xffff;
         // CCSR instances with any value set belong to existing hardware state;
         // the probe borrows only an unused slot. No existing queue is reused.
         let mut chid = None;
@@ -850,7 +861,7 @@ impl ScratchChannel {
             }
         }
         Ok(Self {
-            instance, data, chid: chid.ok_or(-16)?, runlist, runlist_address,
+            instance, data, chid: chid.ok_or(-16)?, userd_bar_va, runlist, runlist_address,
             previous_runlist_base, previous_runlist_block, previous_bar1, previous_userd_bar,
             previous_mmu,
         })
@@ -910,7 +921,7 @@ impl ScratchChannel {
         let bar_instance = self.runlist_address + PAGE;
         let mut bar_tables = ImageBuffer::allocate(USERD_INSTANCE_BYTES)?;
         instance_image(
-            bar_instance, self.userd_pool(), USERD_BAR_VA, USERD_POOL_BYTES, 0, bar_tables.bytes_mut(),
+            bar_instance, self.userd_pool(), self.userd_bar_va, USERD_POOL_BYTES, 0, bar_tables.bytes_mut(),
         )?;
         write_image(aperture, bar_instance, bar_tables.bytes())?;
         check_image(aperture, bar_instance, bar_tables.bytes())?;
@@ -1029,7 +1040,7 @@ impl ScratchChannel {
         Self::verify_bar1_word(aperture, GRAPHICS_VA + last_page, 0, self.data + last_page, 0x4c47_00ba)?;
 
         Self::activate_bar1(aperture, self.runlist_address + PAGE)?;
-        let userd_bar = 0x1000_0000 | (USERD_BAR_VA >> 12) as u32;
+        let userd_bar = 0x1000_0000 | (self.userd_bar_va >> 12) as u32;
         aperture.guard.write(FIFO_USERD_BAR, userd_bar)?;
         if aperture.guard.read(FIFO_USERD_BAR)? != userd_bar {
             return Err(-5);
@@ -1042,7 +1053,7 @@ impl ScratchChannel {
         ] {
             let marker = offset + USERD_STRIDE - 4;
             Self::verify_bar1_word(
-                aperture, USERD_BAR_VA + (marker & !(PAGE - 1)), marker % PAGE,
+                aperture, self.userd_bar_va + (marker & !(PAGE - 1)), marker % PAGE,
                 self.userd_pool() + marker, note,
             )?;
         }
@@ -1341,7 +1352,7 @@ fn submit_context_probe(
     use nv_rs_core::gpu::gr_golden::inst_block_word_vidmem;
     let pci = aperture.guard.pci_token();
     let userd = channel.userd_offset();
-    let page = USERD_BAR_VA + (userd & !(PAGE - 1));
+    let page = channel.userd_bar_va + (userd & !(PAGE - 1));
     let status = unsafe { nv_rs_pci_bar1_map(pci, page, PAGE) };
     if status != 0 {
         return Err(status);
