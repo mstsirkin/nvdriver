@@ -580,6 +580,10 @@ fn verify_graphics_falcons(guard: &mut LockedGpuRegisters) -> Result<usize, i32>
         let value = guard.read(mailbox)?;
         if value & 1 != 0 {
             note(0x4c47_0046, value);
+            use nv_rs_core::gpu::gr_fecs_start::{
+                FECS_HOST_INTERRUPT_ENABLE, FECS_HOST_INTERRUPT_VALUE,
+            };
+            guard.write(FECS_HOST_INTERRUPT_ENABLE, FECS_HOST_INTERRUPT_VALUE)?;
             return verify_context_sizes(guard);
         }
         unsafe { nv_rs_os_schedule_tick() };
@@ -627,23 +631,26 @@ fn verify_context_sizes(guard: &mut LockedGpuRegisters) -> Result<usize, i32> {
 // Submit a FECS method against an isolated instance and require a method-specific
 // acknowledgement. The GP107 firmware reports bind and save with different masks.
 fn context_method(
-    guard: &mut LockedGpuRegisters, method: u32, instance_word: u32, done: u32, failed: u32,
+    guard: &mut LockedGpuRegisters, method: u32, instance_word: u32, clear: u32,
+    done: u32, failed: u32,
 ) -> Result<(), i32> {
-    use nv_rs_core::gpu::gr_golden::{FECS_MAILBOX0, FECS_METHOD_DATA, FECS_METHOD_PUSH};
+    use nv_rs_core::gpu::gr_golden::{
+        FECS_MAILBOX0, FECS_MAILBOX0_CLEAR, FECS_METHOD_DATA, FECS_METHOD_PUSH,
+    };
 
-    masked_write(guard, FECS_MAILBOX0, done | failed, 0)?;
+    guard.write(FECS_MAILBOX0_CLEAR, clear)?;
     guard.write(FECS_METHOD_DATA, instance_word)?;
     guard.write(FECS_METHOD_PUSH, method)?;
     let mut clock = crate::clock::LinuxClock;
     let start = clock.monotonic_ns();
     loop {
         let reply = guard.read(FECS_MAILBOX0)?;
-        if reply & (done | failed) != 0 || clock.monotonic_ns().wrapping_sub(start) >= 2_000_000_000 {
+        if reply == done || reply == failed || clock.monotonic_ns().wrapping_sub(start) >= 2_000_000_000 {
             unsafe { nv_rs_bringup_note(guard.pci_token(), 0x4c47_0050 | method, reply) };
-            if reply & failed != 0 {
+            if reply == failed {
                 return Err(-5);
             }
-            return if reply & done != 0 { Ok(()) } else { Err(-110) };
+            return if reply == done { Ok(()) } else { Err(-110) };
         }
         unsafe { nv_rs_os_schedule_tick() };
     }
@@ -994,6 +1001,9 @@ fn verify_context_transfer(
     use nv_rs_core::gpu::gr_golden::{
         inst_block_word_vidmem, FECS_METHOD_BIND, FECS_METHOD_GOLDEN_SAVE,
     };
+    use nv_rs_core::gpu::gr_fecs_start::{
+        FECS_HOST_INTERRUPT_ENABLE, FECS_HOST_INTERRUPT_VALUE,
+    };
     if !(0x1000..=CONTEXT_LIMIT).contains(&main_bytes) || main_bytes & 3 != 0 {
         return Err(-22);
     }
@@ -1003,9 +1013,14 @@ fn verify_context_transfer(
     reset_context_switch(aperture.guard)?;
     aperture.guard.write(0x40802c, 1)?;
     unsafe { nv_rs_bringup_note(pci, 0x4c47_0052, 1) };
+    let interrupt = aperture.guard.read(FECS_HOST_INTERRUPT_ENABLE)?;
+    unsafe { nv_rs_bringup_note(pci, 0x4c47_006e, interrupt) };
+    if interrupt != FECS_HOST_INTERRUPT_VALUE {
+        return Err(-5);
+    }
     let instance_word = inst_block_word_vidmem(channel.instance);
-    context_method(aperture.guard, FECS_METHOD_BIND, instance_word, 0x10, 0x20)?;
-    context_method(aperture.guard, FECS_METHOD_GOLDEN_SAVE, instance_word, 1, 2)?;
+    context_method(aperture.guard, FECS_METHOD_BIND, instance_word, 0x30, 0x10, 0x21)?;
+    context_method(aperture.guard, FECS_METHOD_GOLDEN_SAVE, instance_word, 3, 1, 2)?;
     masked_write(aperture.guard, FECS + 0xb00, 0x8000_0000, 0)?;
 
     let image = channel.data + CONTEXT_PREFIX as u64;
