@@ -8,7 +8,7 @@ use super::registers::RegisterIo;
 use nv_rs_abi::NvStatus;
 
 const EMEM_BASE: u32 = 0x100_0000;
-const GP107_SEC2: u32 = 0x87000;
+pub const GP107_SEC2: u32 = 0x87000;
 const CMD_HEAD: u32 = GP107_SEC2 + 0xa00;
 const CMD_TAIL: u32 = GP107_SEC2 + 0xa04;
 const MSG_HEAD: u32 = GP107_SEC2 + 0xa30;

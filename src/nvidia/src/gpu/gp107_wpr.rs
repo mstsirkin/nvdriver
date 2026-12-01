@@ -81,6 +81,7 @@ fn signed_for(signature: &[u8], id: u32) -> Result<Signature<'_>, Error> {
     Ok(parsed)
 }
 
+#[inline(always)]
 fn graphics(input: GraphicsFirmware<'_>, id: u32) -> Result<Client<'_>, Error> {
     let descriptor = word(input.bootloader, 12)? as usize;
     let image_start = word(input.bootloader, 16)? as usize;
@@ -111,6 +112,7 @@ fn graphics(input: GraphicsFirmware<'_>, id: u32) -> Result<Client<'_>, Error> {
     })
 }
 
+#[inline(always)]
 fn sec2(input: Sec2Firmware<'_>) -> Result<Client<'_>, Error> {
     let desc = input.descriptor;
     if desc.len() != word(desc, 0)? as usize || word(desc, 80)? != 0 {
@@ -144,50 +146,87 @@ fn sec2(input: Sec2Firmware<'_>) -> Result<Client<'_>, Error> {
     })
 }
 
+fn next_entry(cursor: u32, bytes: u32) -> Result<u32, Error> {
+    let lsb = aligned(cursor, 256)?;
+    let image = aligned(lsb.checked_add(240).ok_or(Error::Placement)?, 4096)?;
+    let end = image.checked_add(bytes).ok_or(Error::Placement)?;
+    aligned(end, 256)?.checked_add(256).ok_or(Error::Placement)
+}
+
+#[inline(never)]
+fn write_entry(
+    client: &Client<'_>, cursor: u32, index: usize, wpr_address: u64, output: &mut [u8],
+) -> Result<u32, Error> {
+    let controller = client.signature.falcon_id() == FALCON_SEC2;
+    let mut entry = Entry::from_loader(
+        client.signature, client.loader, client.image_bytes, Policy {
+            bootstrap_owner: BootstrapOwner::Seven,
+            falcon_3a2: !controller,
+            owner_513: false,
+        },
+    );
+    let placement = entry.place(cursor).map_err(|_| Error::Placement)?;
+    let (table, records) = output.split_at_mut(placement.lsb_offset as usize);
+    entry.write_headers(&mut table[index * 24..], records, true)
+        .map_err(|_| Error::Placement)?;
+    let img = placement.image_offset as usize;
+    let code = img + (client.loader.app_start + client.loader.code_offset) as usize;
+    let data = img + (client.loader.app_start + client.loader.data_offset) as usize;
+    for (offset, payload) in [img, code, data].into_iter().zip(client.parts.iter()) {
+        for (byte, source) in output[offset..offset + payload.len()].iter_mut().zip(payload.iter()) {
+            *byte = core::hint::black_box(*source);
+        }
+    }
+    entry.write_boot_descriptor(wpr_address, if controller { SEC2_UCODE_DMA } else { 0 },
+        controller.then_some(SEC2_EMEM_ARGUMENT),
+        &mut output[placement.bootloader_data_offset as usize..],
+    ).map_err(|_| Error::Placement)?;
+    Ok(placement.next_offset)
+}
+
+// Keep the descriptor parser and each serialization in a separate frame:
+// the kernel target cannot use aggregate stack copies via memcpy.
+#[inline(never)]
+fn inspect_graphics(input: GraphicsFirmware<'_>, id: u32) -> Result<u32, Error> {
+    Ok(graphics(input, id)?.image_bytes)
+}
+#[inline(never)]
+fn inspect_sec2(input: Sec2Firmware<'_>) -> Result<u32, Error> {
+    Ok(sec2(input)?.image_bytes)
+}
+#[inline(never)]
+fn write_graphics(input: GraphicsFirmware<'_>, id: u32, cursor: u32,
+                  index: usize, wpr_address: u64, output: &mut [u8]) -> Result<u32, Error> {
+    write_entry(&graphics(input, id)?, cursor, index, wpr_address, output)
+}
+#[inline(never)]
+fn write_sec2(input: Sec2Firmware<'_>, cursor: u32, wpr_address: u64,
+              output: &mut [u8]) -> Result<u32, Error> {
+    write_entry(&sec2(input)?, cursor, 2, wpr_address, output)
+}
+
 /// Builds the signed GP107 shadow image for a caller-provided final WPR
 /// address. The returned size is one region; the paired shadow and protected
 /// regions each occupy that many bytes. Signature verification belongs to ACR.
 pub fn compose(
-    fes: GraphicsFirmware<'_>, gpcs: GraphicsFirmware<'_>, controller: Sec2Firmware<'_>,
+    fecs: GraphicsFirmware<'_>, gpccs: GraphicsFirmware<'_>, controller: Sec2Firmware<'_>,
     wpr_address: u64, output: &mut [u8],
 ) -> Result<u32, Error> {
     if wpr_address & u64::from(WPR_ALIGNMENT - 1) != 0 {
         return Err(Error::Placement);
     }
-    let clients = [graphics(fes, FALCON_FECS)?, graphics(gpcs, FALCON_GPCCS)?, sec2(controller)?];
-    let mut cursor = FIRST_LSB;
-    let mut entries = clients.each_ref().map(|client| Entry::from_loader(
-        client.signature, client.loader, client.image_bytes, Policy {
-            bootstrap_owner: BootstrapOwner::Seven,
-            falcon_3a2: client.signature.falcon_id() != FALCON_SEC2,
-            owner_513: false,
-        },
-    ));
-    for entry in &mut entries {
-        cursor = entry.place(cursor).map_err(|_| Error::Placement)?.next_offset;
-    }
-    let region = aligned(cursor, WPR_ALIGNMENT)?;
+    let next = next_entry(FIRST_LSB, inspect_graphics(fecs, FALCON_FECS)?)?;
+    let next = next_entry(next, inspect_graphics(gpccs, FALCON_GPCCS)?)?;
+    let next = next_entry(next, inspect_sec2(controller)?)?;
+    let region = aligned(next, WPR_ALIGNMENT)?;
     wpr_address.checked_add(u64::from(region)).ok_or(Error::Placement)?;
     let output = output.get_mut(..region as usize).ok_or(Error::Output)?;
-    output.fill(0);
-    for (index, (client, entry)) in clients.iter().zip(&entries).enumerate() {
-        let placement = entry.placement().ok_or(Error::Placement)?;
-        let lsb = placement.lsb_offset as usize;
-        let (table, records) = output.split_at_mut(lsb);
-        entry.write_headers(&mut table[index * 24..], records, true)
-            .map_err(|_| Error::Placement)?;
-        let img = placement.image_offset as usize;
-        let code = img + (client.loader.app_start + client.loader.code_offset) as usize;
-        let data = img + (client.loader.app_start + client.loader.data_offset) as usize;
-        for (offset, payload) in [img, code, data].into_iter().zip(client.parts) {
-            output[offset..offset + payload.len()].copy_from_slice(payload);
-        }
-        let controller = client.signature.falcon_id() == FALCON_SEC2;
-        entry.write_boot_descriptor(wpr_address, if controller { SEC2_UCODE_DMA } else { 0 },
-            controller.then_some(SEC2_EMEM_ARGUMENT),
-            &mut output[placement.bootloader_data_offset as usize..],
-        ).map_err(|_| Error::Placement)?;
+    for byte in output.iter_mut() {
+        *byte = core::hint::black_box(0);
     }
-    output[entries.len() * 24..entries.len() * 24 + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+    let next = write_graphics(fecs, FALCON_FECS, FIRST_LSB, 0, wpr_address, output)?;
+    let next = write_graphics(gpccs, FALCON_GPCCS, next, 1, wpr_address, output)?;
+    write_sec2(controller, next, wpr_address, output)?;
+    output[3 * 24..3 * 24 + 4].copy_from_slice(&u32::MAX.to_le_bytes());
     Ok(region)
 }

@@ -117,9 +117,15 @@ impl<'a> AcrFirmware<'a> {
             return Err(Error::Firmware);
         }
         let output = output.get_mut(..self.image.len()).ok_or(Error::Output)?;
-        output.copy_from_slice(self.image);
+        for (byte, source) in output.iter_mut().zip(self.image.iter()) {
+            *byte = core::hint::black_box(*source);
+        }
         let signature = if debug_device { self.debug } else { self.production };
-        output[self.signature_offset..self.signature_offset + signature.len()].copy_from_slice(signature);
+        for (byte, source) in output[self.signature_offset..self.signature_offset + signature.len()]
+            .iter_mut().zip(signature.iter())
+        {
+            *byte = core::hint::black_box(*source);
+        }
         let descriptor = &mut output[offset..descriptor_end];
         for (offset, value) in [
             (0x210, 1),

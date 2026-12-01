@@ -609,3 +609,8 @@ void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
     unlock_operation(owner);
     nv_rs_gpu_release_driver(owner->gpu);
 }
+
+// Explicitly enabled only by the GP107 firmware staging test.
+static bool gp107_vram_probe;
+module_param(gp107_vram_probe, bool, 0400);
+bool nv_rs_gp107_vram_probe(void) { return gp107_vram_probe; }
