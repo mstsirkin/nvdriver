@@ -448,13 +448,15 @@ pub(crate) unsafe fn set_vaspace_page_directory_full(
     nv_rs_core::rmapi::status::OK
 }
 
-/// Cross-node lookup of a `0xc36f` channel object for `/dev/nvidia-rs-uvm`.
+/// Cross-node lookup of a FIFO channel for `/dev/nvidia-rs-uvm`.
 /// Returns `(runlist_id, group_id, chid, inst_addr, gr_ctx_vram, gr_ctx_size)`.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn lookup_channel(
     client: u32,
     handle: u32,
 ) -> Option<(u32, u32, u32, u64, u64, u64)> {
+    use nv_rs_core::rmapi::channel::Engine;
+
     let ptr = RMAPI_NODE_PTR;
     if ptr.is_null() {
         return None;
@@ -462,6 +464,7 @@ pub(crate) unsafe fn lookup_channel(
     let info = (&*ptr).classes.channels.channel_info(client, handle)?;
     let (ctx_vram, ctx_size) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
         .by_gpu_mut(info.gpu)
+        .filter(|eng| !eng.is_gp107(info.gpu) || info.has_graphics_object)
         .map_or((0, 0), |eng| eng.gr_context_buffer_for_group(info.group_id));
     Some((
         info.runlist,
@@ -545,7 +548,12 @@ pub(crate) unsafe fn stop_channel_context(client: u32, handle: u32) {
         if let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(info.gpu) {
             if eng.active {
                 use nv_rs_core::rmapi::channel::Engine;
-                let _ = eng.evict_ctx(info.gpu, info.group_id, info.id, info.instance);
+                if eng.is_gp107(info.gpu) && !info.has_graphics_object {
+                    let _ = eng.disable(info.gpu, info.id);
+                    eng.bus_flush(info.gpu);
+                } else {
+                    let _ = eng.evict_ctx(info.gpu, info.group_id, info.id, info.instance);
+                }
             }
         }
     }
