@@ -167,7 +167,7 @@ fn slave_frequency(
 ) -> Result<u32, NvStatus> {
     let ratio_mhz = u32::from(master_mhz) * u32::from(ratio) / 100;
     let target = ratio_mhz.clamp(u32::from(bounds.min_mhz), u32::from(bounds.max_mhz));
-    let frequency = gp107_clock_fll::frequency_scale(fll, mask)?.round_down(target as u16);
+    let frequency = gp107_clock_fll::frequency_scale(fll, mask, None)?.round_down(target as u16);
     if frequency < u32::from(bounds.min_mhz) {
         return Err(NvStatus::NOT_SUPPORTED);
     }

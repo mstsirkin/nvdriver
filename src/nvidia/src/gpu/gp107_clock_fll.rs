@@ -21,6 +21,10 @@ pub struct FllScale {
 }
 
 impl FllScale {
+    pub fn coefficient_mhz(self, coefficient: u16) -> u32 {
+        (u64::from(coefficient) * u64::from(self.reference_mhz) / u64::from(self.divisor)) as u32
+    }
+
     /// Largest FLL output that does not exceed the requested whole MHz.
     pub fn round_down(self, target_mhz: u16) -> u32 {
         let divisor = u64::from(self.divisor);
@@ -36,14 +40,18 @@ impl FllScale {
     }
 }
 
-pub fn frequency_scale(group: &[u8], domain: u32) -> Result<FllScale, NvStatus> {
+pub fn frequency_scale(
+    group: &[u8],
+    domain: u32,
+    controller: Option<u8>,
+) -> Result<FllScale, NvStatus> {
     if group.len() != GROUP_BYTES || group[..3] != [1, 1, 4] {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
     let mut scale = None;
     for row in group[HEADER_BYTES..].as_chunks::<RECORD_BYTES>().0 {
         let mask = u32::from_le_bytes([row[0x10], row[0x11], row[0x12], row[0x13]]);
-        if row[0] != 1 || mask != domain {
+        if row[0] != 1 || mask != domain || controller.is_some_and(|id| row[4] != id) {
             continue;
         }
         // Falcon 0x216d7 populates the operands read by the FLL frequency
@@ -197,6 +205,15 @@ mod tests {
         assert_eq!(actual.len(), stock.len());
         for (offset, (actual, stock)) in actual.into_iter().zip(stock).enumerate() {
             assert_eq!(actual, stock, "FLL at {offset:#x}");
+        }
+        for (mask, id, coefficient, mhz) in [
+            (0x1000, 3, 96, 2430),
+            (0x1000, 4, 96, 2430),
+            (0x4000, 2, 94, 2379),
+            (0x8000, 0, 86, 2176),
+        ] {
+            let scale = frequency_scale(&actual, mask, Some(id)).unwrap();
+            assert_eq!(scale.coefficient_mhz(coefficient), mhz);
         }
     }
 }
