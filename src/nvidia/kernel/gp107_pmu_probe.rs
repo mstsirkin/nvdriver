@@ -20,7 +20,14 @@ const OS_WORD: u32 = 0x0249_8436;
 const BUILD_MAGIC_OFFSET: u64 = 0x1_0610;
 const NOTE_INIT: u32 = 0x4c47_00d0;
 
-const BOOT_REGISTERS: [(u32, u32); 10] = [
+const GATING_REGISTERS: [u32; 4] = [
+    pmu_ls_start::GATING_FIRST[0].0,
+    pmu_ls_start::GATING_FIRST[1].0,
+    pmu_ls_start::GATING_FIRST[2].0,
+    pmu_ls_start::GATING_SECOND.0,
+];
+
+const BOOT_REGISTERS: [(u32, u32); 14] = [
     (0x4c47_0110, pmu_ls_start::CPUCTL),
     (0x4c47_0111, pmu_ls_start::CPUCTL_ALIAS),
     (0x4c47_0112, pmu_irq_service::IRQSTAT),
@@ -31,6 +38,10 @@ const BOOT_REGISTERS: [(u32, u32); 10] = [
     (0x4c47_0117, PMU + 0x240),
     (0x4c47_0118, pmu_ls_start::BOOTVEC),
     (0x4c47_0119, pmu_ls_start::OS),
+    (0x4c47_011a, GATING_REGISTERS[0]),
+    (0x4c47_011b, GATING_REGISTERS[1]),
+    (0x4c47_011c, GATING_REGISTERS[2]),
+    (0x4c47_011d, GATING_REGISTERS[3]),
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -74,7 +85,13 @@ pub(super) fn verify(
     for address in (framebuffer.instance..framebuffer.end).step_by(4) {
         aperture.write(address, 0).map_err(ProbeError::Init)?;
     }
-    let mut io = ProbeIo { aperture, framebuffer, tables, clock: LinuxClock, boot_arg: None };
+    let mut saved_gating = [0; GATING_REGISTERS.len()];
+    for (register, value) in GATING_REGISTERS.into_iter().zip(&mut saved_gating) {
+        *value = aperture.guard.read(register).map_err(ProbeError::Init)?;
+    }
+    let mut io = ProbeIo {
+        aperture, framebuffer, tables, saved_gating, clock: LinuxClock, boot_arg: None,
+    };
     let inputs = pmu_ls_start::Inputs {
         instance_address: framebuffer.instance,
         surface_address: framebuffer.surface,
@@ -89,7 +106,8 @@ pub(super) fn verify(
         // GP107's PMU+2f8 returns immediately and the GCX child with
         // GPU+998 clear has no access. The GV100 prefix reads scratch here.
         gcx: false,
-        lpwr_gating: false,
+        // Stock GP107 reapplies both PMU gating tables after the CPU start.
+        lpwr_gating: true,
         second_surface: false,
     };
     let result = gp107_pmu_init::verify(
@@ -125,6 +143,7 @@ struct ProbeIo<'a, 'b> {
     aperture: &'a mut Aperture<'b>,
     framebuffer: Framebuffer,
     tables: ImageBuffer,
+    saved_gating: [u32; GATING_REGISTERS.len()],
     clock: LinuxClock,
     boot_arg: Option<u32>,
 }
@@ -191,6 +210,12 @@ impl ProbeIo<'_, '_> {
             || self.register(pmu_ls_start::IDLESTATE)? & 0xffff != 0
         {
             return Err(INVALID_STATE);
+        }
+        for (register, value) in GATING_REGISTERS.into_iter().zip(self.saved_gating) {
+            self.write_register(register, value)?;
+            if self.register(register)? != value {
+                return Err(IO_ERROR);
+            }
         }
         Ok(())
     }
@@ -268,17 +293,20 @@ impl pmu_ls_start::Io for ProbeIo<'_, '_> {
         if engine != pmu_ls_start::PMU_ENGINE {
             return Err(NvStatus::NOT_SUPPORTED);
         }
-        // Keep the clock-gating tables in their off profiles during this
-        // temporary Falcon startup. No RM policy objects are live.
+        // Stock GP107 reapplies the enabled profiles on each reset and after
+        // start. The diagnostic has no persistent RM policy object.
         if matches!(feature, pmu_ls_start::FEATURE_FIRST | pmu_ls_start::FEATURE_SECOND) {
-            Ok(1)
+            Ok(0)
         } else {
             Err(NvStatus::NOT_SUPPORTED)
         }
     }
 
     fn record_feature(&mut self, feature: u32, engine: u32, enabled: bool) -> Result<(), NvStatus> {
-        if engine == pmu_ls_start::PMU_ENGINE && feature == pmu_ls_start::FEATURE_SECOND && !enabled {
+        if engine == pmu_ls_start::PMU_ENGINE
+            && matches!(feature, pmu_ls_start::FEATURE_FIRST | pmu_ls_start::FEATURE_SECOND)
+            && enabled
+        {
             Ok(())
         } else {
             Err(NvStatus::NOT_SUPPORTED)
