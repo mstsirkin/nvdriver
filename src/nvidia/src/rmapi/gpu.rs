@@ -4808,7 +4808,18 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             Ok(device) => device,
             Err(status) => return status,
         };
-        if self.engine.is_gp107(device.gpu_id) && object.class != channel::CLASS_GP107_CHANNEL {
+        let gp107 = self.engine.is_gp107(device.gpu_id);
+        let pascal_fifo = object.class == channel::CLASS_CHANNEL_PASCAL;
+        if gp107 && !pascal_fifo {
+            return status::NOT_SUPPORTED;
+        }
+        if pascal_fifo
+            && !gp107
+            && !self
+                .gpus
+                .facts_mut(device.gpu_id)
+                .is_some_and(|gpu| gpu.arch()[0] == 0x130)
+        {
             return status::NOT_SUPPORTED;
         }
         let parent_is_group = self
