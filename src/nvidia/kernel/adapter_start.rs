@@ -1868,8 +1868,7 @@ fn boot_maxwell_pascal_pre_gsp(
         let debug = guard.read(0x8_7408)? & 0x0010_0000 != 0;
         drop(guard);
         let shadow = fb_bytes.checked_sub(0x0800_0000).ok_or(-19)?;
-        let protected = shadow + 0x40000;
-        let firmware = unsafe { crate::gp107_firmware::prepare(pci, shadow, protected, debug)? };
+        let firmware = unsafe { crate::gp107_firmware::prepare(pci, shadow, debug)? };
         let (wpr_bytes, load_bytes, unload_bytes) = firmware.sizes()?;
         unsafe {
             nv_rs_bringup_note(pci, 0x4c47_0010, wpr_bytes);
