@@ -7,7 +7,7 @@ use core::{ffi::c_void, sync::atomic::{fence, Ordering}};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::{
     gp107_clock_control, gp107_clock_domains, gp107_clock_fll, gp107_clock_points,
-    gp107_clock_programs, gp107_clock_vin, gp107_pmu_init, gp107_voltage,
+    gp107_clock_programs, gp107_clock_vfe, gp107_clock_vin, gp107_pmu_init, gp107_voltage,
     gr_level, pmu_bar2, pmu_events, pmu_fbq, pmu_irq_service,
     pmu_level, pmu_ls_start, pmu_unload, pmu_volt,
 };
@@ -201,6 +201,11 @@ const CLOCK_GROUPS: [ClockGroup; 6] = [
     ClockGroup { class: 6, offset: 0x07cfa0, bytes: gp107_clock_control::GROUP_BYTES, scratch: 0xe0 },
 ];
 
+const VFE_GROUPS: [ClockGroup; 2] = [
+    ClockGroup { class: 0x19, offset: 0x1a23b0, bytes: gp107_clock_vfe::VARIABLE_GROUP_BYTES, scratch: 0x1e0 },
+    ClockGroup { class: 0x1a, offset: 0x15a2a0, bytes: gp107_clock_vfe::EQUATION_GROUP_BYTES, scratch: 0x110 },
+];
+
 impl BoardGroups {
     /// Read the board's own legacy image from ACPI before locking its BAR.
     #[inline(never)]
@@ -237,8 +242,11 @@ impl BoardGroups {
     fn make_clock_groups(rom: &[u8], fuses: &gp107_clock_vin::Fuses) -> Result<ImageBuffer, i32> {
         let domains = gp107_clock_domains::ClockDomains::from_rom(rom).map_err(errno)?;
         let programs = gp107_clock_programs::ClockPrograms::from_rom(rom).map_err(errno)?;
-        let mut groups = ImageBuffer::allocate(CLOCK_GROUPS.iter().map(|group| group.bytes).sum())?;
-        let mut rest = groups.bytes_mut();
+        let vfe_bytes = VFE_GROUPS.iter().map(|group| group.bytes).sum();
+        let clock_bytes: usize = CLOCK_GROUPS.iter().map(|group| group.bytes).sum();
+        let mut groups = ImageBuffer::allocate(vfe_bytes + clock_bytes)?;
+        let (vfe, mut rest) = groups.bytes_mut().split_at_mut(vfe_bytes);
+        Self::make_vfe_groups(rom, vfe)?;
         for group in &CLOCK_GROUPS {
             let (payload, tail) = rest.split_at_mut(group.bytes);
             rest = tail;
@@ -253,6 +261,14 @@ impl BoardGroups {
             }.map_err(errno)?;
         }
         Ok(groups)
+    }
+
+    #[inline(never)]
+    fn make_vfe_groups(rom: &[u8], groups: &mut [u8]) -> Result<(), i32> {
+        let vfe = gp107_clock_vfe::ClockVfe::from_rom(rom).map_err(errno)?;
+        let (variables, equations) = groups.split_at_mut(gp107_clock_vfe::VARIABLE_GROUP_BYTES);
+        vfe.serialize_variables(variables).map_err(errno)?;
+        vfe.serialize_equations(equations).map_err(errno)
     }
 
     unsafe fn read_rom(pci: *mut c_void, offset: u32, bytes: &mut [u8]) -> Result<(), i32> {
@@ -273,15 +289,22 @@ impl BoardGroups {
 
     #[inline(never)]
     fn load(&self, io: &mut ProbeIo<'_, '_>, transport: &mut pmu_fbq::Transport) -> Result<(), NvStatus> {
+        let Some(clock) = &self.clock else {
+            return self.load_voltage(io, transport);
+        };
+        let mut rest = clock.bytes();
+        for (index, group) in VFE_GROUPS.iter().enumerate() {
+            let (payload, tail) = rest.split_at(group.bytes);
+            rest = tail;
+            Self::upload_group(io, transport, 0x13, group.class, group.offset,
+                group.scratch, payload, 0x4c47_0197 + index as u32)?;
+        }
         self.load_voltage(io, transport)?;
-        if let Some(clock) = &self.clock {
-            let mut rest = clock.bytes();
-            for group in &CLOCK_GROUPS {
-                let (payload, tail) = rest.split_at(group.bytes);
-                rest = tail;
-                Self::upload_group(io, transport, 0x0d, group.class, group.offset,
-                    group.scratch, payload, 0x4c47_0190 + u32::from(group.class))?;
-            }
+        for group in &CLOCK_GROUPS {
+            let (payload, tail) = rest.split_at(group.bytes);
+            rest = tail;
+            Self::upload_group(io, transport, 0x0d, group.class, group.offset,
+                group.scratch, payload, 0x4c47_0190 + u32::from(group.class))?;
         }
         Ok(())
     }
