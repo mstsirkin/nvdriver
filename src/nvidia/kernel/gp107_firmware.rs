@@ -1624,18 +1624,18 @@ impl PreparedFirmware {
         pmu_init: bool, pmu_voltage: bool, pmu_clock: bool,
     ) -> Result<(), i32> {
         let board = pmu_voltage.then(|| Self::prepare_board(lease, pmu_clock)).transpose()?;
-        self.with_acr_cycle(lease, shadow, fb_bytes, graphics, probe_context, pmu_init, board.as_ref(), |_| Ok(()))
+        self.with_acr_cycle(lease, shadow, fb_bytes, graphics, probe_context, pmu_init, board.as_ref(), |_, _| Ok(()))
     }
 
     #[inline(never)]
     pub(crate) fn run_runtime(
         &self, lease: &GpuLease, shadow: u64, fb_bytes: u64, graphics: &NonContextInit,
         pmu_init: bool, clock_board: bool,
-        run: impl FnOnce(&Gp107RuntimeResources) -> Result<(), i32>,
+        run: impl FnOnce(&Gp107RuntimeResources, Option<RuntimeClockControl<'_, '_>>) -> Result<(), i32>,
     ) -> Result<(), i32> {
         let clocks = pmu_init && clock_board && pmu_probe::runtime_clock_probe_enabled();
         let board = clocks.then(|| Self::prepare_board(lease, true)).transpose()?;
-        self.with_acr_cycle(lease, shadow, fb_bytes, Some(graphics), true, pmu_init, board.as_ref(), |cycle| {
+        self.with_acr_cycle(lease, shadow, fb_bytes, Some(graphics), true, pmu_init, board.as_ref(), |cycle, clock| {
             let channel = cycle.state.channel.as_ref().ok_or(-5)?;
             if cycle.state.context_bytes == 0 {
                 return Err(-5);
@@ -1650,7 +1650,7 @@ impl PreparedFirmware {
                 graphics_runlist: channel.runlist,
                 copy_runlists: channel.copy_runlists,
                 floorsweeping: cycle.state.floorsweeping.ok_or(-5)?,
-            })
+            }, clock)
         })
     }
 
@@ -1662,7 +1662,7 @@ impl PreparedFirmware {
         &self, lease: &GpuLease, shadow: u64, fb_bytes: u64,
         graphics: Option<&NonContextInit>, probe_context: bool, pmu_init: bool,
         board: Option<&pmu_probe::BoardGroups>,
-        operation: impl FnOnce(&mut ActiveAcrCycle<'_>) -> Result<(), i32>,
+        operation: impl FnOnce(&mut ActiveAcrCycle<'_>, Option<RuntimeClockControl<'_, '_>>) -> Result<(), i32>,
     ) -> Result<(), i32> {
         let mut guard = unsafe { lease.lock_register_io()? };
         let region = self.shadow.size as u64;
@@ -1755,7 +1755,7 @@ impl PreparedFirmware {
             return cycle.stop(&mut guard).and(Err(error));
         }
         drop(guard);
-        let result = operation(&mut cycle);
+        let result = operation(&mut cycle, None);
         let mut guard = unsafe { lease.lock_register_io()? };
         cycle.stop(&mut guard).and(result)
     }
@@ -1794,7 +1794,7 @@ impl ActiveAcrCycle<'_> {
     fn run_pmu(
         &mut self, lease: &GpuLease, framebuffer: Framebuffer, graphics: &NonContextInit,
         scratch: Option<u64>, board: Option<&pmu_probe::BoardGroups>,
-        operation: impl FnOnce(&mut Self) -> Result<(), i32>,
+        operation: impl FnOnce(&mut Self, Option<RuntimeClockControl<'_, '_>>) -> Result<(), i32>,
     ) -> Result<(), i32> {
         let mut session = pmu_probe::Session::new(framebuffer);
         let mut guard = unsafe { lease.lock_register_io()? };
@@ -1822,7 +1822,12 @@ impl ActiveAcrCycle<'_> {
         };
         let result = graphics.and(aperture.close());
         drop(guard);
-        let result = result.and_then(|()| operation(self));
+        let result = result.and_then(|()| {
+            let control = clock.as_mut().filter(|clock| clock.on_demand()).map(|clock| {
+                RuntimeClockControl { lease, session: &mut session, clock }
+            });
+            operation(self, control)
+        });
         let mut guard = unsafe { lease.lock_register_io()? };
         let mut aperture = Aperture::open(&mut guard)?;
         let clock_restored = clock.as_mut().map(|clock| session.stop_runtime_clock(&mut aperture, clock)).transpose();
@@ -1913,6 +1918,60 @@ impl AcrState {
         let enabled = guard.read(PMC_ENABLE)?;
         unsafe { nv_rs_bringup_note(guard.pci_token(), 0x4c47_0152, enabled) };
         Ok(())
+    }
+}
+
+pub(crate) struct RuntimeClockControl<'a, 'board> {
+    lease: &'a GpuLease,
+    session: &'a mut pmu_probe::Session,
+    clock: &'a mut pmu_probe::RuntimeClock<'board>,
+}
+
+impl RuntimeClockControl<'_, '_> {
+    pub(crate) unsafe fn park(&mut self, pci: *mut c_void) {
+        extern "C" {
+            fn nv_rs_runtime_set_clock_available(pci: *mut c_void, available: bool);
+            fn nv_rs_runtime_park_wait(pci: *mut c_void) -> i32;
+            fn nv_rs_runtime_get_clock_request(pci: *mut c_void, args: *mut u32);
+            fn nv_rs_runtime_complete_clock_request(pci: *mut c_void, status: u32);
+            fn nv_rs_runtime_gr_reset_complete(pci: *mut c_void, rc: i32);
+            fn nv_rs_runtime_hshub_complete(pci: *mut c_void, rc: i32);
+        }
+        nv_rs_runtime_set_clock_available(pci, true);
+        loop {
+            match nv_rs_runtime_park_wait(pci) {
+                0 => break,
+                1 => nv_rs_runtime_gr_reset_complete(pci, -38),
+                3 => nv_rs_runtime_hshub_complete(pci, -38),
+                4 => {
+                    let mut args = [0; 5];
+                    nv_rs_runtime_get_clock_request(pci, args.as_mut_ptr());
+                    let status = self.service(Some(args));
+                    nv_rs_runtime_complete_clock_request(pci, status);
+                }
+                _ => {
+                    let status = self.service(None);
+                    if status != 0 {
+                        nv_rs_bringup_note(pci, 0x4c47_01b4, status);
+                    }
+                }
+            }
+        }
+        nv_rs_runtime_set_clock_available(pci, false);
+    }
+
+    fn service(&mut self, request: Option<[u32; 5]>) -> u32 {
+        let Ok(mut guard) = (unsafe { self.lease.lock_register_io() }) else {
+            return 0x40;
+        };
+        let Ok(mut aperture) = Aperture::open(&mut guard) else {
+            return 0xffff;
+        };
+        let result = self.session.service_runtime_clock(&mut aperture, self.clock, request);
+        if aperture.close().is_err() {
+            return 0xffff;
+        }
+        result.err().map_or(0, |status| status.0)
     }
 }
 

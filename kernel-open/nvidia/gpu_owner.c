@@ -34,6 +34,7 @@ struct nv_rs_gpu_owner {
     struct completion runtime_stopped;
     struct completion runtime_gr_reset_done;
     struct completion runtime_hshub_done;
+    struct completion runtime_clock_done;
     wait_queue_head_t runtime_wq;
     bool runtime_started;
     bool runtime_parked;
@@ -43,6 +44,10 @@ struct nv_rs_gpu_owner {
     bool runtime_hshub_req;
     u32 runtime_hshub_cfg[4];
     int runtime_hshub_rc;
+    bool runtime_clock_available;
+    bool runtime_clock_req;
+    u32 runtime_clock_args[5];
+    u32 runtime_clock_status;
     int runtime_error;
 };
 static DEFINE_SPINLOCK(registry_lock);
@@ -222,7 +227,8 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
     wait_event_timeout(owner->runtime_wq,
                        READ_ONCE(owner->runtime_stop_req) ||
                            READ_ONCE(owner->runtime_gr_reset_req) ||
-                           READ_ONCE(owner->runtime_hshub_req),
+                           READ_ONCE(owner->runtime_hshub_req) ||
+                           READ_ONCE(owner->runtime_clock_req),
                        msecs_to_jiffies(1000));
     if (READ_ONCE(owner->runtime_gr_reset_req) && !READ_ONCE(owner->runtime_stop_req)) {
         WRITE_ONCE(owner->runtime_gr_reset_req, false);
@@ -231,6 +237,13 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
     if (READ_ONCE(owner->runtime_hshub_req) && !READ_ONCE(owner->runtime_stop_req)) {
         WRITE_ONCE(owner->runtime_hshub_req, false);
         return 3;
+    }
+    if (smp_load_acquire(&owner->runtime_clock_req)) {
+        WRITE_ONCE(owner->runtime_clock_req, false);
+        if (!READ_ONCE(owner->runtime_stop_req))
+            return 4;
+        owner->runtime_clock_status = 0x56; /* NV_ERR_NOT_SUPPORTED */
+        complete(&owner->runtime_clock_done);
     }
     if (!READ_ONCE(owner->runtime_stop_req))
         return 2;
@@ -246,7 +259,59 @@ void nv_rs_runtime_park(struct nv_rs_pci *pci)
             nv_rs_runtime_gr_reset_complete(pci, -ENOSYS);
         else if (ev == 3)
             nv_rs_runtime_hshub_complete(pci, -ENOSYS);
+        else if (ev == 4)
+            nv_rs_runtime_complete_clock_request(pci, 0x56);
     }
+}
+
+void nv_rs_runtime_set_clock_available(struct nv_rs_pci *pci, bool available)
+{
+    struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
+
+    if (owner)
+        WRITE_ONCE(owner->runtime_clock_available, available);
+}
+
+void nv_rs_runtime_get_clock_request(struct nv_rs_pci *pci, u32 *args)
+{
+    struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
+
+    if (owner)
+        memcpy(args, owner->runtime_clock_args, sizeof(owner->runtime_clock_args));
+}
+
+void nv_rs_runtime_complete_clock_request(struct nv_rs_pci *pci, u32 status)
+{
+    struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
+
+    if (!owner)
+        return;
+    owner->runtime_clock_status = status;
+    complete(&owner->runtime_clock_done);
+}
+
+/* Callers hold the RM API lock, which pins owner and serializes requests.
+ * Do not return early and let a timed-out caller's request apply later.
+ * The worker's firmware operations have their own deadlines. */
+u32 nv_rs_runtime_request_clock(struct nv_rs_pci *pci, u32 client, u32 handle,
+                                u32 flags, u32 duration, bool destroy)
+{
+    struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
+
+    if (!owner || !READ_ONCE(owner->runtime_parked) ||
+        !READ_ONCE(owner->runtime_clock_available) || READ_ONCE(owner->runtime_stop_req))
+        return 0x56; /* NV_ERR_NOT_SUPPORTED */
+    reinit_completion(&owner->runtime_clock_done);
+    owner->runtime_clock_args[0] = client;
+    owner->runtime_clock_args[1] = handle;
+    owner->runtime_clock_args[2] = flags;
+    owner->runtime_clock_args[3] = duration;
+    owner->runtime_clock_args[4] = destroy;
+    /* Publish the arguments before the worker can observe the request. */
+    smp_store_release(&owner->runtime_clock_req, true);
+    wake_up(&owner->runtime_wq);
+    wait_for_completion(&owner->runtime_clock_done);
+    return owner->runtime_clock_status;
 }
 
 void nv_rs_runtime_hshub_get_args(struct nv_rs_pci *pci, u32 *out_cfg4)
@@ -331,6 +396,9 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     init_completion(&owner->runtime_stopped);
     init_completion(&owner->runtime_gr_reset_done);
     init_completion(&owner->runtime_hshub_done);
+    init_completion(&owner->runtime_clock_done);
+    owner->runtime_clock_available = false;
+    owner->runtime_clock_req = false;
     init_waitqueue_head(&owner->runtime_wq);
     owner->runtime_parked = false;
     owner->runtime_stop_req = false;
@@ -664,3 +732,8 @@ static bool gp107_pmu_runtime_clock_probe;
 module_param(gp107_pmu_runtime_clock_probe, bool, 0400);
 MODULE_PARM_DESC(gp107_pmu_runtime_clock_probe, "Test the GP107 PMU operating point during CUDA runtime and restore it on teardown");
 bool nv_rs_gp107_pmu_runtime_clock_probe(void) { return gp107_pmu_runtime_clock_probe; }
+
+static bool gp107_pmu_runtime_clock_control;
+module_param(gp107_pmu_runtime_clock_control, bool, 0400);
+MODULE_PARM_DESC(gp107_pmu_runtime_clock_control, "Enable GP107 PMU clock changes on CUDA boost acquire and release");
+bool nv_rs_gp107_pmu_runtime_clock_control(void) { return gp107_pmu_runtime_clock_control; }

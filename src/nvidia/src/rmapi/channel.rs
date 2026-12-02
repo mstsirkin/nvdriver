@@ -224,6 +224,18 @@ pub trait Engine {
         false
     }
 
+    fn gp107_cuda_boost(
+        &mut self,
+        _gpu: u32,
+        _client: u32,
+        _handle: u32,
+        _flags: u32,
+        _duration: u32,
+        _destroy: bool,
+    ) -> NvStatus {
+        NvStatus::NOT_SUPPORTED
+    }
+
     /// The ids of the kernel channels and groups alive on the GPU
     /// (`kfifoChidMgrAllocChid_IMPL` isolation domain HOST_KERNEL; group bitmap
     /// `pChidMgr->channelGrpMgr.pHwIdInUse`). No hardware access. Level 6.

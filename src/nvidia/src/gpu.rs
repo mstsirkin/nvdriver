@@ -64,6 +64,7 @@ pub mod firmware_signature;
 pub mod firmware_unpack;
 pub mod gmmu_fault_buffer_size;
 pub mod gp107_acr;
+pub mod gp107_boost;
 pub mod gp107_clock_control;
 pub mod gp107_clock_domains;
 pub mod gp107_clock_fll;

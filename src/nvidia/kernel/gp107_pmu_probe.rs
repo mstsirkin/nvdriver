@@ -7,12 +7,14 @@ use core::{ffi::c_void, sync::atomic::{fence, Ordering}};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::{
     gp107_clock_control, gp107_clock_domains, gp107_clock_fll, gp107_clock_points,
-    gp107_clock_programs, gp107_clock_thermal, gp107_clock_transition, gp107_clock_vfe,
+    gp107_clock_programs, gp107_clock_pstate, gp107_clock_thermal, gp107_clock_transition, gp107_clock_vfe,
     gp107_clock_vin, gp107_pmu_init, gp107_voltage,
     gr_level, pmu_bar2, pmu_events, pmu_fbq, pmu_irq_service,
     pmu_level, pmu_ls_start, pmu_unload, pmu_volt,
 };
 use nv_rs_core::gpu::gp107_pmu_init::Framebuffer;
+use nv_rs_core::{gpu::gp107_boost, rmapi::slab::Slab};
+use crate::rmapi_node::KernelAlloc;
 use nv_rs_core::gpu::gp107_clock_transition::{
     FllClocks, LogicRail, OperatingPoint, VoltageAction, GPC2CLK, SYS2CLK, XBAR2CLK,
 };
@@ -37,10 +39,11 @@ extern "C" {
     fn nv_rs_gp107_pmu_voltage_transition_probe() -> bool;
     fn nv_rs_gp107_pmu_clock_transition_probe() -> bool;
     fn nv_rs_gp107_pmu_runtime_clock_probe() -> bool;
+    fn nv_rs_gp107_pmu_runtime_clock_control() -> bool;
 }
 
 pub(super) fn runtime_clock_probe_enabled() -> bool {
-    unsafe { nv_rs_gp107_pmu_runtime_clock_probe() }
+    unsafe { nv_rs_gp107_pmu_runtime_clock_probe() || nv_rs_gp107_pmu_runtime_clock_control() }
 }
 
 const GATING_REGISTERS: [u32; 4] = [
@@ -211,9 +214,32 @@ struct ClockTables<'a> {
 }
 
 pub(super) struct RuntimeClock<'a> {
+    storage: ImageBuffer,
+    board: core::marker::PhantomData<&'a [u8]>,
+}
+
+struct RuntimeClockData<'a> {
+    on_demand: bool,
+    hardware: ClockHardware<'a>,
+    boost: gp107_boost::State,
+    owners: Slab<BoostOwner, 0, KernelAlloc>,
+}
+
+struct BoostOwner {
+    client: u32,
+    handle: u32,
+    state: gp107_boost::Owner,
+}
+
+struct ClockHardware<'a> {
     fll: &'a [u8],
     vid: gp107_voltage::ThermalVid,
     baseline: OperatingPoint,
+    peak: OperatingPoint,
+    highest_target: u32,
+    voltage_changed: bool,
+    clock_changed: bool,
+    raised: bool,
     packet: ImageBuffer,
 }
 
@@ -854,29 +880,16 @@ impl Session {
             clocks: initial,
             rail: LogicRail { target_uv: initial_uv, minimum_uv: initial_uv },
         };
-        let mut clock = RuntimeClock {
-            fll: tables.fll, vid, baseline,
-            packet: ImageBuffer::allocate(gp107_clock_transition::REQUEST_BYTES)
-                .map_err(|_| NvStatus::INSUFFICIENT_RESOURCES)?,
-        };
-        let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
-            clock.packet.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
-        io.note(0x4c47_01a6, duty);
-        match BoardGroups::set_verified_voltage(io, transport, &clock.vid, point.rail, packet) {
-            Ok(raised) => io.note(0x4c47_01a7, raised),
-            Err(error) => {
-                let restored = BoardGroups::set_verified_voltage(io, transport, &clock.vid,
-                    baseline.rail, packet)?;
-                io.note(0x4c47_01a8, restored);
-                return Err(error);
-            }
+        if vid.expected_duty(initial_uv)? != duty {
+            return Err(INVALID_STATE);
         }
-        io.note(0x4c47_01aa, 1);
-        if let Err(error) = BoardGroups::set_fll_requests(io, transport, tables.fll, point, true, packet) {
-            clock.restore(io, transport)?;
-            return Err(error);
+        let on_demand = unsafe { nv_rs_gp107_pmu_runtime_clock_control() };
+        let levels = gp107_clock_pstate::ClockPstates::from_rom(tables.rom)?;
+        let mut clock = RuntimeClock::allocate(tables.fll, vid, baseline, point, on_demand,
+            levels.highest_target())?;
+        if !on_demand {
+            clock.data().hardware.raise(io, transport)?;
         }
-        io.note(0x4c47_01b3, point.clocks.gpc_khz);
         Ok(clock)
     }
 
@@ -888,9 +901,57 @@ impl Session {
             aperture, framebuffer: self.framebuffer, tables: &[],
             saved_gating: self.gating, clock: LinuxClock, boot_arg: None,
         };
-        let restored = clock.restore(&mut io, &mut self.transport);
+        let restored = clock.data().hardware.restore(&mut io, &mut self.transport);
         let disabled = BoardGroups::set_vfe_active(&mut io, &mut self.transport, false);
         restored.and(disabled).map_err(errno)
+    }
+
+    #[inline(never)]
+    pub(super) fn service_runtime_clock(
+        &mut self, aperture: &mut Aperture<'_>, clock: &mut RuntimeClock<'_>,
+        request: Option<[u32; 5]>,
+    ) -> Result<(), NvStatus> {
+        let clock = clock.data();
+        let mut io = ProbeIo {
+            aperture, framebuffer: self.framebuffer, tables: &[],
+            saved_gating: self.gating, clock: LinuxClock, boot_arg: None,
+        };
+        let mut policy = RuntimeClockPolicy {
+            io: &mut io, transport: &mut self.transport, hardware: &mut clock.hardware,
+        };
+        if let Some([client, handle, flags, duration, destroy]) = request {
+            let existing = clock.owners.iter().position(|slot| {
+                slot.as_ref().is_some_and(|owner| owner.client == client && owner.handle == handle)
+            });
+            if destroy != 0 {
+                if let Some(index) = existing {
+                    let slot = &mut clock.owners.as_mut_slice()[index];
+                    clock.boost.destroy(&mut slot.as_mut().ok_or(INVALID_STATE)?.state)?;
+                    *slot = None;
+                }
+                return Ok(());
+            }
+            let index = match existing {
+                Some(index) => index,
+                None if (flags, duration) == (gp107_boost::ACQUIRE_CUDA, gp107_boost::PERMANENT) => {
+                    clock.owners.insert(BoostOwner { client, handle, state: gp107_boost::Owner::default() })
+                        .ok_or(NvStatus::INSUFFICIENT_RESOURCES)?
+                }
+                None => {
+                    return clock.boost.control(&mut gp107_boost::Owner::default(),
+                        &mut policy, flags, duration);
+                }
+            };
+            let slot = &mut clock.owners.as_mut_slice()[index];
+            let owner = &mut slot.as_mut().ok_or(INVALID_STATE)?.state;
+            let result = clock.boost.control(owner, &mut policy, flags, duration);
+            if owner.is_empty() {
+                *slot = None;
+            }
+            result
+        } else {
+            clock.boost.tick(&mut policy).map(|_| ())
+        }
     }
 
     #[inline(never)]
@@ -928,15 +989,136 @@ impl Session {
     }
 }
 
-impl RuntimeClock<'_> {
-    fn restore(&mut self, io: &mut ProbeIo<'_, '_>, transport: &mut pmu_fbq::Transport) -> Result<(), NvStatus> {
+impl<'a> RuntimeClock<'a> {
+    #[inline(never)]
+    fn allocate(
+        fll: &'a [u8], vid: gp107_voltage::ThermalVid, baseline: OperatingPoint, peak: OperatingPoint,
+        on_demand: bool, highest_target: u32,
+    ) -> Result<Self, NvStatus> {
+        let allocation = |bytes| ImageBuffer::allocate(bytes)
+            .map_err(|_| NvStatus::INSUFFICIENT_RESOURCES);
+        let packet = allocation(gp107_clock_transition::REQUEST_BYTES)?;
+        let storage = allocation(core::mem::size_of::<RuntimeClockData<'a>>())?;
+        let data = storage.ptr.as_ptr().cast::<RuntimeClockData<'a>>();
+        // The zeroed kernel allocation provides the alignment of all fields.
+        // Initialize in place to avoid copying the aggregate in kernel code.
+        unsafe {
+            let hardware = core::ptr::addr_of_mut!((*data).hardware);
+            core::ptr::addr_of_mut!((*hardware).fll).write(fll);
+            core::ptr::addr_of_mut!((*hardware).vid).write(vid);
+            core::ptr::addr_of_mut!((*hardware).baseline).write(baseline);
+            core::ptr::addr_of_mut!((*hardware).peak).write(peak);
+            core::ptr::addr_of_mut!((*hardware).highest_target).write(highest_target);
+            core::ptr::addr_of_mut!((*hardware).voltage_changed).write(false);
+            core::ptr::addr_of_mut!((*hardware).clock_changed).write(false);
+            core::ptr::addr_of_mut!((*hardware).raised).write(false);
+            core::ptr::addr_of_mut!((*hardware).packet).write(packet);
+            core::ptr::addr_of_mut!((*data).on_demand).write(on_demand);
+            core::ptr::addr_of_mut!((*data).boost).write(gp107_boost::State::default());
+            core::ptr::addr_of_mut!((*data).owners).write(Slab::new());
+        }
+        Ok(Self { storage, board: core::marker::PhantomData })
+    }
+
+    fn data(&mut self) -> &mut RuntimeClockData<'a> {
+        unsafe { &mut *self.storage.ptr.as_ptr().cast::<RuntimeClockData<'a>>() }
+    }
+
+    pub(super) fn on_demand(&self) -> bool {
+        unsafe { (*self.storage.ptr.as_ptr().cast::<RuntimeClockData<'a>>()).on_demand }
+    }
+}
+
+impl Drop for RuntimeClock<'_> {
+    fn drop(&mut self) {
+        unsafe { core::ptr::drop_in_place(self.data()) }
+    }
+}
+
+impl ClockHardware<'_> {
+    fn raise(&mut self, io: &mut ProbeIo<'_, '_>, transport: &mut pmu_fbq::Transport) -> Result<(), NvStatus> {
+        if self.raised {
+            return Ok(());
+        }
+        self.restore(io, transport)?;
         let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
             self.packet.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
-        BoardGroups::set_fll_requests(io, transport, self.fll, self.baseline, false, packet)?;
-        io.note(0x4c47_01ae, 1);
-        let duty = BoardGroups::set_verified_voltage(io, transport, &self.vid, self.baseline.rail, packet)?;
-        io.note(0x4c47_01a8, duty);
+        let (duty, actual_uv) = BoardGroups::read_vid(io, &self.vid)?;
+        let clocks = BoardGroups::read_fll_requests(io, self.fll)?;
+        if actual_uv != BoardGroups::read_logic_voltage(io, transport)?
+            || actual_uv < self.peak.rail.minimum_uv || actual_uv >= self.peak.rail.target_uv
+            || clocks.gpc_khz >= self.peak.clocks.gpc_khz || clocks.xbar_khz > self.peak.clocks.xbar_khz
+            || clocks.sys_khz > self.peak.clocks.sys_khz
+        {
+            return Err(INVALID_STATE);
+        }
+        self.baseline = OperatingPoint {
+            clocks, rail: LogicRail { target_uv: actual_uv, minimum_uv: actual_uv },
+        };
+        io.note(0x4c47_01a6, duty);
+        self.voltage_changed = true;
+        let result = (|| {
+            let raised = BoardGroups::set_verified_voltage(io, transport, &self.vid, self.peak.rail, packet)?;
+            io.note(0x4c47_01a7, raised);
+            io.note(0x4c47_01aa, 1);
+            self.clock_changed = true;
+            BoardGroups::set_fll_requests(io, transport, self.fll, self.peak, true, packet)?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            self.restore(io, transport)?;
+            return Err(error);
+        }
+        self.raised = true;
+        io.note(0x4c47_01b3, self.peak.clocks.gpc_khz);
         Ok(())
+    }
+
+    fn restore(&mut self, io: &mut ProbeIo<'_, '_>, transport: &mut pmu_fbq::Transport) -> Result<(), NvStatus> {
+        if !self.voltage_changed && !self.clock_changed {
+            return Ok(());
+        }
+        let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
+            self.packet.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
+        self.raised = false;
+        if self.clock_changed {
+            BoardGroups::set_fll_requests(io, transport, self.fll, self.baseline, false, packet)?;
+            self.clock_changed = false;
+            io.note(0x4c47_01ae, 1);
+        }
+        if self.voltage_changed {
+            let duty = BoardGroups::set_verified_voltage(io, transport, &self.vid, self.baseline.rail, packet)?;
+            self.voltage_changed = false;
+            io.note(0x4c47_01a8, duty);
+        }
+        Ok(())
+    }
+}
+
+struct RuntimeClockPolicy<'a, 'io, 'regs, 'board> {
+    io: &'a mut ProbeIo<'io, 'regs>,
+    transport: &'a mut pmu_fbq::Transport,
+    hardware: &'a mut ClockHardware<'board>,
+}
+
+impl gp107_boost::Policy for RuntimeClockPolicy<'_, '_, '_, '_> {
+    fn admit_cuda(&mut self) -> Result<gp107_boost::Admission, NvStatus> {
+        // The supported GP107 policy exposes one board-derived boost point.
+        Ok(gp107_boost::Admission {
+            cuda_selector: 0x13, highest_target: self.hardware.highest_target,
+        })
+    }
+
+    fn acquire_cuda(&mut self, _target: u32) -> Result<(), NvStatus> {
+        self.hardware.raise(self.io, self.transport)
+    }
+
+    fn update_demand(&mut self, demand: gp107_boost::Demand) -> Result<(), NvStatus> {
+        if demand.highest_target.is_some() {
+            self.hardware.raise(self.io, self.transport)
+        } else {
+            self.hardware.restore(self.io, self.transport)
+        }
     }
 }
 
