@@ -26,7 +26,12 @@ impl FllScale {
         let divisor = u64::from(self.divisor);
         let reference = u64::from(self.reference_mhz);
         let limit = (u64::from(target_mhz) + 1) * divisor;
-        let coefficient = (limit - 1) / reference;
+        let coefficient = if limit.is_multiple_of(reference) {
+            u64::from(target_mhz) * divisor / reference
+        } else {
+            limit / reference
+        }
+        .max(1);
         (coefficient * reference / divisor) as u32
     }
 }
