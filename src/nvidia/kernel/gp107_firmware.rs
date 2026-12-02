@@ -148,6 +148,15 @@ pub(crate) struct PmuProbeRegisters {
 }
 
 impl PreparedFirmware {
+    #[inline(never)]
+    fn prepare_board(lease: &GpuLease, pmu_clock: bool) -> Result<pmu_probe::BoardGroups, i32> {
+        let mut guard = unsafe { lease.lock_register_io()? };
+        let pci = guard.pci_token();
+        let fuses = pmu_clock.then(|| pmu_probe::read_vin_fuses(&mut guard)).transpose()?;
+        drop(guard);
+        unsafe { pmu_probe::BoardGroups::from_acpi(pci, fuses.as_ref()) }
+    }
+
     pub(crate) fn sizes(&self) -> Result<(u32, u32, u32), i32> {
         let unload =
             AcrFirmware::parse(self.unload.bytes(), self.unload_boot.bytes()).map_err(|_| -22)?;
@@ -1614,25 +1623,19 @@ impl PreparedFirmware {
         &self, lease: &GpuLease, shadow: u64, fb_bytes: u64, graphics: Option<&NonContextInit>, probe_context: bool,
         pmu_init: bool, pmu_voltage: bool, pmu_clock: bool,
     ) -> Result<(), i32> {
-        let board = if pmu_voltage {
-            let mut guard = unsafe { lease.lock_register_io()? };
-            let pci = guard.pci_token();
-            let fuses = pmu_clock.then(|| pmu_probe::read_vin_fuses(&mut guard)).transpose()?;
-            drop(guard);
-            Some(unsafe { pmu_probe::BoardGroups::from_acpi(pci, fuses.as_ref())? })
-        } else {
-            None
-        };
+        let board = pmu_voltage.then(|| Self::prepare_board(lease, pmu_clock)).transpose()?;
         self.with_acr_cycle(lease, shadow, fb_bytes, graphics, probe_context, pmu_init, board.as_ref(), |_| Ok(()))
     }
 
     #[inline(never)]
     pub(crate) fn run_runtime(
         &self, lease: &GpuLease, shadow: u64, fb_bytes: u64, graphics: &NonContextInit,
-        pmu_init: bool,
+        pmu_init: bool, clock_board: bool,
         run: impl FnOnce(&Gp107RuntimeResources) -> Result<(), i32>,
     ) -> Result<(), i32> {
-        self.with_acr_cycle(lease, shadow, fb_bytes, Some(graphics), true, pmu_init, None, |cycle| {
+        let clocks = pmu_init && clock_board && pmu_probe::runtime_clock_probe_enabled();
+        let board = clocks.then(|| Self::prepare_board(lease, true)).transpose()?;
+        self.with_acr_cycle(lease, shadow, fb_bytes, Some(graphics), true, pmu_init, board.as_ref(), |cycle| {
             let channel = cycle.state.channel.as_ref().ok_or(-5)?;
             if cycle.state.context_bytes == 0 {
                 return Err(-5);
@@ -1736,7 +1739,8 @@ impl PreparedFirmware {
                     return cycle.stop(&mut guard).and(Err(error));
                 }
                 drop(guard);
-                return cycle.run_pmu(lease, framebuffer, non_context, scratch, operation);
+                let live_board = board.filter(|_| pmu_probe::runtime_clock_probe_enabled());
+                return cycle.run_pmu(lease, framebuffer, non_context, scratch, live_board, operation);
             }
             return cycle.verify_pmu(aperture, firmware_end, pmu_end, board);
         }
@@ -1789,7 +1793,8 @@ impl ActiveAcrCycle<'_> {
     #[inline(never)]
     fn run_pmu(
         &mut self, lease: &GpuLease, framebuffer: Framebuffer, graphics: &NonContextInit,
-        scratch: Option<u64>, operation: impl FnOnce(&mut Self) -> Result<(), i32>,
+        scratch: Option<u64>, board: Option<&pmu_probe::BoardGroups>,
+        operation: impl FnOnce(&mut Self) -> Result<(), i32>,
     ) -> Result<(), i32> {
         let mut session = pmu_probe::Session::new(framebuffer);
         let mut guard = unsafe { lease.lock_register_io()? };
@@ -1811,12 +1816,16 @@ impl ActiveAcrCycle<'_> {
                 return aperture.close().and(Err(error));
             }
         }
-        let graphics = start_graphics(&mut aperture, graphics, scratch, &mut self.state, Some(&mut session));
+        let (mut clock, graphics) = match board.map(|board| session.start_runtime_clock(&mut aperture, board)).transpose() {
+            Ok(clock) => (clock, start_graphics(&mut aperture, graphics, scratch, &mut self.state, Some(&mut session))),
+            Err(error) => (None, Err(error)),
+        };
         let result = graphics.and(aperture.close());
         drop(guard);
         let result = result.and_then(|()| operation(self));
         let mut guard = unsafe { lease.lock_register_io()? };
         let mut aperture = Aperture::open(&mut guard)?;
+        let clock_restored = clock.as_mut().map(|clock| session.stop_runtime_clock(&mut aperture, clock)).transpose();
         if let Err(error) = session.stop(&mut aperture) {
             unsafe { nv_rs_bringup_note(pci, 0x4c47_00c8, error as u32) };
             return aperture.close().and(Err(error));
@@ -1824,7 +1833,7 @@ impl ActiveAcrCycle<'_> {
         let restored = self.restore(&mut aperture);
         aperture.close().and(restored)?;
         unsafe { nv_rs_bringup_note(pci, 0x4c47_00ca, 1) };
-        result
+        clock_restored.and(result)
     }
 
     #[inline(never)]
