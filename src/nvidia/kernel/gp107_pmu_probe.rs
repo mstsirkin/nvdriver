@@ -7,7 +7,8 @@ use core::{ffi::c_void, sync::atomic::{fence, Ordering}};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::{
     gp107_clock_control, gp107_clock_domains, gp107_clock_fll, gp107_clock_points,
-    gp107_clock_programs, gp107_clock_vfe, gp107_clock_vin, gp107_pmu_init, gp107_voltage,
+    gp107_clock_programs, gp107_clock_thermal, gp107_clock_vfe, gp107_clock_vin,
+    gp107_pmu_init, gp107_voltage,
     gr_level, pmu_bar2, pmu_events, pmu_fbq, pmu_irq_service,
     pmu_level, pmu_ls_start, pmu_unload, pmu_volt,
 };
@@ -206,6 +207,11 @@ const VFE_GROUPS: [ClockGroup; 2] = [
     ClockGroup { class: 0x1a, offset: 0x15a2a0, bytes: gp107_clock_vfe::EQUATION_GROUP_BYTES, scratch: 0x110 },
 ];
 
+const THERMAL_GROUPS: [ClockGroup; 2] = [
+    ClockGroup { class: 0x22, offset: 0x03c4b0, bytes: gp107_clock_thermal::DEVICE_GROUP_BYTES, scratch: 0x20 },
+    ClockGroup { class: 0x23, offset: 0x0394b0, bytes: gp107_clock_thermal::CHANNEL_GROUP_BYTES, scratch: 0x30 },
+];
+
 impl BoardGroups {
     /// Read the board's own legacy image from ACPI before locking its BAR.
     #[inline(never)]
@@ -243,10 +249,13 @@ impl BoardGroups {
         let domains = gp107_clock_domains::ClockDomains::from_rom(rom).map_err(errno)?;
         let programs = gp107_clock_programs::ClockPrograms::from_rom(rom).map_err(errno)?;
         let vfe_bytes = VFE_GROUPS.iter().map(|group| group.bytes).sum();
+        let thermal_bytes = THERMAL_GROUPS.iter().map(|group| group.bytes).sum();
         let clock_bytes: usize = CLOCK_GROUPS.iter().map(|group| group.bytes).sum();
-        let mut groups = ImageBuffer::allocate(vfe_bytes + clock_bytes)?;
-        let (vfe, mut rest) = groups.bytes_mut().split_at_mut(vfe_bytes);
+        let mut groups = ImageBuffer::allocate(vfe_bytes + thermal_bytes + clock_bytes)?;
+        let (vfe, rest) = groups.bytes_mut().split_at_mut(vfe_bytes);
+        let (thermal, mut rest) = rest.split_at_mut(thermal_bytes);
         Self::make_vfe_groups(rom, vfe)?;
+        Self::make_thermal_groups(rom, thermal)?;
         for group in &CLOCK_GROUPS {
             let (payload, tail) = rest.split_at_mut(group.bytes);
             rest = tail;
@@ -269,6 +278,14 @@ impl BoardGroups {
         let (variables, equations) = groups.split_at_mut(gp107_clock_vfe::VARIABLE_GROUP_BYTES);
         vfe.serialize_variables(variables).map_err(errno)?;
         vfe.serialize_equations(equations).map_err(errno)
+    }
+
+    #[inline(never)]
+    fn make_thermal_groups(rom: &[u8], groups: &mut [u8]) -> Result<(), i32> {
+        let thermal = gp107_clock_thermal::ClockThermal::from_rom(rom).map_err(errno)?;
+        let (devices, channels) = groups.split_at_mut(gp107_clock_thermal::DEVICE_GROUP_BYTES);
+        thermal.serialize_devices(devices).map_err(errno)?;
+        thermal.serialize_channels(channels).map_err(errno)
     }
 
     unsafe fn read_rom(pci: *mut c_void, offset: u32, bytes: &mut [u8]) -> Result<(), i32> {
@@ -300,6 +317,12 @@ impl BoardGroups {
                 group.scratch, payload, 0x4c47_0197 + index as u32)?;
         }
         self.load_voltage(io, transport)?;
+        for (index, group) in THERMAL_GROUPS.iter().enumerate() {
+            let (payload, tail) = rest.split_at(group.bytes);
+            rest = tail;
+            Self::upload_group(io, transport, 0x14, group.class, group.offset,
+                group.scratch, payload, 0x4c47_019f + index as u32)?;
+        }
         for group in &CLOCK_GROUPS {
             let (payload, tail) = rest.split_at(group.bytes);
             rest = tail;

@@ -69,6 +69,7 @@ pub mod gp107_clock_domains;
 pub mod gp107_clock_fll;
 pub mod gp107_clock_points;
 pub mod gp107_clock_programs;
+pub mod gp107_clock_thermal;
 pub mod gp107_clock_vfe;
 pub mod gp107_clock_vin;
 pub mod gp107_pmu_init;
