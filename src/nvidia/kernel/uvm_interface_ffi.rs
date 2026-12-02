@@ -984,13 +984,20 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel(
     let iface = iface_mut();
     match iface.retain_channel(va_space, user_client, user_channel) {
         Ok(h) => {
-            *retained_out = h;
             #[cfg(not(nv_rs_edu_guest))]
-            let ch_lookup = crate::rmapi_node::lookup_channel(user_client, user_channel);
+            let ch_lookup = match crate::rmapi_node::lookup_channel(user_client, user_channel) {
+                Ok(info) => Some(info),
+                Err(st) if st == nv_rs_core::rmapi::status::NO_MEMORY => {
+                    let _ = iface.release_channel(h);
+                    return st.0;
+                }
+                Err(_) => None,
+            };
             #[cfg(nv_rs_edu_guest)]
             let ch_lookup: Option<(u32, u32, u32, u64, u64, u64)> = None;
             let (runlist_id, group_id, chid, inst_addr, ctx_vram, ctx_size) =
                 ch_lookup.unwrap_or((0, 0, 0, 0, 0, 0));
+            *retained_out = h;
             let engine_type = if runlist_id == 0 { 1u32 } else { 2u32 };
             if !inst_base_out.is_null() {
                 *inst_base_out = inst_addr;

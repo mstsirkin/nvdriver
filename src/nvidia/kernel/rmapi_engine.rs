@@ -10,6 +10,7 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::chip_arch::ArchFamily;
+use nv_rs_core::gpu::cilp_preempt::ComputePreemptMode;
 use nv_rs_core::gpu::gv100_irq_service::{
     StormGuardedServicer, PMC_BIT_PGRAPH, PMC_INTR_EN_SET_0, XVE_EOI,
 };
@@ -1484,14 +1485,24 @@ impl LiveEngine {
     /// Returns a per-TSG GR MAIN context buffer in VRAM, initializing it on first use by
     /// copying the immutable FECS-saved golden context image (`gr_ctx_vram`, `_nv033210rm`).
     #[inline(never)]
-    pub fn gr_context_buffer_for_group(&mut self, group_id: u32) -> (u64, u64) {
+    pub fn gr_context_buffer_for_group(
+        &mut self,
+        group_id: u32,
+        compute_preemption: ComputePreemptMode,
+    ) -> (u64, u64) {
         let main_sz = self.gr_ctx_sizes[0].size;
         if self.gr_ctx_vram == 0 || main_sz == 0 {
             return (0, 0);
         }
         // GP107's FECS image ends partway through a page. UVM must map that
         // page too, while the clone copies only the bytes FECS produced.
-        let mapping_size = if self.gp107.is_some() {
+        let gp107 = self.gp107.is_some();
+        let unavailable = if gp107 {
+            (0, 0)
+        } else {
+            (self.gr_ctx_vram, main_sz)
+        };
+        let mapping_size = if gp107 {
             main_sz.div_ceil(0x1000) * 0x1000
         } else {
             main_sz
@@ -1507,10 +1518,10 @@ impl LiveEngine {
             } else {
                 match self.alloc_vram(mapping_size, 0x1000) {
                     Some(v) => v,
-                    None => return (self.gr_ctx_vram, main_sz),
+                    None => return unavailable,
                 }
             };
-            self.copy_graphics_context(vram, main_sz, mapping_size);
+            self.copy_graphics_context(vram, main_sz, mapping_size, compute_preemption);
             self.tsg_gr_ctxs.as_mut_slice()[pos] = TsgGrCtx {
                 active: true,
                 group_id,
@@ -1518,11 +1529,14 @@ impl LiveEngine {
             };
             return (vram, mapping_size);
         }
+        if gp107 && !self.tsg_gr_ctxs.reserve_one() {
+            return unavailable;
+        }
         let vram = match self.alloc_vram(mapping_size, 0x1000) {
             Some(v) => v,
-            None => return (self.gr_ctx_vram, main_sz),
+            None => return unavailable,
         };
-        self.copy_graphics_context(vram, main_sz, mapping_size);
+        self.copy_graphics_context(vram, main_sz, mapping_size, compute_preemption);
         let _ = self.tsg_gr_ctxs.push(TsgGrCtx {
             active: true,
             group_id,
@@ -1531,12 +1545,19 @@ impl LiveEngine {
         (vram, mapping_size)
     }
 
-    fn copy_graphics_context(&self, vram: u64, image_bytes: u64, mapping_bytes: u64) {
+    fn copy_graphics_context(
+        &self,
+        vram: u64,
+        image_bytes: u64,
+        mapping_bytes: u64,
+        compute_preemption: ComputePreemptMode,
+    ) {
         self.pramin_copy(vram, self.gr_ctx_vram, image_bytes);
         if self.gp107.is_some() {
             for &(offset, value) in &crate::gp107_firmware::CLONED_CONTEXT_HEADER {
                 self.pramin_write32(vram + offset as u64, value);
             }
+            self.pramin_write32(vram + 0x84, compute_preemption as u32);
         }
         if mapping_bytes > image_bytes {
             self.pramin_zero(vram + image_bytes, mapping_bytes - image_bytes);
@@ -2762,6 +2783,50 @@ impl Engine for LiveEngine {
             }
             self.flush_bus();
         }
+        status::OK
+    }
+
+    fn gp107_has_gr_main(&self, gpu: u32, group: u32) -> bool {
+        self.is_gp107(gpu)
+            && self
+                .tsg_gr_ctxs
+                .iter()
+                .any(|ctx| ctx.active && ctx.group_id == group)
+    }
+
+    fn gp107_write_compute_preemption(
+        &mut self,
+        gpu: u32,
+        group: u32,
+        quiesce: bool,
+        mode: ComputePreemptMode,
+    ) -> NvStatus {
+        if !self.is_gp107(gpu) {
+            return status::NOT_SUPPORTED;
+        }
+        let Some(ctx) = self
+            .tsg_gr_ctxs
+            .iter()
+            .find(|ctx| ctx.active && ctx.group_id == group)
+        else {
+            return status::INVALID_STATE;
+        };
+        if quiesce {
+            self.wr32(TSG_PREEMPT_REG, 0x0100_0000 | (group & 0xfff));
+            for _ in 0..50_000 {
+                if self.rd32(TSG_PREEMPT_REG) & (1 << 20) == 0 {
+                    break;
+                }
+                unsafe { nv_rs_os_busy_us(1) };
+            }
+            if self.rd32(TSG_PREEMPT_REG) & (1 << 20) != 0 {
+                return NvStatus(0x65);
+            }
+            self.flush_bus();
+        }
+        // Pascal _nv033715rm stores the selected compute mode at MAIN + 0x84.
+        self.pramin_write32(ctx.vram + 0x84, mode as u32);
+        self.flush_bus();
         status::OK
     }
 
@@ -4037,6 +4102,24 @@ impl Engine for LiveEnginePool {
     ) -> NvStatus {
         match self.by_gpu_mut(gpu) {
             Some(e) => e.preempt_group(gpu, group, wait, timeout_us),
+            None => status::INVALID_STATE,
+        }
+    }
+
+    fn gp107_has_gr_main(&self, gpu: u32, group: u32) -> bool {
+        self.by_gpu(gpu)
+            .is_some_and(|engine| engine.gp107_has_gr_main(gpu, group))
+    }
+
+    fn gp107_write_compute_preemption(
+        &mut self,
+        gpu: u32,
+        group: u32,
+        quiesce: bool,
+        mode: ComputePreemptMode,
+    ) -> NvStatus {
+        match self.by_gpu_mut(gpu) {
+            Some(engine) => engine.gp107_write_compute_preemption(gpu, group, quiesce, mode),
             None => status::INVALID_STATE,
         }
     }

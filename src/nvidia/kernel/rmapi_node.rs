@@ -454,19 +454,32 @@ pub(crate) unsafe fn set_vaspace_page_directory_full(
 pub(crate) unsafe fn lookup_channel(
     client: u32,
     handle: u32,
-) -> Option<(u32, u32, u32, u64, u64, u64)> {
-    use nv_rs_core::rmapi::channel::Engine;
+) -> Result<(u32, u32, u32, u64, u64, u64), nv_rs_abi::NvStatus> {
+    use nv_rs_core::rmapi::{channel::Engine, status};
 
     let ptr = RMAPI_NODE_PTR;
     if ptr.is_null() {
-        return None;
+        return Err(status::INVALID_CHANNEL);
     }
-    let info = (&*ptr).classes.channels.channel_info(client, handle)?;
+    let info = (&*ptr)
+        .classes
+        .channels
+        .channel_info(client, handle)
+        .ok_or(status::INVALID_CHANNEL)?;
     let (ctx_vram, ctx_size) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
         .by_gpu_mut(info.gpu)
-        .filter(|eng| !eng.is_gp107(info.gpu) || info.has_graphics_object)
-        .map_or((0, 0), |eng| eng.gr_context_buffer_for_group(info.group_id));
-    Some((
+        .map_or(Ok((0, 0)), |eng| {
+            let gp107 = eng.is_gp107(info.gpu);
+            if gp107 && !info.has_graphics_object {
+                return Ok((0, 0));
+            }
+            let ctx = eng.gr_context_buffer_for_group(info.group_id, info.compute_preemption);
+            if gp107 && ctx == (0, 0) {
+                return Err(status::NO_MEMORY);
+            }
+            Ok(ctx)
+        })?;
+    Ok((
         info.runlist,
         info.group_id,
         info.id,

@@ -28,6 +28,7 @@
 //! Storage is fixed-size; a full table answers INSUFFICIENT_RESOURCES where the original
 //! would allocate.
 use crate::fifo::{self, RamfcParameters, RamfcServices};
+use crate::gpu::cilp_preempt::ComputePreemptMode;
 use crate::mmu::ramin::Aperture;
 use crate::rmapi::channel_image::{self as image, Op, PdbWords};
 use crate::rmapi::memory::{Backing, OsMemory, OsToken};
@@ -428,6 +429,23 @@ pub trait Engine {
         timeout_us: Option<u32>,
     ) -> NvStatus;
 
+    /// Whether a Pascal TSG owns a private MAIN image that may be patched.
+    fn gp107_has_gr_main(&self, _gpu: u32, _group: u32) -> bool {
+        false
+    }
+
+    /// Program the TSG's MAIN compute preemption word. If the group is resident,
+    /// finish PFIFO preemption before writing to its image.
+    fn gp107_write_compute_preemption(
+        &mut self,
+        _gpu: u32,
+        _group: u32,
+        _quiesce: bool,
+        _mode: ComputePreemptMode,
+    ) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+
     /// `kgrobjConstruct_IMPL` `_nv041197rm` below `chandesConstruct`, in its call order
     /// (`rmapi-channel-slice-rea-notes.md` Q1.1): `kgrobjSetComputeMmio`,
     /// `kgraphicsInitializeDeferredStaticData`, the global buffers and the group's context
@@ -756,6 +774,7 @@ pub struct Group {
     pub runlist: u32,
     pub runlist_assigned: bool,
     pub timeslice_us: u64,
+    pub compute_preemption: ComputePreemptMode,
     pub legacy: bool,
     /// Bit v: VEID v is allocated (`pSubctxIdHeap`).
     pub subcontexts: u64,
@@ -872,6 +891,7 @@ pub struct ChannelInfo {
     pub instance: Instance,
     pub context_bound: bool,
     pub has_graphics_object: bool,
+    pub compute_preemption: ComputePreemptMode,
 }
 
 pub struct Table<A: RmAlloc = DefaultAlloc> {
@@ -1237,6 +1257,7 @@ impl<A: RmAlloc> Table<A> {
             runlist,
             runlist_assigned: false,
             timeslice_us: DEFAULT_TIMESLICE_US,
+            compute_preemption: ComputePreemptMode::Wfi,
             legacy: false,
             subcontexts: 0,
             method_buffers,
@@ -2385,6 +2406,83 @@ impl<A: RmAlloc> Table<A> {
         self.submit_runlist(engine, group.gpu, group.runlist)
     }
 
+    /// 0x20801210 on a Pascal compute TSG. The stock handler resolves a channel
+    /// or group in the client's GR context, then quiesces a resident group before
+    /// it changes MAIN. The graphics mode is independent of this compute path.
+    #[inline(never)]
+    pub fn set_gp107_compute_preemption(
+        &mut self,
+        engine: &mut dyn Engine,
+        gpu: u32,
+        client: u32,
+        params: &[u8],
+    ) -> NvStatus {
+        let flags = word(params, 0);
+        let handle = word(params, 4);
+        let Some(group) = self.group(client, handle).or_else(|| {
+            let channel = self.channel(client, handle)?;
+            self.group(client, channel.group)
+        }) else {
+            return status::OBJECT_NOT_FOUND;
+        };
+        if group.gpu != gpu {
+            return status::INVALID_OBJECT;
+        }
+        let compute = self.objects.iter().flatten().any(|object| {
+            object.client == client
+                && object.class == CLASS_GP107_COMPUTE
+                && self
+                    .channel_ref(client, object.channel)
+                    .is_some_and(|channel| channel.group == group.handle)
+        });
+        if !compute {
+            return status::INVALID_OBJECT;
+        }
+        if flags & 2 != 0 {
+            return status::NOT_SUPPORTED;
+        }
+        let mode = if flags & 1 == 0 {
+            group.compute_preemption
+        } else {
+            match word(params, 12) {
+                0 => ComputePreemptMode::Wfi,
+                1 => ComputePreemptMode::Cta,
+                2 => ComputePreemptMode::Cilp,
+                _ => return status::INVALID_ARGUMENT,
+            }
+        };
+        if engine.gp107_has_gr_main(gpu, group.id) {
+            let enabled = || {
+                self.members(client, group.handle)
+                    .filter(|channel| channel.enabled)
+            };
+            let mut disabled = 0;
+            let mut result = status::OK;
+            if group.in_use {
+                for channel in enabled() {
+                    result = engine.disable(gpu, channel.id);
+                    if result != status::OK {
+                        break;
+                    }
+                    disabled += 1;
+                }
+            }
+            if result == status::OK {
+                result = engine.gp107_write_compute_preemption(gpu, group.id, group.in_use, mode);
+            }
+            for channel in enabled().take(disabled) {
+                engine.enable(gpu, channel.id);
+            }
+            if result != status::OK {
+                return result;
+            }
+        }
+        if let Some(group) = self.group_mut(client, group.handle) {
+            group.compute_preemption = mode;
+        }
+        status::OK
+    }
+
     /// 0xa06c0105 `NVA06C_CTRL_CMD_PREEMPT` (8 bytes: bWait, bManualTimeout, timeoutUs).
     pub fn preempt(
         &mut self,
@@ -3192,6 +3290,7 @@ impl<A: RmAlloc> Table<A> {
             space: channel.space,
             instance: channel.instance,
             context_bound: channel.context_bound,
+            compute_preemption: group.compute_preemption,
             has_graphics_object: self.objects.iter().flatten().any(|object| {
                 object.client == client
                     && object.channel == channel.handle
