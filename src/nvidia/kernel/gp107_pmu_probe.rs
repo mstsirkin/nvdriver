@@ -3,11 +3,11 @@
 //! The caller owns the saved framebuffer range, the exclusive register lease,
 //! and the ACR rollback. The transport lives until the caller closes it.
 
-use core::sync::atomic::{fence, Ordering};
+use core::{ffi::c_void, sync::atomic::{fence, Ordering}};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::{
-    gp107_pmu_init, gr_level, pmu_bar2, pmu_events, pmu_fbq, pmu_irq_service,
-    pmu_level, pmu_ls_start, pmu_unload,
+    gp107_pmu_init, gp107_voltage, gr_level, pmu_bar2, pmu_events, pmu_fbq, pmu_irq_service,
+    pmu_level, pmu_ls_start, pmu_unload, pmu_volt,
 };
 use nv_rs_core::gpu::gp107_pmu_init::Framebuffer;
 
@@ -128,6 +128,7 @@ pub(super) fn verify(
     aperture: &mut Aperture<'_>,
     framebuffer: Framebuffer,
     has_complete_wpr: bool,
+    voltage: Option<&VoltageGroups>,
 ) -> Result<(), ProbeError> {
     let mut saved_gating = [0; GATING_REGISTERS.len()];
     let tables = prepare(aperture, framebuffer, &mut saved_gating)?;
@@ -137,6 +138,9 @@ pub(super) fn verify(
     let result = gp107_pmu_init::verify(
         &mut io, &inputs(framebuffer), || unsafe { nv_rs_os_schedule_tick() },
         |io, transport| {
+            if let Some(groups) = voltage {
+                groups.load(io, transport)?;
+            }
             io.register_acr_region(transport)?;
             if has_complete_wpr {
                 io.bootstrap_sec2(transport)?;
@@ -161,6 +165,92 @@ pub(super) fn verify(
             }
             Err(ProbeError::Stop(errno(*status)))
         }
+    }
+}
+
+pub(super) struct VoltageGroups(ImageBuffer);
+
+impl VoltageGroups {
+    /// Read the board's own legacy image from ACPI before locking its BAR.
+    #[inline(never)]
+    pub(super) unsafe fn from_acpi(pci: *mut c_void) -> Result<Self, i32> {
+        let mut header = ImageBuffer::allocate(PAGE as usize)?;
+        Self::read_rom(pci, 0, header.bytes_mut())?;
+        let header = header.bytes();
+        if header[..2] != [0x55, 0xaa] {
+            return Err(-22);
+        }
+        let offset = usize::from(u16::from_le_bytes([header[0x18], header[0x19]]));
+        let pcir = header.get(offset..offset + 0x18).ok_or(-22)?;
+        // This probe has been verified on the GP107GLM Quadro P2000 Mobile.
+        if pcir[..8] != *b"PCIR\xde\x10\xba\x1c" || pcir[0x14] != 0 {
+            return Err(-95);
+        }
+        let size = usize::from(u16::from_le_bytes([pcir[0x10], pcir[0x11]])) * 512;
+        if !(PAGE as usize..=nv_rs_core::gpu::rom_acpi::CAPACITY).contains(&size) {
+            return Err(-22);
+        }
+        let mut image = ImageBuffer::allocate(size)?;
+        for (index, page) in image.bytes_mut().chunks_mut(PAGE as usize).enumerate() {
+            Self::read_rom(pci, index as u32 * PAGE as u32, page)?;
+        }
+        let mut groups = ImageBuffer::allocate(gp107_voltage::GROUP_BYTES)?;
+        gp107_voltage::serialize_groups(image.bytes(), groups.bytes_mut()).map_err(errno)?;
+        Ok(Self(groups))
+    }
+
+    unsafe fn read_rom(pci: *mut c_void, offset: u32, bytes: &mut [u8]) -> Result<(), i32> {
+        extern "C" {
+            fn nv_rs_rom_acpi_read(
+                pci: *mut c_void, offset: u32, bytes: u32, destination: *mut c_void, status: *mut u32,
+            ) -> i32;
+        }
+        let mut result = IO_ERROR.0;
+        let error = nv_rs_rom_acpi_read(
+            pci, offset, bytes.len() as u32, bytes.as_mut_ptr().cast(), &mut result,
+        );
+        if error != 0 {
+            return Err(error);
+        }
+        if result == NvStatus::OK.0 { Ok(()) } else { Err(errno(NvStatus(result))) }
+    }
+
+    #[inline(never)]
+    fn load(&self, io: &mut ProbeIo<'_, '_>, transport: &mut pmu_fbq::Transport) -> Result<(), NvStatus> {
+        use pmu_fbq::{Io, Queue};
+        let mut bytes = self.0.bytes();
+        // GP107's _nv060941rm, _nv060968rm and _nv060945rm submit these
+        // three group commands and their scratch sizes before VOLT_LOAD.
+        for (index, (class, offset, size, scratch)) in [
+            (0x13, 0x1e4b50, gp107_voltage::DEVICE_GROUP_BYTES, 0x40),
+            (0x12, 0x1e5770, gp107_voltage::RAIL_GROUP_BYTES, 0x50),
+            (0x14, 0x1e5360, gp107_voltage::POLICY_GROUP_BYTES, 0x20),
+        ].into_iter().enumerate() {
+            let (group, rest) = bytes.split_at(size);
+            bytes = rest;
+            io.surface_write(offset, group)?;
+            let mut request = pmu_volt::build_volt_boardobjgrp_set_rpc(class);
+            let status = transport.execute_with_scratch(io, Queue::Low, &mut request, scratch)?;
+            io.note(0x4c47_018b + index as u32, status.0);
+            if status != NvStatus::OK {
+                return Err(status);
+            }
+        }
+        let mut load = pmu_volt::build_volt_load_rpc();
+        let status = transport.execute(io, &mut load)?;
+        io.note(0x4c47_018e, status.0);
+        if status != NvStatus::OK {
+            return Err(status);
+        }
+        let mut read = pmu_volt::build_volt_rail_get_voltage_rpc(0);
+        let status = transport.execute(io, &mut read)?;
+        io.note(0x4c47_018f, status.0);
+        if status != NvStatus::OK {
+            return Err(status);
+        }
+        let uv = pmu_volt::parse_volt_rail_get_voltage_reply(&read);
+        io.note(0x4c47_0190, uv);
+        if uv == 0 { Err(INVALID_STATE) } else { Ok(()) }
     }
 }
 

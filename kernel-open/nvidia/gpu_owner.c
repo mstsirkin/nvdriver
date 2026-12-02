@@ -639,3 +639,8 @@ static bool gp107_pmu_init_probe;
 module_param(gp107_pmu_init_probe, bool, 0400);
 MODULE_PARM_DESC(gp107_pmu_init_probe, "Start the signed GP107 PMU. With gp107_acr_probe, verify INIT and detach. Otherwise keep it active during CUDA runtime.");
 bool nv_rs_gp107_pmu_init_probe(void) { return gp107_pmu_init_probe; }
+
+static bool gp107_pmu_voltage_probe;
+module_param(gp107_pmu_voltage_probe, bool, 0400);
+MODULE_PARM_DESC(gp107_pmu_voltage_probe, "During the GP107 PMU INIT diagnostic, load the board voltage groups and read the logic rail");
+bool nv_rs_gp107_pmu_voltage_probe(void) { return gp107_pmu_voltage_probe; }
