@@ -68,12 +68,34 @@ pub struct PmuFirmware<'a> {
     pub signature: &'a [u8],
 }
 
+/// The version-matched controllers and their Falcon HWCFG register values.
+#[derive(Clone, Copy)]
+pub struct PmuWprClients<'a> {
+    pub pmu: PmuFirmware<'a>,
+    pub sec2: Sec2Firmware<'a>,
+    pub pmu_hwcfg: u32,
+    pub sec2_hwcfg: u32,
+}
+
 struct Client<'a> {
     signature: Signature<'a>,
     loader: Loader,
     parts: [&'a [u8]; 3],
     image_bytes: u32,
 }
+
+#[derive(Clone, Copy)]
+struct Bootstrap {
+    lazy: bool,
+    dma_context: u32,
+    arguments: Option<u32>,
+}
+
+const GRAPHICS_BOOT: Bootstrap = Bootstrap {
+    lazy: true,
+    dma_context: 0,
+    arguments: None,
+};
 
 fn aligned(value: u32, alignment: u32) -> Result<u32, Error> {
     Ok(value.checked_add(alignment - 1).ok_or(Error::Placement)? & !(alignment - 1))
@@ -214,15 +236,15 @@ fn write_entry(
     index: usize,
     wpr_address: u64,
     output: &mut [u8],
+    boot: Bootstrap,
 ) -> Result<u32, Error> {
-    let controller = client.signature.falcon_id() == FALCON_SEC2;
     let mut entry = Entry::from_loader(
         client.signature,
         client.loader,
         client.image_bytes,
         Policy {
             bootstrap_owner: BootstrapOwner::Seven,
-            falcon_3a2: !controller,
+            falcon_3a2: boot.lazy,
             owner_513: false,
         },
     );
@@ -245,8 +267,8 @@ fn write_entry(
     entry
         .write_boot_descriptor(
             wpr_address,
-            if controller { SEC2_UCODE_DMA } else { 0 },
-            controller.then_some(SEC2_EMEM_ARGUMENT),
+            boot.dma_context,
+            boot.arguments,
             &mut output[placement.bootloader_data_offset as usize..],
         )
         .map_err(|_| Error::Placement)?;
@@ -272,16 +294,25 @@ fn write_graphics(
     wpr_address: u64,
     output: &mut [u8],
 ) -> Result<u32, Error> {
-    write_entry(&graphics(input, id)?, cursor, index, wpr_address, output)
+    write_entry(
+        &graphics(input, id)?,
+        cursor,
+        index,
+        wpr_address,
+        output,
+        GRAPHICS_BOOT,
+    )
 }
 #[inline(never)]
 fn write_sec2(
     input: Sec2Firmware<'_>,
     cursor: u32,
+    index: usize,
     wpr_address: u64,
     output: &mut [u8],
+    boot: Bootstrap,
 ) -> Result<u32, Error> {
-    write_entry(&sec2(input)?, cursor, 2, wpr_address, output)
+    write_entry(&sec2(input)?, cursor, index, wpr_address, output, boot)
 }
 
 /// Builds the signed GP107 shadow image for a caller-provided final WPR
@@ -310,8 +341,80 @@ pub fn compose(
     }
     let next = write_graphics(fecs, FALCON_FECS, FIRST_LSB, 0, wpr_address, output)?;
     let next = write_graphics(gpccs, FALCON_GPCCS, next, 1, wpr_address, output)?;
-    write_sec2(controller, next, wpr_address, output)?;
+    write_sec2(
+        controller,
+        next,
+        2,
+        wpr_address,
+        output,
+        Bootstrap {
+            lazy: false,
+            dma_context: SEC2_UCODE_DMA,
+            arguments: Some(SEC2_EMEM_ARGUMENT),
+        },
+    )?;
     output[3 * 24..3 * 24 + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+    Ok(region)
+}
+
+/// Build the GP107 protected layout with graphics and the stock PMU/SEC2
+/// firmware pair, in the order of those clients in the stock WPR table.
+/// Producing this shadow image does not authenticate or start any Falcon.
+pub fn compose_with_pmu(
+    fecs: GraphicsFirmware<'_>,
+    gpccs: GraphicsFirmware<'_>,
+    controllers: PmuWprClients<'_>,
+    wpr_address: u64,
+    output: &mut [u8],
+) -> Result<u32, Error> {
+    const SEC2_ARGUMENT_BYTES: u32 = 0x78;
+    if wpr_address & u64::from(WPR_ALIGNMENT - 1) != 0 {
+        return Err(Error::Placement);
+    }
+    if signed_for(controllers.pmu.signature, FALCON_PMU)?.version() != 2
+        || signed_for(controllers.sec2.signature, FALCON_SEC2)?.version() != 2
+    {
+        return Err(Error::Firmware);
+    }
+    let sec2_arguments = dmem_bytes(controllers.sec2_hwcfg)
+        .checked_sub(SEC2_ARGUMENT_BYTES)
+        .ok_or(Error::Placement)?;
+    let pmu_bytes = u32::try_from(controllers.pmu.image.len()).map_err(|_| Error::Firmware)?;
+    let next = next_entry(FIRST_LSB, inspect_graphics(gpccs, FALCON_GPCCS)?)?;
+    let next = next_entry(next, inspect_graphics(fecs, FALCON_FECS)?)?;
+    let next = next_entry(next, pmu_bytes)?;
+    let next = next_entry(next, inspect_sec2(controllers.sec2)?)?;
+    let region = aligned(next, WPR_ALIGNMENT)?;
+    wpr_address
+        .checked_add(u64::from(region))
+        .ok_or(Error::Placement)?;
+    let output = output.get_mut(..region as usize).ok_or(Error::Output)?;
+    for byte in output.iter_mut() {
+        *byte = core::hint::black_box(0);
+    }
+    let next = write_graphics(gpccs, FALCON_GPCCS, FIRST_LSB, 0, wpr_address, output)?;
+    let next = write_graphics(fecs, FALCON_FECS, next, 1, wpr_address, output)?;
+    let pmu = write_pmu_entry(
+        controllers.pmu,
+        next,
+        2,
+        wpr_address,
+        controllers.pmu_hwcfg,
+        output,
+    )?;
+    write_sec2(
+        controllers.sec2,
+        pmu.next_offset,
+        3,
+        wpr_address,
+        output,
+        Bootstrap {
+            lazy: true,
+            dma_context: SEC2_UCODE_DMA,
+            arguments: Some(sec2_arguments),
+        },
+    )?;
+    output[4 * WPR_HEADER_BYTES..4 * WPR_HEADER_BYTES + 4].copy_from_slice(&u32::MAX.to_le_bytes());
     Ok(region)
 }
 
