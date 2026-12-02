@@ -310,7 +310,7 @@ bool nv_rs_pci_bdf(struct nv_rs_pci *pci, u16 *domain, u8 *bus, u8 *dev, u8 *fun
 static int runtime_kthread_fn(void *data)
 {
     struct nv_rs_gpu_owner *owner = data;
-    int err = nv_rs_gpu_first_open(&owner->key);
+    int err = nv_rs_gpu_first_open(&owner->key, true);
     int i;
     if (!owner->runtime_parked) {
         owner->runtime_error = err ? err : -EIO;
@@ -779,7 +779,7 @@ static int open_gpu(struct inode *inode, struct file *file)
 
     /* misc_open holds its registration lock through this callback.
      * Remove joins the callback before retiring and freeing the owner. */
-    return nv_rs_gpu_first_open(&owner->key);
+    return nv_rs_gpu_first_open(&owner->key, false);
 }
 
 static const struct file_operations gpu_open_operations = {

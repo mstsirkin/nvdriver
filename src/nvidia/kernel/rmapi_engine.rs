@@ -10,6 +10,7 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::chip_arch::ArchFamily;
+use nv_rs_core::gpu::cilp_preempt::ComputePreemptMode;
 use nv_rs_core::gpu::gv100_irq_service::{
     StormGuardedServicer, PMC_BIT_PGRAPH, PMC_INTR_EN_SET_0, XVE_EOI,
 };
@@ -439,6 +440,7 @@ pub struct LiveEngine {
     pub pci: *mut c_void,
     pub arch_mode: EngineArchMode,
     pub bar1_identity_base: u64,
+    gp107: Option<crate::gp107_firmware::Gp107RuntimeResources>,
     pub num_channels: u32,
     /// Top-down internal VRAM allocator (instance blocks, dummy page, runlists).
     pub vram_cursor: u64,
@@ -515,6 +517,10 @@ pub struct LiveEngine {
 }
 
 impl LiveEngine {
+    pub(crate) fn gp107_userd_bar1(&self, chid: u32) -> Option<u64> {
+        self.gp107.as_ref()?.userd_bar1_slot(chid)
+    }
+
     pub const fn new() -> Self {
         Self {
             active: false,
@@ -522,6 +528,7 @@ impl LiveEngine {
             pci: core::ptr::null_mut(),
             arch_mode: EngineArchMode::VoltaGv100,
             bar1_identity_base: 0,
+            gp107: None,
             num_channels: 0x1000,
             vram_cursor: 0x7_fd00_0000,
             vram_floor: 0x7_e000_0000,
@@ -2426,15 +2433,29 @@ impl LiveEngine {
     pub fn gr_context_buffer_for_group(
         &mut self,
         group_id: u32,
+        compute_preemption: ComputePreemptMode,
         runlists: &dyn RunlistOwner,
     ) -> Result<(u64, u64), NvStatus> {
         let main_sz = self.gr_ctx_sizes[0].size;
         if self.gr_ctx_vram == 0 || main_sz == 0 {
             return Ok((0, 0));
         }
+        // GP107's FECS image ends partway through a page. UVM must map that
+        // page too, while the clone copies only the bytes FECS produced.
+        let gp107 = self.gp107.is_some();
+        let unavailable = if gp107 {
+            (0, 0)
+        } else {
+            (self.gr_ctx_vram, main_sz)
+        };
+        let mapping_size = if gp107 {
+            main_sz.div_ceil(0x1000) * 0x1000
+        } else {
+            main_sz
+        };
         for slot in self.tsg_gr_ctxs.iter() {
             if slot.active && slot.group_id == group_id {
-                return Ok((slot.vram, main_sz));
+                return Ok((slot.vram, mapping_size));
             }
         }
         // Resolve any already-pending CE retirement BEFORE selecting an inactive cached slot
@@ -2446,22 +2467,26 @@ impl LiveEngine {
             let vram = if self.tsg_gr_ctxs.as_slice()[pos].vram != 0 {
                 self.tsg_gr_ctxs.as_slice()[pos].vram
             } else {
-                match self.alloc_vram(main_sz, 0x1000) {
+                match self.alloc_vram(mapping_size, 0x1000) {
                     Some(v) => v,
-                    None => return Ok((self.gr_ctx_vram, main_sz)),
+                    None => return Ok(unavailable),
                 }
             };
-            match self.scrub_ce_copy(vram, self.gr_ctx_vram, main_sz, runlists) {
-                ScrubCeOutcome::Done => {}
-                ScrubCeOutcome::Unavailable => {
-                    self.pramin_copy(vram, self.gr_ctx_vram, main_sz);
-                    self.flush_bus();
-                }
-                ScrubCeOutcome::RetirePending => {
-                    // Quarantine only this destination that actually received a submitted copy
-                    // whose CE retirement failed.
-                    self.tsg_gr_ctxs.as_mut_slice()[pos].vram = 0;
-                    return Err(NvStatus(0x65));
+            if self.gp107.is_some() {
+                self.copy_graphics_context(vram, main_sz, mapping_size, compute_preemption);
+            } else {
+                match self.scrub_ce_copy(vram, self.gr_ctx_vram, main_sz, runlists) {
+                    ScrubCeOutcome::Done => {}
+                    ScrubCeOutcome::Unavailable => {
+                        self.pramin_copy(vram, self.gr_ctx_vram, main_sz);
+                        self.flush_bus();
+                    }
+                    ScrubCeOutcome::RetirePending => {
+                        // Quarantine only this destination that actually received a submitted copy
+                        // whose CE retirement failed.
+                        self.tsg_gr_ctxs.as_mut_slice()[pos].vram = 0;
+                        return Err(NvStatus(0x65));
+                    }
                 }
             }
             self.tsg_gr_ctxs.as_mut_slice()[pos] = TsgGrCtx {
@@ -2469,31 +2494,61 @@ impl LiveEngine {
                 group_id,
                 vram,
             };
-            return Ok((vram, main_sz));
+            return Ok((vram, mapping_size));
         }
-        let vram = match self.alloc_vram(main_sz, 0x1000) {
+        if gp107 && !self.tsg_gr_ctxs.reserve_one() {
+            return Ok(unavailable);
+        }
+        let vram = match self.alloc_vram(mapping_size, 0x1000) {
             Some(v) => v,
-            None => return Ok((self.gr_ctx_vram, main_sz)),
+            None => return Ok(unavailable),
         };
-        match self.scrub_ce_copy(vram, self.gr_ctx_vram, main_sz, runlists) {
-            ScrubCeOutcome::Done => {}
-            ScrubCeOutcome::Unavailable => {
-                self.pramin_copy(vram, self.gr_ctx_vram, main_sz);
-                self.flush_bus();
+        if self.gp107.is_some() {
+            self.copy_graphics_context(vram, main_sz, mapping_size, compute_preemption);
+        } else {
+            match self.scrub_ce_copy(vram, self.gr_ctx_vram, main_sz, runlists) {
+                ScrubCeOutcome::Done => {}
+                ScrubCeOutcome::Unavailable => {
+                    self.pramin_copy(vram, self.gr_ctx_vram, main_sz);
+                    self.flush_bus();
+                }
+                ScrubCeOutcome::RetirePending => return Err(NvStatus(0x65)),
             }
-            ScrubCeOutcome::RetirePending => return Err(NvStatus(0x65)),
         }
         let _ = self.tsg_gr_ctxs.push(TsgGrCtx {
             active: true,
             group_id,
             vram,
         });
-        Ok((vram, main_sz))
+        Ok((vram, mapping_size))
+    }
+
+    fn copy_graphics_context(
+        &self,
+        vram: u64,
+        image_bytes: u64,
+        mapping_bytes: u64,
+        compute_preemption: ComputePreemptMode,
+    ) {
+        self.pramin_copy(vram, self.gr_ctx_vram, image_bytes);
+        if self.gp107.is_some() {
+            for &(offset, value) in &crate::gp107_firmware::CLONED_CONTEXT_HEADER {
+                self.pramin_write32(vram + offset as u64, value);
+            }
+            self.pramin_write32(vram + 0x84, compute_preemption as u32);
+        }
+        if mapping_bytes > image_bytes {
+            self.pramin_zero(vram + image_bytes, mapping_bytes - image_bytes);
+        }
+        self.flush_bus();
     }
 
     /// Returns `(va, phys, size)` triples for the 3 global GR circular buffers
     /// (`BUNDLE_CB`, `PAGEPOOL`, `ATTRIBUTE_CB`) referenced by the saved golden context.
     pub fn global_ctx_buffers_phys(&self) -> [(u64, u64, u64); 3] {
+        if let Some(resources) = &self.gp107 {
+            return resources.global_mappings();
+        }
         let attrib_bytes = u64::from(GOLDEN_ATTRIB_CB_SIZE).div_ceil(0x1000) * 0x1000;
         [
             (
@@ -2665,6 +2720,7 @@ impl LiveEngine {
         self.pagepool_phys = 0;
         self.attrib_cb_phys = 0;
         self.bar1_identity_base = 0;
+        self.gp107 = None;
         self.rm_default_pdb = 0;
         self.gpu_id = 0;
         self.pci = core::ptr::null_mut();
@@ -2820,7 +2876,8 @@ impl LiveEngine {
         pci: *mut c_void,
         profile: &'static LegacyChipProfile,
         main_ctx_size: u64,
-        vram_bytes: u64,
+        fb_size: u64,
+        gp107: Option<&crate::gp107_firmware::Gp107RuntimeResources>,
     ) {
         self.gpu_id = gpu_id;
         self.pci = pci;
@@ -2830,14 +2887,15 @@ impl LiveEngine {
             EngineArchMode::Pascal(profile.id)
         };
         self.num_channels = profile.max_channels;
-        let total = if vram_bytes >= 256 * 1024 * 1024 {
-            vram_bytes
+        self.gp107 = gp107.copied();
+        let total = if fb_size >= 256 * 1024 * 1024 {
+            fb_size
         } else {
             16 * 1024 * 1024 * 1024
         };
         let reserved = (total / 8).min(512 * 1024 * 1024);
         self.vram_floor = total.saturating_sub(reserved);
-        self.vram_cursor = total.saturating_sub(48 * 1024 * 1024);
+        self.vram_cursor = gp107.map_or(total.saturating_sub(48 * 1024 * 1024), |resources| resources.vram_limit);
         self.reset_mig_and_pmu_defaults(true);
         self.used_runlists = 0;
         self.tracked_tsgs.clear_and_free();
@@ -2868,7 +2926,9 @@ impl LiveEngine {
             alignment: 0x1000,
         };
         self.gr_ctx_count = 2;
-        if let Some(ctx_vram) = self.alloc_vram(main_sz, 0x1000) {
+        if let Some(resources) = gp107 {
+            self.gr_ctx_vram = resources.template;
+        } else if let Some(ctx_vram) = self.alloc_vram(main_sz, 0x1000) {
             self.pramin_zero(ctx_vram, main_sz);
             self.gr_ctx_vram = ctx_vram;
         }
@@ -3299,15 +3359,32 @@ impl Engine for LiveEngine {
         self.active && self.gpu_id == gpu
     }
 
+    fn is_gp107(&self, gpu: u32) -> bool {
+        self.present(gpu)
+            && matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp107))
+    }
+
     fn kernel_ids(&mut self, _gpu: u32) -> KernelIds {
         KernelIds {
-            channel_blocks: 0,
+            channel_blocks: u64::from(self.gp107.is_some()),
             groups: 0,
             channels: self.num_channels,
         }
     }
 
+    fn preallocated_userd(&mut self, gpu: u32, channel: u32) -> Option<u64> {
+        self.present(gpu).then_some(())?;
+        self.gp107.as_ref()?.userd_slot(channel)
+    }
+
     fn engine_runlist(&mut self, _gpu: u32, engine: u32) -> Option<u32> {
+        if let Some(resources) = &self.gp107 {
+            return if engine == 1 {
+                Some(resources.graphics_runlist)
+            } else {
+                resources.copy_runlist(engine)
+            };
+        }
         // GV100 PTOP device-info table (BAR0 0x22700, verified on physical 0000:b3:00.0):
         // - Runlist 0: GR0 (0x01), CE0 (0x09), CE1 (0x0a)
         // - Runlist 1: NVDEC0 (0x13)
@@ -3505,14 +3582,15 @@ impl Engine for LiveEngine {
         status::OK
     }
 
-    fn enable(&mut self, _gpu: u32, channel: u32) -> NvStatus {
+    fn enable(&mut self, gpu: u32, channel: u32) -> NvStatus {
         self.record_channel(channel);
         let reg = CCSR_BASE + 4 + 8 * u64::from(channel);
         let cur = self.rd32(reg);
-        if self.arch_mode.is_legacy_8b_runlist() {
+        // GP107 uses _nv040207rm (0x400) with its eight-byte runlists.
+        if self.arch_mode.is_legacy_8b_runlist() && !self.is_gp107(gpu) {
             self.exec_legacy_mmio(legacy_fifo::ccsr_enable_mmio(channel, cur));
         } else {
-            self.wr32(reg, cur | 0x400);
+            self.wr32(reg, nv_rs_core::fifo::ccsr_enable_command(cur, true));
         }
         let _ = self.rd32(reg);
         status::OK
@@ -3607,11 +3685,19 @@ impl Engine for LiveEngine {
     fn runlist_group(&mut self, _gpu: u32, header: [u32; 4]) -> NvStatus {
         let tsg_id = header[2] & 0xfff;
         let active_rl = self.runlist_active as u8;
-        self.record_tsg(tsg_id, active_rl);
         let rl = self.runlist_active as usize;
         let buf = self.runlist_bufs[rl][usize::from(self.runlist_flip[rl])];
         let base = buf + u64::from(self.runlist_write_pos);
-        if self.arch_mode.is_legacy_8b_runlist() {
+        if self.arch_mode == EngineArchMode::Pascal(ChipId::Gp107) {
+            let Some(words) = legacy_fifo::encode_gp107_runlist_group(
+                tsg_id, header[1], (header[0] >> 16) & 0xf, header[0] >> 24,
+            ) else {
+                return status::INVALID_ARGUMENT;
+            };
+            self.pramin_write32(base, words[0]);
+            self.pramin_write32(base + 4, words[1]);
+            self.runlist_write_pos += 8;
+        } else if self.arch_mode.is_legacy_8b_runlist() {
             // Maxwell & Pascal (`_nv040406rm`): 8-byte TSG header entry.
             // `channel_image::runlist_header`: header[1] = length, header[0][19:16] = scale,
             // header[0][31:24] = timeout.
@@ -3628,6 +3714,7 @@ impl Engine for LiveEngine {
             }
             self.runlist_write_pos += 16;
         }
+        self.record_tsg(tsg_id, active_rl);
         self.runlist_entries += 1;
         status::OK
     }
@@ -3636,7 +3723,20 @@ impl Engine for LiveEngine {
         let rl = self.runlist_active as usize;
         let buf = self.runlist_bufs[rl][usize::from(self.runlist_flip[rl])];
         let base = buf + u64::from(self.runlist_write_pos);
-        if self.arch_mode.is_legacy_8b_runlist() {
+        if self.arch_mode == EngineArchMode::Pascal(ChipId::Gp107) {
+            let instance = u64::from(entry[3]) << 32 | u64::from(entry[2] & !0xfff);
+            let chid = entry[2] & 0xfff;
+            let runqueue = (entry[0] >> 1) & 1;
+            if entry[0] & 0x30 != 0 {
+                return status::INVALID_ARGUMENT;
+            }
+            let Some(words) = legacy_fifo::encode_gp107_runlist_channel(chid, runqueue, instance) else {
+                return status::INVALID_ARGUMENT;
+            };
+            self.pramin_write32(base, words[0]);
+            self.pramin_write32(base + 4, words[1]);
+            self.runlist_write_pos += 8;
+        } else if self.arch_mode.is_legacy_8b_runlist() {
             // Maxwell & Pascal (`_nv040406rm`): 8-byte CHID runlist entry.
             // `fifo::single_channel_runlist`: CHID lives in entry[2][11:0].
             let chid = entry[2] & 0x0fff;
@@ -3742,6 +3842,50 @@ impl Engine for LiveEngine {
         status::OK
     }
 
+    fn gp107_has_gr_main(&self, gpu: u32, group: u32) -> bool {
+        self.is_gp107(gpu)
+            && self
+                .tsg_gr_ctxs
+                .iter()
+                .any(|ctx| ctx.active && ctx.group_id == group)
+    }
+
+    fn gp107_write_compute_preemption(
+        &mut self,
+        gpu: u32,
+        group: u32,
+        quiesce: bool,
+        mode: ComputePreemptMode,
+    ) -> NvStatus {
+        if !self.is_gp107(gpu) {
+            return status::NOT_SUPPORTED;
+        }
+        let Some(ctx) = self
+            .tsg_gr_ctxs
+            .iter()
+            .find(|ctx| ctx.active && ctx.group_id == group)
+        else {
+            return status::INVALID_STATE;
+        };
+        if quiesce {
+            self.wr32(TSG_PREEMPT_REG, 0x0100_0000 | (group & 0xfff));
+            for _ in 0..50_000 {
+                if self.rd32(TSG_PREEMPT_REG) & (1 << 20) == 0 {
+                    break;
+                }
+                unsafe { nv_rs_os_busy_us(1) };
+            }
+            if self.rd32(TSG_PREEMPT_REG) & (1 << 20) != 0 {
+                return NvStatus(0x65);
+            }
+            self.flush_bus();
+        }
+        // Pascal _nv033715rm stores the selected compute mode at MAIN + 0x84.
+        self.pramin_write32(ctx.vram + 0x84, mode as u32);
+        self.flush_bus();
+        status::OK
+    }
+
     fn video_notify_begin(&mut self, _gpu: u32, _address: u64, _size: u64) -> NvStatus {
         status::OK
     }
@@ -3835,6 +3979,12 @@ impl Engine for LiveEngine {
         _group: u32,
         buffers: &mut [ContextBuffer; CONTEXT_BUFFERS],
     ) -> Result<usize, NvStatus> {
+        if self.gp107.is_some() {
+            return Ok(nv_rs_core::rmapi::channel_image::gp107_context_buffers(
+                self.gr_ctx_sizes[0].size,
+                buffers,
+            ));
+        }
         let count = self.gr_ctx_count.min(CONTEXT_BUFFERS);
         for (dst, src) in buffers.iter_mut().zip(self.gr_ctx_sizes.iter()).take(count) {
             *dst = *src;
@@ -4013,16 +4163,19 @@ impl LiveEnginePool {
         pci: *mut c_void,
         profile: &'static LegacyChipProfile,
         main_ctx_size: u64,
-        vram_bytes: u64,
-    ) {
+        fb_size: u64,
+        gp107: Option<&crate::gp107_firmware::Gp107RuntimeResources>,
+    ) -> bool {
         let slot = self
             .engines
             .iter()
             .position(|e| e.active && e.gpu_id == gpu_id)
             .or_else(|| self.engines.iter().position(|e| !e.active));
         if let Some(idx) = slot {
-            self.engines[idx].activate_legacy(gpu_id, pci, profile, main_ctx_size, vram_bytes);
+            self.engines[idx].activate_legacy(gpu_id, pci, profile, main_ctx_size, fb_size, gp107);
+            return true;
         }
+        false
     }
 
     /// Runs one dynamic PMU thermal/fan/power/P-state control tick across all active GPUs.
@@ -4867,6 +5020,10 @@ impl Engine for LiveEnginePool {
         self.by_gpu(gpu).is_some()
     }
 
+    fn is_gp107(&self, gpu: u32) -> bool {
+        self.by_gpu(gpu).is_some_and(|engine| engine.is_gp107(gpu))
+    }
+
     fn kernel_ids(&mut self, gpu: u32) -> KernelIds {
         match self.by_gpu_mut(gpu) {
             Some(e) => e.kernel_ids(gpu),
@@ -4876,6 +5033,10 @@ impl Engine for LiveEnginePool {
                 channels: 0,
             },
         }
+    }
+
+    fn preallocated_userd(&mut self, gpu: u32, channel: u32) -> Option<u64> {
+        self.by_gpu_mut(gpu)?.preallocated_userd(gpu, channel)
     }
 
     fn engine_runlist(&mut self, gpu: u32, engine: u32) -> Option<u32> {
@@ -5107,6 +5268,24 @@ impl Engine for LiveEnginePool {
     ) -> NvStatus {
         match self.by_gpu_mut(gpu) {
             Some(e) => e.preempt_group(gpu, group, wait, timeout_us),
+            None => status::INVALID_STATE,
+        }
+    }
+
+    fn gp107_has_gr_main(&self, gpu: u32, group: u32) -> bool {
+        self.by_gpu(gpu)
+            .is_some_and(|engine| engine.gp107_has_gr_main(gpu, group))
+    }
+
+    fn gp107_write_compute_preemption(
+        &mut self,
+        gpu: u32,
+        group: u32,
+        quiesce: bool,
+        mode: ComputePreemptMode,
+    ) -> NvStatus {
+        match self.by_gpu_mut(gpu) {
+            Some(engine) => engine.gp107_write_compute_preemption(gpu, group, quiesce, mode),
             None => status::INVALID_STATE,
         }
     }

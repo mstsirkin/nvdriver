@@ -27,6 +27,8 @@ unsafe extern "C" {
     fn nv_rs_rm_api_lock();
     fn nv_rs_rm_api_unlock();
     fn nv_rs_hardware_inventory() -> bool;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_runtime_park(pci: *mut core::ffi::c_void);
     fn nv_rs_bringup_level() -> u32;
     fn nv_rs_bringup_bar1() -> bool;
     fn nv_rs_runtime_engines() -> bool;
@@ -1849,6 +1851,40 @@ fn boot_maxwell_pascal_pre_gsp(
 
     let mut guard = unsafe { lease.lock_register_io() }?;
 
+    #[cfg(not(nv_rs_edu_guest))]
+    if runtime && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107 {
+        let fb_bytes = nv_rs_core::mmu::vram::read_usable_bytes(|reg| guard.read(reg))?;
+        if fb_bytes <= 512 << 20 {
+            return Err(-19);
+        }
+        let debug = guard.read(0x8_7408)? & 0x0010_0000 != 0;
+        drop(guard);
+        let shadow = fb_bytes.checked_sub(0x0800_0000).ok_or(-19)?;
+        let protected = shadow.checked_add(0x40000).ok_or(-19)?;
+        let firmware = unsafe { crate::gp107_firmware::prepare(pci, shadow, protected, debug)? };
+        let (wpr_bytes, load_bytes, unload_bytes) = firmware.sizes()?;
+        unsafe {
+            nv_rs_bringup_note(pci, 0x4c47_0010, wpr_bytes);
+            nv_rs_bringup_note(pci, 0x4c47_0011, load_bytes);
+            nv_rs_bringup_note(pci, 0x4c47_0012, unload_bytes);
+        }
+        let graphics = unsafe { crate::gp107_gr::NonContextInit::request(pci, true)? };
+        firmware.run_runtime(lease, shadow, fb_bytes, &graphics, |resources| {
+            unsafe {
+                let _api = ApiGuard::acquire();
+                crate::rmapi_node::activate_legacy_runtime(
+                    pci, profile, resources.template_bytes, fb_bytes, Some(resources),
+                )?;
+                nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
+                nv_rs_runtime_park(pci);
+                crate::rmapi_node::deactivate_runtime(pci);
+            }
+            Ok(())
+        })?;
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_0035, 1) };
+        return Ok(());
+    }
+
     // 0. 3-tier VRAM sizing (`_nv005925rm`: Maxwell `0x10f20c`, Pascal `0x100ce0` bitfield),
     //    NV_PMC_ENABLE (0x200) & NV_PTOP_DEVICE_INFO (0x22700, _nv028142rm) runlist discovery.
     let family = if profile.id.is_pascal() {
@@ -1958,7 +1994,9 @@ fn boot_maxwell_pascal_pre_gsp(
             // deactivate, as the GV100 path (`ApiGuard`) and `ga10x::open` do. Without
             // it this thread exits holding the lock and the next remove deadlocks.
             let _api = ApiGuard::acquire();
-            crate::rmapi_node::activate_legacy_runtime(pci, profile, main_ctx_size, vram_bytes);
+            crate::rmapi_node::activate_legacy_runtime(
+                pci, profile, main_ctx_size, vram_bytes, None,
+            )?;
             crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
             nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
             loop {
@@ -2011,7 +2049,10 @@ unsafe fn resolve_bringup_mode() -> (bool, u32) {
 /// A published owner serializes device-node access against destruction of
 /// the key storage. This entry runs in sleepable VFS context.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> i32 {
+pub unsafe extern "C" fn nv_rs_gpu_first_open(
+    key: *const gpu_registry::Key,
+    runtime_worker: bool,
+) -> i32 {
     unsafe {
         if key.is_null()
             || !(key as usize).is_multiple_of(core::mem::align_of::<gpu_registry::Key>())
@@ -2046,6 +2087,13 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
                     nv_rs_core::gpu::legacy_hal::chip::profile_for_pmc_boot(boot.boot0, boot.boot42)
                 {
                     let (runtime, level) = resolve_bringup_mode();
+                    let (runtime, level) = if runtime && !runtime_worker
+                        && legacy_profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107
+                    {
+                        (false, 0)
+                    } else {
+                        (runtime, level)
+                    };
                     return boot_maxwell_pascal_pre_gsp(&lease, legacy_profile, level, runtime);
                 }
                 let (pci_token, _irq) = {
