@@ -1624,7 +1624,7 @@ impl PreparedFirmware {
         pmu_init: bool, pmu_voltage: bool, pmu_clock: bool,
     ) -> Result<(), i32> {
         let board = pmu_voltage.then(|| Self::prepare_board(lease, pmu_clock)).transpose()?;
-        self.with_acr_cycle(lease, shadow, fb_bytes, graphics, probe_context, pmu_init, board.as_ref(), |_, _| Ok(()))
+        self.with_acr_cycle(lease, shadow, fb_bytes, graphics, probe_context, pmu_init, board.as_ref(), false, |_, _| Ok(()))
     }
 
     #[inline(never)]
@@ -1637,7 +1637,7 @@ impl PreparedFirmware {
         let explicit_board = (clocks && automatic_board.is_none())
             .then(|| Self::prepare_board(lease, true)).transpose()?;
         let board = automatic_board.map(|board| &board.0).or(explicit_board.as_ref());
-        self.with_acr_cycle(lease, shadow, fb_bytes, Some(graphics), true, pmu_init, board, |cycle, clock| {
+        self.with_acr_cycle(lease, shadow, fb_bytes, Some(graphics), true, pmu_init, board, automatic_board.is_some(), |cycle, clock| {
             let channel = cycle.state.channel.as_ref().ok_or(-5)?;
             if cycle.state.context_bytes == 0 {
                 return Err(-5);
@@ -1663,7 +1663,7 @@ impl PreparedFirmware {
     fn with_acr_cycle(
         &self, lease: &GpuLease, shadow: u64, fb_bytes: u64,
         graphics: Option<&NonContextInit>, probe_context: bool, pmu_init: bool,
-        board: Option<&pmu_probe::BoardGroups>,
+        board: Option<&pmu_probe::BoardGroups>, automatic_boost: bool,
         operation: impl FnOnce(&mut ActiveAcrCycle<'_>, Option<RuntimeClockControl<'_, '_>>) -> Result<(), i32>,
     ) -> Result<(), i32> {
         let mut guard = unsafe { lease.lock_register_io()? };
@@ -1742,7 +1742,7 @@ impl PreparedFirmware {
                 }
                 drop(guard);
                 let live_board = board.filter(|_| pmu_probe::runtime_clock_probe_enabled());
-                return cycle.run_pmu(lease, framebuffer, non_context, scratch, live_board, operation);
+                return cycle.run_pmu(lease, framebuffer, non_context, scratch, live_board, automatic_boost, operation);
             }
             return cycle.verify_pmu(aperture, firmware_end, pmu_end, board);
         }
@@ -1795,7 +1795,7 @@ impl ActiveAcrCycle<'_> {
     #[inline(never)]
     fn run_pmu(
         &mut self, lease: &GpuLease, framebuffer: Framebuffer, graphics: &NonContextInit,
-        scratch: Option<u64>, board: Option<&pmu_probe::BoardGroups>,
+        scratch: Option<u64>, board: Option<&pmu_probe::BoardGroups>, automatic_boost: bool,
         operation: impl FnOnce(&mut Self, Option<RuntimeClockControl<'_, '_>>) -> Result<(), i32>,
     ) -> Result<(), i32> {
         let mut session = pmu_probe::Session::new(framebuffer);
@@ -1818,7 +1818,11 @@ impl ActiveAcrCycle<'_> {
                 return aperture.close().and(Err(error));
             }
         }
-        let (mut clock, graphics) = match board.map(|board| session.start_runtime_clock(&mut aperture, board)).transpose() {
+        let clock = match board {
+            Some(board) => session.start_runtime_clock(&mut aperture, board, automatic_boost),
+            None => Ok(None),
+        };
+        let (mut clock, graphics) = match clock {
             Ok(clock) => (clock, start_graphics(&mut aperture, graphics, scratch, &mut self.state, Some(&mut session))),
             Err(error) => (None, Err(error)),
         };

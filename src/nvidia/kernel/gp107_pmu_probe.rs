@@ -34,6 +34,39 @@ const BUS_FLUSH: u32 = 0x7_0000;
 const TRACE_INDEX: u32 = PMU + 0x148;
 const TRACE_PC: u32 = PMU + 0x14c;
 const CPU_HALTED: u32 = 0x10;
+// Controller IDs 3 and 4 (GPC), 2 (XBAR), and 0 (SYS).
+const FLL_BASES: [u32; 4] = [0x1e0200, 0x1e0600, 0x136400, 0x136e00];
+const FLL_LOCK_ENABLED: u32 = 0x0001_0001;
+
+/// Snapshot the voltage command and the clock controllers before loading the
+/// optional firmware policy. Keep the raw requests for comparison even when a
+/// controller has not been initialized by the PMU yet.
+#[inline(never)]
+fn read_clock_state(io: &mut ProbeIo<'_, '_>) -> Result<[u32; 10], NvStatus> {
+    let mut state = [0; 10];
+    state[0] = io.register(gp107_voltage::VID_PERIOD_REGISTER)?;
+    state[1] = io.register(gp107_voltage::VID_DUTY_REGISTER)?;
+    for (pair, base) in state[2..].chunks_exact_mut(2).zip(FLL_BASES) {
+        pair[0] = io.register(base)? & FLL_LOCK_ENABLED;
+        pair[1] = io.register(base + 0x58)?;
+    }
+    Ok(state)
+}
+
+#[inline(never)]
+fn verify_clock_state(io: &mut ProbeIo<'_, '_>, state: &[u32; 10]) -> Result<(), NvStatus> {
+    if io.register(gp107_voltage::VID_PERIOD_REGISTER)? != state[0]
+        || io.register(gp107_voltage::VID_DUTY_REGISTER)? != state[1]
+    {
+        return Err(INVALID_STATE);
+    }
+    for (pair, base) in state[2..].chunks_exact(2).zip(FLL_BASES) {
+        if io.register(base)? & FLL_LOCK_ENABLED != pair[0] || io.register(base + 0x58)? != pair[1] {
+            return Err(INVALID_STATE);
+        }
+    }
+    Ok(())
+}
 
 extern "C" {
     fn nv_rs_gp107_pmu_voltage_transition_probe() -> bool;
@@ -614,21 +647,21 @@ impl BoardGroups {
             let control = io.register(base)?;
             let request = io.register(base + 0x58)?;
             let coefficient = ((request >> 4) & 0x1ff) as u16;
-            if control & 0x0001_0001 != 0x0001_0001 || coefficient == 0
+            if control & FLL_LOCK_ENABLED != FLL_LOCK_ENABLED || coefficient == 0
                 || !matches!((request >> 2) & 3, 1 | 3)
             {
                 return Err(INVALID_STATE);
             }
             scale.coefficient_mhz(coefficient).checked_mul(1000).ok_or(INVALID_STATE)
         };
-        let gpc_khz = read(io, GPC2CLK, 3, 0x1e0200)?;
-        if gpc_khz != read(io, GPC2CLK, 4, 0x1e0600)? {
+        let gpc_khz = read(io, GPC2CLK, 3, FLL_BASES[0])?;
+        if gpc_khz != read(io, GPC2CLK, 4, FLL_BASES[1])? {
             return Err(INVALID_STATE);
         }
         Ok(FllClocks {
             gpc_khz,
-            xbar_khz: read(io, XBAR2CLK, 2, 0x136400)?,
-            sys_khz: read(io, SYS2CLK, 0, 0x136e00)?,
+            xbar_khz: read(io, XBAR2CLK, 2, FLL_BASES[2])?,
+            sys_khz: read(io, SYS2CLK, 0, FLL_BASES[3])?,
         })
     }
 
@@ -844,21 +877,44 @@ impl Session {
 
     #[inline(never)]
     pub(super) fn start_runtime_clock<'a>(
-        &mut self, aperture: &mut Aperture<'_>, board: &'a BoardGroups,
-    ) -> Result<RuntimeClock<'a>, i32> {
+        &mut self, aperture: &mut Aperture<'_>, board: &'a BoardGroups, automatic: bool,
+    ) -> Result<Option<RuntimeClock<'a>>, i32> {
         let mut io = ProbeIo {
             aperture, framebuffer: self.framebuffer, tables: &[],
             saved_gating: self.gating, clock: LinuxClock, boot_arg: None,
         };
-        let tables = board.load_tables(&mut io, &mut self.transport, true)
+        let baseline = automatic.then(|| read_clock_state(&mut io)).transpose().map_err(errno)?;
+        let result = Self::configure_runtime_clock(&mut io, &mut self.transport, board, automatic);
+        match (result, baseline) {
+            (Ok(clock), _) => Ok(Some(clock)),
+            (Err(error), Some(baseline)) => {
+                let cleanup = BoardGroups::set_vfe_active(&mut io, &mut self.transport, false)
+                    .and_then(|()| verify_clock_state(&mut io, &baseline));
+                if let Err(status) = cleanup {
+                    io.note(0x4c47_01b6, status.0);
+                    return Err(errno(status));
+                }
+                io.note(0x4c47_01b5, error as u32);
+                Ok(None)
+            }
+            (Err(error), None) => Err(error),
+        }
+    }
+
+    #[inline(never)]
+    fn configure_runtime_clock<'a>(
+        io: &mut ProbeIo<'_, '_>, transport: &mut pmu_fbq::Transport, board: &'a BoardGroups,
+        automatic: bool,
+    ) -> Result<RuntimeClock<'a>, i32> {
+        let tables = board.load_tables(io, transport, true)
             .and_then(|tables| tables.ok_or(INVALID_STATE)).map_err(errno)?;
         let mut status = ImageBuffer::allocate(gp107_clock_points::STATUS_BYTES)?;
         gp107_clock_points::serialize_status(tables.points, status.bytes_mut()).map_err(errno)?;
-        BoardGroups::set_vfe_active(&mut io, &mut self.transport, true).map_err(errno)?;
-        let result = Self::apply_runtime_clock(&mut io, &mut self.transport, board, &tables,
+        BoardGroups::set_vfe_active(io, transport, true).map_err(errno)?;
+        let result = Self::apply_runtime_clock(io, transport, board, &tables,
             status.bytes_mut());
-        if result.is_err() {
-            BoardGroups::set_vfe_active(&mut io, &mut self.transport, false).map_err(errno)?;
+        if result.is_err() && !automatic {
+            BoardGroups::set_vfe_active(io, transport, false).map_err(errno)?;
         }
         result.map_err(errno)
     }
