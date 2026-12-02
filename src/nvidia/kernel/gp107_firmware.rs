@@ -318,8 +318,8 @@ const FB_MMU_READ: u32 = 0x100ccc;
 const PCI_COMMAND: u32 = 0x88004;
 const PCI_BUS_MASTER: u32 = 0x4;
 
-/// The framebuffer's SYS_MEMBAR target must remain mapped through GR and
-/// FIFO teardown. Match the original's zeroed, 32-bit-addressable page.
+/// The framebuffer's SYS_MEMBAR target must remain mapped through PMU,
+/// GR, and FIFO teardown. Stock uses a zeroed, 32-bit-addressable page.
 struct ContextFlushPage {
     dma: LinuxDma,
     backing: Backing,
@@ -1711,6 +1711,8 @@ impl ActiveAcrCycle<'_> {
         let result = (|| {
             let framebuffer = Framebuffer::place(start, end)
                 .map_err(|_| pmu_probe::ProbeError::Init(-28))?;
+            self.flush = Some(ContextFlushPage::install(aperture.guard)
+                .map_err(pmu_probe::ProbeError::Init)?);
             // Stock GP107 starts the PMU with the same MC engine enables as
             // graphics startup. A cold device only has a subset enabled.
             self.state.enable_controller_engines(aperture.guard)
