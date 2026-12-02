@@ -1762,7 +1762,9 @@ impl ActiveAcrCycle<'_> {
             // graphics startup. A cold device only has a subset enabled.
             self.state.enable_controller_engines(aperture.guard)
                 .map_err(pmu_probe::ProbeError::Init)?;
-            pmu_probe::verify(&mut aperture, framebuffer)
+            // Code follows the equal-sized shadow and protected allocations.
+            let has_complete_wpr = self.code - self.shadow == 2 * u64::from(FULL_PMU_REGION_BYTES);
+            pmu_probe::verify(&mut aperture, framebuffer, has_complete_wpr)
         })();
         match result {
             Ok(()) => {
