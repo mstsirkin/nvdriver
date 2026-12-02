@@ -101,6 +101,35 @@ void nv_rs_pci_pm_resume_leave(struct nv_rs_pci *p)
         atomic_dec(&p->pm_resuming);
 }
 
+/* NVIDIA exposes the endpoint's PEX config mirror and the upstream PCIe
+ * port's Link Capabilities register as separate RM control indices. */
+void nv_rs_pci_link_capabilities(struct nv_rs_pci *p, u32 *endpoint, u32 *upstream)
+{
+    struct pci_dev *bridge;
+    unsigned int offset, end_cap;
+
+    *endpoint = 0;
+    *upstream = 0;
+    if (!p)
+        return;
+    mutex_lock(&p->access);
+    if (nv_rs_pci_is_removed(p))
+        goto done;
+    end_cap = pci_pcie_cap(p->pdev);
+    if (!end_cap)
+        goto done;
+    offset = 0x88000 + end_cap + PCI_EXP_LNKCAP;
+    if (p->length >= offset + sizeof(u32))
+        *endpoint = readl(p->bar0 + offset);
+    bridge = pci_upstream_bridge(p->pdev);
+    if (bridge && pci_is_pcie(bridge) && !pci_dev_is_disconnected(bridge))
+        pcie_capability_read_dword(bridge, PCI_EXP_LNKCAP, upstream);
+    else
+        *upstream = *endpoint;
+done:
+    mutex_unlock(&p->access);
+}
+
 /* Temporary access reference for a sleepable adapter operation. The caller
  * pins this PCI owner and drains its operation before removal. A PCI resume
  * may sleep, so it runs outside the BAR-access mutex. When called from the

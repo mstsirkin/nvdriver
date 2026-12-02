@@ -316,6 +316,13 @@ int main(void)
     CHECK(make(fd, client, hsub, hbin, 0x2081, NULL) == 0);
     CHECK(make(fd, client, client, hcc, 0xcb33, NULL) == 0);
     CHECK(make(fd, client, hsub, 0, 0x9096, NULL) == 0x56);
+    /* SubdeviceDiag supports zero-parameter allocation and an assigned handle. */
+    a = (struct nvos64){ .root = client, .parent = hsub, .klass = 0x208f };
+    int diagnostic_allocated = ioctl(fd, ESC(0x2b, sizeof a), &a) == 0 &&
+                               a.status == 0 && a.object != 0;
+    f = (struct nvos00){ .root = client, .parent = hsub, .object = a.object };
+    CHECK(diagnostic_allocated && ioctl(fd, ESC(0x29, sizeof f), &f) == 0 &&
+          f.status == 0);
     CHECK(make(fd, client, hsub, 0x5c000027, 0x90e7, NULL) == 0);
     CHECK(make(fd, client, hsub, 0x5c000028, 0xc361, NULL) == 0);
     CHECK(make(fd, client, hsub, 0x5c000029, 0x90e6, NULL) == 0);

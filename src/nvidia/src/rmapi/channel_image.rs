@@ -61,6 +61,20 @@ pub struct PdbWords {
 }
 
 impl PdbWords {
+    pub fn gp107(directory: &PageDir) -> Self {
+        use crate::gpu::legacy_hal::mmu_v2_pascal::{encode_inst_pdb, Aperture};
+        let aperture = if directory.sysmem {
+            Aperture::SysMemCoh
+        } else {
+            Aperture::VideoMemory
+        };
+        let pdb = encode_inst_pdb(directory.address, aperture, directory.sysmem, true, 0, 0);
+        Self {
+            lo: pdb.word_200,
+            hi: pdb.word_204,
+        }
+    }
+
     /// `kgmmuInstBlkPageDirBaseGet_GV100`: version-2 page tables with 64 KiB big pages;
     /// the fault-replay bits when the space takes replayable faults. A directory in
     /// system memory is taken as coherent and volatile (the original derives both from
@@ -103,6 +117,40 @@ pub fn directory_words(
         return result;
     }
     sink(Op::Flush)
+}
+
+/// Client RAMFC words captured after NVIDIA's `_nv028300rm` on GP107. The
+/// caller zeroes RAMFC first and installs the driver's USERD pointer after
+/// this stage. Pascal has no Volta VEID or fault method buffer pointer here.
+pub fn gp107_ramfc(parameters: RamfcParameters, sink: &mut dyn FnMut(Op) -> NvStatus) -> NvStatus {
+    if parameters.gpfifo_va >> 40 != 0
+        || parameters.gpfifo_va & 7 != 0
+        || !parameters.gpfifo_entries.is_power_of_two()
+        || parameters.channel_id >= 4096
+        || parameters.default_device >= 32
+    {
+        return status::INVALID_ARGUMENT;
+    }
+    let [base_lo, base_hi] =
+        fifo::gpfifo_base_words(parameters.gpfifo_va, parameters.gpfifo_entries);
+    let device_mask = if parameters.device_mask == 0 {
+        1u32 << parameters.default_device
+    } else {
+        parameters.device_mask
+    };
+    sink(Op::Write(&[
+        (0x48, base_lo),
+        (0x4c, base_hi),
+        (0x10, 0x0000_face),
+        (0x84, 0x2040_0000),
+        (0x94, 0x3000_0000 | (device_mask & 0xfff)),
+        (0x30, fifo::acquire_word(parameters)),
+        (0xf8, 0x1000_3080),
+        (0xe8, u32::from(parameters.channel_id)),
+        (0xe4, if parameters.privileged { 0x20 } else { 0 }),
+        (0xf4, if parameters.flag_3f9 { 0x100 } else { 0 }),
+        (0x9c, 0x100),
+    ]))
 }
 
 /// The directory words of the zombie-subcontext dummy page (`kfifoGetDummyPageMemDesc`):
@@ -275,4 +323,20 @@ pub fn context_buffer_total(buffers: &[ContextBuffer]) -> u64 {
         });
     }
     total
+}
+
+/// GP107 context allocation requirements in the order returned by _nv041112rm.
+/// The MAIN buffer size comes from the running FECS firmware.
+pub fn gp107_context_buffers(main_size: u64, buffers: &mut [ContextBuffer]) -> usize {
+    const SIZES: [u64; 9] = [
+        0x2_0000, 0x15_0000, 0x1_0000, 0x8_0000, 0x8_0000, 0, 0x1000, 0x2000, 0x3000,
+    ];
+    let count = buffers.len().min(SIZES.len());
+    for (index, (buffer, &size)) in buffers.iter_mut().zip(SIZES.iter()).enumerate() {
+        *buffer = ContextBuffer {
+            size: if index == 5 { main_size } else { size },
+            alignment: if index < 5 { 0x1_0000 } else { 0x1000 },
+        };
+    }
+    count
 }

@@ -33,6 +33,7 @@ struct Mock {
     log: Vec<String>,
     fail: Option<(&'static str, NvStatus)>,
     known: Vec<[u8; 16]>,
+    pascal: Option<[u8; 16]>,
     next_token: u64,
     /// Resources `retain_channel` reports, by channel object handle.
     channels: Vec<(u32, Option<u32>, Vec<ChannelResource>)>,
@@ -71,7 +72,12 @@ impl Backend for Mock {
                 self.known.len() - 1
             }
         };
-        Ok(Ok(GpuProperties::volta(id as u8, *uuid)))
+        let properties = if self.pascal.as_ref() == Some(uuid) {
+            GpuProperties::pascal(id as u8, *uuid)
+        } else {
+            GpuProperties::volta(id as u8, *uuid)
+        };
+        Ok(Ok(properties))
     }
     fn release_gpu(&mut self, gpu: u8) -> Result<(), Unavailable> {
         self.log.push(format!("release_gpu {gpu}"));
@@ -2412,6 +2418,24 @@ fn environment_of_the_proprietary_build() {
     );
     assert_eq!(GpuProperties::volta(3, UUID_C).max_channel_va, 1 << 40);
     let _: Option<String> = None;
+}
+
+#[test]
+fn pascal_atomics_can_be_disabled_during_cuda_discovery() {
+    let mut file = TestFile::open();
+    let mut mock = Mock {
+        pascal: Some(UUID_A),
+        ..Mock::default()
+    };
+    assert_eq!(call(&mut file, &mut mock, ioctl::UVM_INITIALIZE, &[]).0, 0);
+    assert_eq!(register_gpu(&mut file, &mut mock, &UUID_A).0, 0);
+    for cmd in [
+        ioctl::UVM_DISABLE_SYSTEM_WIDE_ATOMICS,
+        ioctl::UVM_DISABLE_SYSTEM_WIDE_ATOMICS,
+        ioctl::UVM_ENABLE_SYSTEM_WIDE_ATOMICS,
+    ] {
+        assert_eq!(call(&mut file, &mut mock, cmd, &[(0, &UUID_A)]).0, 0);
+    }
 }
 
 #[test]

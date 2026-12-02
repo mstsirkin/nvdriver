@@ -5,7 +5,7 @@ import json
 import re
 
 # Assertions of tests/vm/rmapi_user_test.c.
-RMAPI_USER_CHECKS = 457
+RMAPI_USER_CHECKS = 458
 
 
 def _exact_int(record, field, expected):
@@ -13,7 +13,7 @@ def _exact_int(record, field, expected):
     return type(value) is int and value == expected
 
 
-def validate_guest_results(results, serial, iommu):
+def validate_guest_results(results, serial, iommu, *, rmapi_user_checks=RMAPI_USER_CHECKS):
     errors = []
     if not isinstance(results, (list, tuple)) or len(results) != 2:
         return ["expected one MSI and one INTx result"]
@@ -78,7 +78,7 @@ def validate_guest_results(results, serial, iommu):
         except ValueError:
             errors.append("unreadable RM API userspace result")
             continue
-        expected = {"checks": RMAPI_USER_CHECKS, "gpus": 1, "gpu_id": 1}
+        expected = {"checks": rmapi_user_checks, "gpus": 1, "gpu_id": 1}
         if record != expected or any(type(value) is not int for value in record.values()):
             errors.append("missing/incomplete RM API userspace checks")
     if "NV_RS_VM_RMAPI_FAIL" in serial:

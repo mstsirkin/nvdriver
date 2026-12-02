@@ -28,6 +28,7 @@
 //! Storage is fixed-size; a full table answers INSUFFICIENT_RESOURCES where the original
 //! would allocate.
 use crate::fifo::{self, RamfcParameters, RamfcServices};
+use crate::gpu::cilp_preempt::ComputePreemptMode;
 use crate::mmu::ramin::Aperture;
 use crate::rmapi::channel_image::{self as image, Op, PdbWords};
 use crate::rmapi::memory::{Backing, OsMemory, OsToken};
@@ -41,16 +42,19 @@ pub const CLASS_SHARE: u32 = 0x9067;
 pub const CLASS_CHANNEL: u32 = 0xc36f;
 pub const CLASS_CHANNEL_MAXWELL: u32 = 0xb06f;
 pub const CLASS_CHANNEL_PASCAL: u32 = 0xc06f;
+pub const CLASS_GP107_CHANNEL: u32 = CLASS_CHANNEL_PASCAL;
 pub const CLASS_COMPUTE: u32 = 0xc3c0;
 pub const CLASS_COMPUTE_MAXWELL_A: u32 = 0xb0c0;
 pub const CLASS_COMPUTE_MAXWELL_B: u32 = 0xb1c0;
 pub const CLASS_COMPUTE_PASCAL_A: u32 = 0xc0c0;
 pub const CLASS_COMPUTE_PASCAL_B: u32 = 0xc1c0;
+pub const CLASS_GP107_COMPUTE: u32 = CLASS_COMPUTE_PASCAL_B;
 pub const CLASS_COPY: u32 = 0xc3b5;
 pub const CLASS_COPY_MAXWELL: u32 = 0xb0b5;
 pub const CLASS_COPY_PASCAL_A: u32 = 0xc0b5;
 pub const CLASS_COPY_PASCAL_B: u32 = 0xc1b5;
 pub const CLASS_FAULT_BUFFER_MAXWELL: u32 = 0xb069;
+pub const CLASS_GP107_COPY: u32 = CLASS_COPY_PASCAL_A;
 pub const CLASS_NVDEC: u32 = 0xc3b0;
 pub const CLASS_NVENC: u32 = 0xc3b7;
 
@@ -241,10 +245,34 @@ pub trait Engine {
     /// manager, engine table, runlist buffers, scheduling enabled).
     fn present(&self, gpu: u32) -> bool;
 
+    /// GP107 uses the base page directory without Volta's subcontext table.
+    fn is_gp107(&self, _gpu: u32) -> bool {
+        false
+    }
+
+    fn gp107_cuda_boost(
+        &mut self,
+        _gpu: u32,
+        _client: u32,
+        _handle: u32,
+        _flags: u32,
+        _duration: u32,
+        _destroy: bool,
+    ) -> NvStatus {
+        NvStatus::NOT_SUPPORTED
+    }
+
     /// The ids of the kernel channels and groups alive on the GPU
     /// (`kfifoChidMgrAllocChid_IMPL` isolation domain HOST_KERNEL; group bitmap
     /// `pChidMgr->channelGrpMgr.pHwIdInUse`). No hardware access. Level 6.
     fn kernel_ids(&mut self, gpu: u32) -> KernelIds;
+
+    /// Physical address of a driver-owned USERD slot. The engine keeps the
+    /// pool resident for the device's lifetime. A missing pool means that a
+    /// client-supplied memory handle is required.
+    fn preallocated_userd(&mut self, _gpu: u32, _channel: u32) -> Option<u64> {
+        None
+    }
 
     /// Runlist of an engine given by its NV2080 type: column 3 of the engine table
     /// (`kfifoEngineInfoXlate_GV100` `_nv040256rm`; `mmu/engine_discovery.rs`, built from
@@ -438,6 +466,23 @@ pub trait Engine {
         wait: bool,
         timeout_us: Option<u32>,
     ) -> NvStatus;
+
+    /// Whether a Pascal TSG owns a private MAIN image that may be patched.
+    fn gp107_has_gr_main(&self, _gpu: u32, _group: u32) -> bool {
+        false
+    }
+
+    /// Program the TSG's MAIN compute preemption word. If the group is resident,
+    /// finish PFIFO preemption before writing to its image.
+    fn gp107_write_compute_preemption(
+        &mut self,
+        _gpu: u32,
+        _group: u32,
+        _quiesce: bool,
+        _mode: ComputePreemptMode,
+    ) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
 
     /// `kgrobjConstruct_IMPL` `_nv041197rm` below `chandesConstruct`, in its call order
     /// (`rmapi-channel-slice-rea-notes.md` Q1.1): `kgrobjSetComputeMmio`,
@@ -790,6 +835,7 @@ pub struct Group {
     pub runlist: u32,
     pub runlist_assigned: bool,
     pub timeslice_us: u64,
+    pub compute_preemption: ComputePreemptMode,
     pub legacy: bool,
     /// Bit v: VEID v is allocated (`pSubctxIdHeap`).
     pub subcontexts: u64,
@@ -852,10 +898,10 @@ pub struct Channel {
     /// `0xc36f010a` (`SET_WORK_SUBMIT_TOKEN_NOTIF_INDEX`; default `NOTIFY_WORK_SUBMIT_TOKEN` = 1).
     pub token_notif_index: u32,
     /// Client memory object that holds USERD (0 once that object was freed: the channel
-    /// keeps the frames, as the original's descriptor reference does), the framebuffer
-    /// offset of that allocation, and the framebuffer address of the 512 bytes.
+    /// keeps the frames, as the original's descriptor reference does). The
+    /// allocation offset is absent for slots in the driver-owned pool.
     pub userd_memory: u32,
-    pub userd_base: u64,
+    pub userd_base: Option<u64>,
     pub userd: u64,
     pub instance: Instance,
     pub gpfifo: u64,
@@ -905,6 +951,8 @@ pub struct ChannelInfo {
     pub space: u32,
     pub instance: Instance,
     pub context_bound: bool,
+    pub has_graphics_object: bool,
+    pub compute_preemption: ComputePreemptMode,
 }
 
 pub struct Table<A: RmAlloc = DefaultAlloc> {
@@ -912,9 +960,17 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     pub shares: Slab<Share, 0, A>,
     pub channels: Slab<Channel, 0, A>,
     pub objects: Slab<Object, 0, A>,
+    userd_pages: Slab<MappedUserdPage, 0, A>,
     /// OBJSYS+0x180 `currentChannelUniqueId`: pre-incremented for every channel (`cid`)
     /// and every group (`tsgUniqueId`).
     pub unique: u32,
+}
+
+#[derive(Clone, Copy)]
+struct MappedUserdPage {
+    gpu: u32,
+    block: u32,
+    owner: u64,
 }
 
 impl<A: RmAlloc> Default for Table<A> {
@@ -983,6 +1039,7 @@ pub struct ChannelRequest<'a> {
     /// Isolation id of the caller's channel ids. The original uses (domain, process id,
     /// subprocess id) of the client; here the file the client was allocated through.
     pub owner: u64,
+    pub mapping_owner: u64,
     pub params: &'a mut [u8],
     /// `server::Scope::internal`.
     pub internal: &'a dyn Fn(u32, u32) -> Option<u32>,
@@ -1012,6 +1069,7 @@ impl<A: RmAlloc> Table<A> {
             shares: Slab::new(),
             channels: Slab::new(),
             objects: Slab::new(),
+            userd_pages: Slab::new(),
             unique: 0,
         }
     }
@@ -1047,11 +1105,17 @@ impl<A: RmAlloc> Table<A> {
 
     #[inline(always)]
     pub fn channel(&self, client: u32, handle: u32) -> Option<Channel> {
+        self.channel_ref(client, handle).copied()
+    }
+    fn channel_ref(&self, client: u32, handle: u32) -> Option<&Channel> {
         self.channels
             .iter()
             .flatten()
             .find(|channel| channel.client == client && channel.handle == handle)
-            .copied()
+    }
+    pub(crate) fn has_preallocated_userd(&self, client: u32, handle: u32) -> bool {
+        self.channel_ref(client, handle)
+            .is_some_and(|channel| channel.userd_base.is_none())
     }
     fn channel_mut(&mut self, client: u32, handle: u32) -> Option<&mut Channel> {
         self.channels
@@ -1104,6 +1168,7 @@ impl<A: RmAlloc> Table<A> {
         owner: u64,
         kernel: &KernelIds,
         owner_of: &dyn Fn(u32) -> Option<u64>,
+        mapping_owner: Option<u64>,
     ) -> Option<u32> {
         let mut id = 0;
         while id < kernel.channels {
@@ -1113,6 +1178,12 @@ impl<A: RmAlloc> Table<A> {
                     channel.gpu == gpu
                         && channel.id / CHID_BLOCK == block
                         && owner_of(channel.client) != Some(owner)
+                })
+                || mapping_owner.is_some_and(|owner| {
+                    self.userd_pages
+                        .iter()
+                        .flatten()
+                        .any(|page| page.gpu == gpu && page.block == block && page.owner != owner)
                 });
             if foreign {
                 id = (block + 1) * CHID_BLOCK;
@@ -1129,6 +1200,61 @@ impl<A: RmAlloc> Table<A> {
             id += 1;
         }
         None
+    }
+
+    /// A CPU mmap covers eight USERD slots. A mapping file retains its
+    /// control file, so the whole page stays reserved to that control owner
+    /// after individual channel handles are freed.
+    fn pin_userd_page(
+        &mut self,
+        gpu: u32,
+        channel: u32,
+        owner: u64,
+    ) -> Result<Option<usize>, NvStatus> {
+        let block = channel / CHID_BLOCK;
+        if let Some(page) = self
+            .userd_pages
+            .iter()
+            .flatten()
+            .find(|page| page.gpu == gpu && page.block == block)
+        {
+            return if page.owner == owner {
+                Ok(None)
+            } else {
+                Err(status::INVALID_CLIENT)
+            };
+        }
+        self.userd_pages
+            .insert(MappedUserdPage { gpu, block, owner })
+            .map(Some)
+            .ok_or(status::INSUFFICIENT_RESOURCES)
+    }
+
+    fn cancel_userd_pin(&mut self, slot: Option<usize>) {
+        if let Some(slot) = slot {
+            self.userd_pages[slot] = None;
+        }
+    }
+
+    pub(crate) fn mapped_userd_slot(
+        &self,
+        client: u32,
+        handle: u32,
+        owner: u64,
+    ) -> Option<(u32, u32)> {
+        let channel = self.channel_ref(client, handle)?;
+        let leased = self.userd_pages.iter().flatten().any(|page| {
+            page.gpu == channel.gpu && page.block == channel.id / CHID_BLOCK && page.owner == owner
+        });
+        (channel.userd_base.is_none() && leased).then_some((channel.gpu, channel.id))
+    }
+
+    pub(crate) fn close_userd_pages(&mut self, owner: u64) {
+        for entry in self.userd_pages.iter_mut() {
+            if entry.is_some_and(|page| page.owner == owner) {
+                *entry = None;
+            }
+        }
     }
 
     /// 0xa06c `NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS` (20 bytes): hObjectError,
@@ -1202,6 +1328,7 @@ impl<A: RmAlloc> Table<A> {
             runlist,
             runlist_assigned: false,
             timeslice_us: DEFAULT_TIMESLICE_US,
+            compute_preemption: ComputePreemptMode::Wfi,
             legacy: false,
             subcontexts: 0,
             method_buffers,
@@ -1611,47 +1738,62 @@ impl<A: RmAlloc> Table<A> {
         };
         // kchannelAllocHwID.
         let kernel = engine.kernel_ids(request.gpu);
-        let Some(id) = self.allocate_channel_id(request.gpu, request.owner, &kernel, owner_of)
+        let mapping_owner = engine
+            .is_gp107(request.gpu)
+            .then_some(request.mapping_owner);
+        let Some(id) =
+            self.allocate_channel_id(request.gpu, request.owner, &kernel, owner_of, mapping_owner)
         else {
             cleanup_rm_group(self, engine);
             return status::NO_MEMORY;
         };
-        // kchannelCreateUserdMemDesc_GV100 (Volta requires client-allocated hUserdMemory;
-        // Maxwell/Pascal allocate 512-byte BAR1 USERD slots internally when hUserdMemory == 0).
         let userd_memory = word(request.params, 0x20);
         let userd_offset = quad(request.params, 0x40);
-        let (base, userd) = if userd_memory == 0 {
-            if matches!(request.class, CLASS_CHANNEL_MAXWELL | CLASS_CHANNEL_PASCAL) {
-                let slot_off = u64::from(id) * (fifo::USERD_BYTES as u64);
-                (slot_off, slot_off)
-            } else {
-                cleanup_rm_group(self, engine);
-                return status::NOT_SUPPORTED;
+        let location = (|| {
+            if userd_memory == 0 {
+                return engine
+                    .preallocated_userd(request.gpu, id)
+                    .map(|address| (None, address))
+                    .or_else(|| {
+                        (!engine.is_gp107(request.gpu)
+                            && matches!(
+                                request.class,
+                                CLASS_CHANNEL_MAXWELL | CLASS_CHANNEL_PASCAL
+                            ))
+                        .then(|| {
+                            let slot_offset = u64::from(id) * fifo::USERD_BYTES as u64;
+                            (None, slot_offset)
+                        })
+                    })
+                    .ok_or(status::NOT_SUPPORTED);
             }
-        } else {
-            let Some(memory) = resolver.memory(request.client, userd_memory) else {
-                cleanup_rm_group(self, engine);
-                return status::OBJECT_NOT_FOUND;
-            };
+            let memory = resolver
+                .memory(request.client, userd_memory)
+                .ok_or(status::OBJECT_NOT_FOUND)?;
             let Backing::Video {
                 offset: base,
                 scatter_id: 0,
                 ..
             } = memory.backing
             else {
-                cleanup_rm_group(self, engine);
-                // USERD in system memory or non-contiguous video memory is not supported.
-                return status::NOT_SUPPORTED;
+                return Err(status::NOT_SUPPORTED);
             };
-            let Some(addr) = base.checked_add(userd_offset).filter(|_| {
-                (userd_offset & !0x1ff)
-                    .checked_add(fifo::USERD_BYTES as u64)
-                    .is_some_and(|end| end <= memory.size)
-            }) else {
+            let userd = base
+                .checked_add(userd_offset)
+                .filter(|_| {
+                    (userd_offset & !0x1ff)
+                        .checked_add(fifo::USERD_BYTES as u64)
+                        .is_some_and(|end| end <= memory.size)
+                })
+                .ok_or(status::INVALID_ADDRESS)?;
+            Ok((Some(base), userd))
+        })();
+        let (userd_base, userd) = match location {
+            Ok(location) => location,
+            Err(error) => {
                 cleanup_rm_group(self, engine);
-                return status::INVALID_ADDRESS;
-            };
-            (base, addr)
+                return error;
+            }
         };
         let Ok(userd_words) = fifo::userd_words(userd & !0x1ff, Aperture::Video) else {
             cleanup_rm_group(self, engine);
@@ -1698,6 +1840,18 @@ impl<A: RmAlloc> Table<A> {
         let subcontexts = self
             .group(request.client, group_handle)
             .map_or(0, |group| group.subcontexts);
+        let pin = if userd_base.is_none() && mapping_owner.is_some() {
+            match self.pin_userd_page(request.gpu, id, request.mapping_owner) {
+                Ok(pin) => pin,
+                Err(error) => {
+                    engine.instance_free(request.gpu, id, instance);
+                    cleanup_rm_group(self, engine);
+                    return error;
+                }
+            }
+        } else {
+            None
+        };
         let built = self.build_channel(
             engine,
             resolver,
@@ -1722,6 +1876,7 @@ impl<A: RmAlloc> Table<A> {
             },
         );
         if built != status::OK {
+            self.cancel_userd_pin(pin);
             engine.instance_free(request.gpu, id, instance);
             cleanup_rm_group(self, engine);
             return built;
@@ -1743,7 +1898,7 @@ impl<A: RmAlloc> Table<A> {
             notifier,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             userd_memory,
-            userd_base: base,
+            userd_base,
             userd,
             instance,
             gpfifo,
@@ -1823,7 +1978,12 @@ impl<A: RmAlloc> Table<A> {
     ) -> NvStatus {
         let gpu = physical.gpu;
         let instance = physical.instance;
-        let base = PdbWords::new(&physical.directory, physical.space.space.fault_capable);
+        let gp107 = engine.is_gp107(gpu);
+        let base = if gp107 {
+            PdbWords::gp107(&physical.directory)
+        } else {
+            PdbWords::new(&physical.directory, physical.space.space.fault_capable)
+        };
         // `_nv019335rm` -> `_nv040832rm`.
         let result = engine.instance_begin(gpu, instance, Phase::Directory);
         if result != status::OK {
@@ -1855,7 +2015,7 @@ impl<A: RmAlloc> Table<A> {
         let mut result = image::directory_words(base, physical.space.space.limit, &mut |op| {
             apply(engine, gpu, instance, op)
         });
-        if result == status::OK {
+        if result == status::OK && !gp107 {
             result = image::subcontext_words(&space_of, &mut |op| apply(engine, gpu, instance, op));
         }
         engine.instance_end(gpu, instance, Phase::Directory);
@@ -1884,7 +2044,11 @@ impl<A: RmAlloc> Table<A> {
         }
         let mut result = engine.instance_zero(gpu, instance, 0, image::RAMFC_BYTES);
         if result == status::OK {
-            result = ramfc(&parameters, &mut |op| apply(engine, gpu, instance, op));
+            result = if gp107 {
+                image::gp107_ramfc(parameters, &mut |op| apply(engine, gpu, instance, op))
+            } else {
+                ramfc(&parameters, &mut |op| apply(engine, gpu, instance, op))
+            };
         }
         engine.instance_end(gpu, instance, Phase::Ramfc);
         if result != status::OK {
@@ -2153,6 +2317,7 @@ impl<A: RmAlloc> Table<A> {
         if result != status::OK {
             return result;
         }
+        let gp107 = engine.is_gp107(gpu);
         let mut prev_group: Option<u32> = None;
         loop {
             let next_group = self
@@ -2172,17 +2337,26 @@ impl<A: RmAlloc> Table<A> {
             };
             prev_group = Some(group.id);
             let listed = |channel: &&Channel| channel.on_runlist && channel.runlist == runlist;
-            let count = self
-                .members(group.client, group.handle)
-                .filter(listed)
-                .count();
-            let (timeout, scale) = Self::encode_timeslice(group.timeslice_us);
-            let result = engine.runlist_group(
-                gpu,
-                image::runlist_header(timeout, scale, count as u32, group.id),
-            );
-            if result != status::OK {
-                return result;
+            // On GP107, a standalone channel still has internal ownership
+            // state. NVIDIA's driver submits only the channel entry for that state.
+            if !gp107
+                || self
+                    .members(group.client, group.handle)
+                    .filter(listed)
+                    .any(|channel| channel.rm_group == 0)
+            {
+                let count = self
+                    .members(group.client, group.handle)
+                    .filter(listed)
+                    .count();
+                let (timeout, scale) = Self::encode_timeslice(group.timeslice_us);
+                let result = engine.runlist_group(
+                    gpu,
+                    image::runlist_header(timeout, scale, count as u32, group.id),
+                );
+                if result != status::OK {
+                    return result;
+                }
             }
             let mut prev_ch: Option<u32> = None;
             loop {
@@ -2341,6 +2515,83 @@ impl<A: RmAlloc> Table<A> {
             return status::OK;
         }
         self.submit_runlist(engine, group.gpu, group.runlist)
+    }
+
+    /// 0x20801210 on a Pascal compute TSG. NVIDIA's handler resolves a channel
+    /// or group in the client's GR context, then quiesces a resident group before
+    /// it changes MAIN. The graphics mode is independent of this compute path.
+    #[inline(never)]
+    pub fn set_gp107_compute_preemption(
+        &mut self,
+        engine: &mut dyn Engine,
+        gpu: u32,
+        client: u32,
+        params: &[u8],
+    ) -> NvStatus {
+        let flags = word(params, 0);
+        let handle = word(params, 4);
+        let Some(group) = self.group(client, handle).or_else(|| {
+            let channel = self.channel(client, handle)?;
+            self.group(client, channel.group)
+        }) else {
+            return status::OBJECT_NOT_FOUND;
+        };
+        if group.gpu != gpu {
+            return status::INVALID_OBJECT;
+        }
+        let compute = self.objects.iter().flatten().any(|object| {
+            object.client == client
+                && object.class == CLASS_GP107_COMPUTE
+                && self
+                    .channel_ref(client, object.channel)
+                    .is_some_and(|channel| channel.group == group.handle)
+        });
+        if !compute {
+            return status::INVALID_OBJECT;
+        }
+        if flags & 2 != 0 {
+            return status::NOT_SUPPORTED;
+        }
+        let mode = if flags & 1 == 0 {
+            group.compute_preemption
+        } else {
+            match word(params, 12) {
+                0 => ComputePreemptMode::Wfi,
+                1 => ComputePreemptMode::Cta,
+                2 => ComputePreemptMode::Cilp,
+                _ => return status::INVALID_ARGUMENT,
+            }
+        };
+        if engine.gp107_has_gr_main(gpu, group.id) {
+            let enabled = || {
+                self.members(client, group.handle)
+                    .filter(|channel| channel.enabled)
+            };
+            let mut disabled = 0;
+            let mut result = status::OK;
+            if group.in_use {
+                for channel in enabled() {
+                    result = engine.disable(gpu, channel.id);
+                    if result != status::OK {
+                        break;
+                    }
+                    disabled += 1;
+                }
+            }
+            if result == status::OK {
+                result = engine.gp107_write_compute_preemption(gpu, group.id, group.in_use, mode);
+            }
+            for channel in enabled().take(disabled) {
+                engine.enable(gpu, channel.id);
+            }
+            if result != status::OK {
+                return result;
+            }
+        }
+        if let Some(group) = self.group_mut(client, group.handle) {
+            group.compute_preemption = mode;
+        }
+        status::OK
     }
 
     /// 0xa06c0105 `NVA06C_CTRL_CMD_PREEMPT` (8 bytes: bWait, bManualTimeout, timeoutUs).
@@ -2903,7 +3154,7 @@ impl<A: RmAlloc> Table<A> {
     fn stop_channel(&mut self, engine: &mut dyn Engine, index: usize) {
         // Only scalars are taken out: a copy of the whole record made this frame larger
         // than the kernel build allows.
-        let Some((gpu, id, client, group_handle, runlist, on_runlist, flag_3b0)) =
+        let Some((gpu, id, client, group_handle, runlist, on_runlist, flag_3b0, direct)) =
             self.channels[index].as_ref().map(|channel| {
                 (
                     channel.gpu,
@@ -2913,12 +3164,17 @@ impl<A: RmAlloc> Table<A> {
                     channel.runlist,
                     channel.on_runlist,
                     channel.flag_3b0,
+                    channel.rm_group != 0,
                 )
             })
         else {
             return;
         };
-        let group_id = self.group(client, group_handle).map(|group| group.id);
+        let group_id = if direct && engine.is_gp107(gpu) {
+            None
+        } else {
+            self.group(client, group_handle).map(|group| group.id)
+        };
         // The members are read from the table at each visit: a local copy of the list
         // needs a zeroed buffer, which the kernel build cannot have on the stack. Nothing
         // below changes another member's record, and this channel's own enabled bit is
@@ -3133,7 +3389,7 @@ impl<A: RmAlloc> Table<A> {
     /// Whether a channel still holds the frames of a freed memory object at `base`.
     pub fn userd_orphan(&self, gpu: u32, base: u64) -> bool {
         self.channels.iter().flatten().any(|channel| {
-            channel.gpu == gpu && channel.userd_memory == 0 && channel.userd_base == base
+            channel.gpu == gpu && channel.userd_memory == 0 && channel.userd_base == Some(base)
         })
     }
 
@@ -3165,6 +3421,12 @@ impl<A: RmAlloc> Table<A> {
             space: channel.space,
             instance: channel.instance,
             context_bound: channel.context_bound,
+            compute_preemption: group.compute_preemption,
+            has_graphics_object: self.objects.iter().flatten().any(|object| {
+                object.client == client
+                    && object.channel == channel.handle
+                    && object.engine == ENGINE_GR0
+            }),
         })
     }
 }
@@ -3418,6 +3680,7 @@ mod unit_tests {
                 runlist: 0,
                 runlist_assigned: true,
                 timeslice_us: DEFAULT_TIMESLICE_US,
+                compute_preemption: ComputePreemptMode::Wfi,
                 legacy: false,
                 subcontexts: 0,
                 method_buffers: [0x2000, 0x3000],
@@ -3447,7 +3710,7 @@ mod unit_tests {
                     aperture: Aperture::Video,
                 },
                 userd_memory: 0,
-                userd_base: 0,
+                userd_base: None,
                 userd: 0,
                 gpfifo: 0,
                 entries: 16,

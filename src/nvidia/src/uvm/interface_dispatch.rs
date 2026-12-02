@@ -2301,6 +2301,37 @@ mod tests {
     use crate::gpu::multi_gpu::{arch_nvlink_uvm_type, nvlink_line_rate_mbps};
 
     #[test]
+    fn gp107_gpu_info_reports_its_pascal_classes() {
+        let uuid = [0x17; 16];
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let descriptor = UvmGpuDescriptor {
+            family: ArchFamily::Pascal,
+            gpu_arch: 0x130,
+            gpu_implementation: 7,
+            ..UvmGpuDescriptor::tesla_v100_32gb(uuid)
+        };
+        reg.add_probed_gpu(descriptor).unwrap();
+        let info = reg
+            .get_gpu_info(
+                &uuid,
+                UvmGpuClientInfo {
+                    h_client: 0,
+                    h_smc_part_ref: 0,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            (
+                info.host_class,
+                info.ce_class,
+                info.compute_class,
+                info.access_cntr_buffer_count
+            ),
+            (0xc06f, 0xc1b5, 0xc1c0, 0),
+        );
+    }
+
+    #[test]
     fn uvm_interface_lifecycle_and_gv100_queries() {
         let mut reg = UvmInterfaceRegistry::new(false, false);
         let uuid0 = [0x11u8; 16];
@@ -2886,7 +2917,9 @@ mod tests {
 
         // Two hardware channels on the same (gpu_id=1, runlist=2): excluding ch1 omits only ch1
         // while keeping ch1 registered until explicit channel_destroy.
-        let (vas, _) = reg.address_space_create(dev1a, 0, 1u64 << 49, false).unwrap();
+        let (vas, _) = reg
+            .address_space_create(dev1a, 0, 1u64 << 49, false)
+            .unwrap();
         let tsg = reg
             .tsg_allocate(
                 vas,
@@ -2903,8 +2936,12 @@ mod tests {
         };
         let ch1 = reg.channel_allocate(tsg, ch_params).unwrap();
         let ch2 = reg.channel_allocate(tsg, ch_params).unwrap();
-        let chid1 = reg.channel_set_hw(ch1, 1, 2, 3, 0x10_0000, 0x20_0000).unwrap();
-        let chid2 = reg.channel_set_hw(ch2, 1, 2, 3, 0x30_0000, 0x40_0000).unwrap();
+        let chid1 = reg
+            .channel_set_hw(ch1, 1, 2, 3, 0x10_0000, 0x20_0000)
+            .unwrap();
+        let chid2 = reg
+            .channel_set_hw(ch2, 1, 2, 3, 0x30_0000, 0x40_0000)
+            .unwrap();
 
         let mut scratch = [(0u16, 0u16, 0u64, 0u64); 8];
         let n_all = reg.collect_runlist_channels(1, 2, &mut scratch);
@@ -2924,8 +2961,14 @@ mod tests {
         assert_eq!(reg.take_p2p_object_for_device(dev1a), Some((dev1a, dev1b)));
         assert_eq!(reg.take_p2p_object_for_device(dev1a), Some((dev1a, dev1b)));
         assert_eq!(reg.take_p2p_object_for_device(dev1a), None);
-        assert_eq!(reg.p2p_object_destroy(sess1, p1), NV_ERR_INVALID_OBJECT_HANDLE);
-        assert_eq!(reg.p2p_object_destroy(sess1, p2), NV_ERR_INVALID_OBJECT_HANDLE);
+        assert_eq!(
+            reg.p2p_object_destroy(sess1, p1),
+            NV_ERR_INVALID_OBJECT_HANDLE
+        );
+        assert_eq!(
+            reg.p2p_object_destroy(sess1, p2),
+            NV_ERR_INVALID_OBJECT_HANDLE
+        );
         assert_eq!(reg.p2p_object_devices(sess2, p_other), Some((dev2a, dev2b)));
 
         // Draining sess2 removes p_other once.
