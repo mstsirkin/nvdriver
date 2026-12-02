@@ -37,6 +37,8 @@ extern "C" {
     fn nv_rs_gp107_context_probe() -> bool;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_gp107_pmu_firmware_probe() -> bool;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_gp107_pmu_init_probe() -> bool;
     fn nv_rs_bringup_level() -> u32;
     fn nv_rs_bringup_bar1() -> bool;
     fn nv_rs_runtime_engines() -> bool;
@@ -1677,6 +1679,10 @@ fn boot_maxwell_pascal_pre_gsp(
         } else {
             None
         };
+        let pmu_init = unsafe { nv_rs_gp107_pmu_init_probe() };
+        if pmu_init && pmu_probe.is_none() {
+            return Err(-22);
+        }
         drop(guard);
         let shadow = fb_bytes.checked_sub(0x0800_0000).ok_or(-19)?;
         let firmware = unsafe { crate::gp107_firmware::prepare(pci, shadow, debug, pmu_probe)? };
@@ -1704,6 +1710,7 @@ fn boot_maxwell_pascal_pre_gsp(
                 fb_bytes,
                 graphics.as_ref(),
                 probe_context,
+                pmu_init,
             )?;
             unsafe { nv_rs_bringup_note(pci, 0x4c47_0035, 1) };
             return Err(-95);
