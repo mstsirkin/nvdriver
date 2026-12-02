@@ -3315,6 +3315,7 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
             cache_instance: Some(0),
             watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
             va_mode: 0,
+            cuda_limit_refs: 0,
             va_plain: false,
         })
         .unwrap();
@@ -3329,6 +3330,7 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
             cache_instance: Some(1),
             watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
             va_mode: 0,
+            cuda_limit_refs: 0,
             va_plain: false,
         })
         .unwrap();
