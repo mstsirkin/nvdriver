@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""Capture and compare GP107 CUDA control requests on an already bound GPU."""
+
+import argparse
+import json
+from pathlib import Path
+import shlex
+import subprocess
+import tempfile
+
+
+CONTROLS = {
+    "clock": (0x2080200A, 8, 2),
+    "debugger": (0x83DE0309, 4, 1),
+    "preemption": (0x20801210, 32, 1),
+}
+
+TRACE = r"""
+tracepoint:syscalls:sys_enter_ioctl
+/comm == COMM && args->cmd == 0xc020462a/
+{
+    $top = args->arg;
+    $method = *(uint32 *)uptr($top + 8);
+    $size = *(uint32 *)uptr($top + 24);
+    if (($method == 0x2080200a && $size == 8) ||
+        ($method == 0x83de0309 && $size == 4) ||
+        ($method == 0x20801210 && $size == 32)) {
+        @requests[tid] = $top;
+        $params = *(uint64 *)uptr($top + 16);
+        printf("gp107-control request %u 0x%x %rx\n", tid, $method, buf(uptr($params), $size));
+    }
+}
+
+tracepoint:syscalls:sys_exit_ioctl
+/@requests[tid]/
+{
+    $top = @requests[tid];
+    $method = *(uint32 *)uptr($top + 8);
+    $size = *(uint32 *)uptr($top + 24);
+    $params = *(uint64 *)uptr($top + 16);
+    printf("gp107-control reply %u 0x%x %d 0x%x %rx\n", tid, $method, args->ret,
+           *(uint32 *)uptr($top + 28), buf(uptr($params), $size));
+    delete(@requests[tid]);
+}
+
+tracepoint:syscalls:sys_enter_ioctl
+/comm == COMM && args->cmd == 0xc030462b && *(uint32 *)uptr(args->arg + 12) == 0x83de/
+{
+    $top = args->arg;
+    $params = *(uint64 *)uptr($top + 16);
+    printf("gp107 debugger allocation client=0x%x parent=0x%x handle=0x%x params=%rx\n",
+           *(uint32 *)uptr($top), *(uint32 *)uptr($top + 4),
+           *(uint32 *)uptr($top + 8), buf(uptr($params), 12));
+}
+"""
+
+
+def parse_capture(output):
+    pending = {}
+    records = {}
+    for line in output.splitlines():
+        if not line.startswith("gp107-control "):
+            continue
+        _, direction, thread, method, payload = line.split(maxsplit=4)
+        method = int(method, 16)
+        if direction == "request":
+            if thread in pending:
+                raise ValueError(f"overlapping calls on thread {thread}")
+            pending[thread] = (method, decode(payload))
+        else:
+            result, status, reply = payload.split(maxsplit=2)
+            call = pending.pop(thread, None)
+            if call is None or call[0] != method:
+                raise ValueError(f"mismatched reply for ioctl {method:#x}")
+            records.setdefault(f"{method:#x}", []).append(
+                {
+                    "request": call[1],
+                    "reply": decode(reply),
+                    "result": int(result),
+                    "status": int(status, 16),
+                }
+            )
+    if pending:
+        raise ValueError("capture stopped with pending requests")
+    return records
+
+
+def decode(payload):
+    # bpftrace's %rx formats each byte with a backslash-x prefix.
+    return bytes.fromhex(payload.replace(r"\x", "").replace(" ", "")).hex()
+
+
+def capture(args):
+    command = args.command
+    if command and command[0] == "--":
+        command = command[1:]
+    if not command:
+        raise ValueError("a CUDA workload is required after --")
+    with tempfile.NamedTemporaryFile(mode="w") as program:
+        program.write(TRACE.replace("COMM", json.dumps(args.comm)))
+        program.flush()
+        try:
+            run = subprocess.run(
+                ["bpftrace", "-c", shlex.join(command), program.name],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=45,
+            )
+        except subprocess.TimeoutExpired as error:
+            args.log.write_bytes(error.output or b"")
+            raise ValueError(f"CUDA trace timed out, see {args.log}") from error
+    args.log.write_text(run.stdout)
+    if run.returncode or args.success not in run.stdout.splitlines():
+        raise ValueError(f"CUDA trace failed, see {args.log}")
+    args.output.write_text(json.dumps(parse_capture(run.stdout), indent=2) + "\n")
+
+
+def compare(args):
+    stock = json.loads(args.stock.read_text())
+    candidate = json.loads(args.candidate.read_text())
+    for name in args.control or CONTROLS:
+        method, size, count = CONTROLS[name]
+        expected = stock.get(f"{method:#x}", [])
+        actual = candidate.get(f"{method:#x}", [])
+        if len(expected) != count or any(row["result"] or row["status"] for row in expected):
+            raise ValueError(f"stock driver failed the {name} baseline")
+        for row in expected + actual:
+            if len(row["request"]) != size * 2 or len(row["reply"]) != size * 2:
+                raise ValueError(f"incomplete bytes for {name}")
+        if actual != expected:
+            raise ValueError(f"{name} differs from stock: expected {expected!r}, got {actual!r}")
+        print(f"PASS {name} ({count} calls)")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(required=True)
+    trace = commands.add_parser("capture")
+    trace.add_argument("--comm", default="cuda-smoke")
+    trace.add_argument("--success", default="GPU returned 42 (expected 42)")
+    trace.add_argument("--log", type=Path, required=True)
+    trace.add_argument("output", type=Path)
+    trace.add_argument("command", nargs=argparse.REMAINDER)
+    trace.set_defaults(run=capture)
+    diff = commands.add_parser("compare")
+    diff.add_argument("stock", type=Path)
+    diff.add_argument("candidate", type=Path)
+    diff.add_argument("--control", choices=CONTROLS, action="append")
+    diff.set_defaults(run=compare)
+    args = parser.parse_args()
+    try:
+        args.run(args)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+        parser.exit(1, f"{error}\n")
+
+
+if __name__ == "__main__":
+    main()
