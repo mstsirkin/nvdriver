@@ -16,6 +16,7 @@ int nv_rs_gpu_first_open(const struct nv_rs_gpu_key *, bool runtime_worker);
 bool nv_rs_hardware_inventory(void);
 bool nv_rs_gp107_context_probe(void);
 bool nv_rs_gp107_pmu_firmware_probe(void);
+bool nv_rs_gp107_pmu_init_probe(void);
 u32 nv_rs_bringup_level(void);
 bool nv_rs_bringup_bar1(void);
 void nv_rs_bringup_note(struct nv_rs_pci *pci, u32 code, u32 value);

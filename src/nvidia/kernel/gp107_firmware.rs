@@ -4,6 +4,7 @@ use nv_rs_core::dma::{Backend, Backing, DeviceMapping};
 use nv_rs_core::gpu::{
     acr_inputs::{FLUSH_ADDRESS_REGISTER, FLUSH_ADDRESS_SHIFT, FLUSH_BYTES},
     gp107_acr::{self, AcrFirmware},
+    gp107_pmu_init::Framebuffer,
     gp107_sec2::{self, GP107_SEC2 as SEC2},
     firmware_pack::Pack,
     firmware_unpack::{Limits, Role},
@@ -13,6 +14,9 @@ use nv_rs_core::gpu::{
 use crate::firmware::Firmware;
 use crate::firmware_pack::{self, LoadedPack};
 use crate::{dma::LinuxDma, firmware_pack::FirmwareBytes, gp107_gr::{NonContextInit, BUNDLE_BYTES, PAGEPOOL_BYTES, GOLDEN_BUFFER_BYTES}, gpu::{GpuLease, LockedGpuRegisters}};
+
+#[path = "gp107_pmu_probe.rs"]
+mod pmu_probe;
 
 const WPR_ALIGNMENT: u64 = 0x40000;
 const GRAPHICS_REGION_BYTES: u32 = WPR_ALIGNMENT as u32;
@@ -1485,8 +1489,9 @@ impl PreparedFirmware {
     #[inline(never)]
     pub(crate) fn verify_acr_cycle(
         &self, lease: &GpuLease, shadow: u64, fb_bytes: u64, graphics: Option<&NonContextInit>, probe_context: bool,
+        pmu_init: bool,
     ) -> Result<(), i32> {
-        self.with_acr_cycle(lease, shadow, fb_bytes, graphics, probe_context, |_| Ok(()))
+        self.with_acr_cycle(lease, shadow, fb_bytes, graphics, probe_context, pmu_init, |_| Ok(()))
     }
 
     #[inline(never)]
@@ -1494,7 +1499,7 @@ impl PreparedFirmware {
         &self, lease: &GpuLease, shadow: u64, fb_bytes: u64, graphics: &NonContextInit,
         run: impl FnOnce(&Gp107RuntimeResources) -> Result<(), i32>,
     ) -> Result<(), i32> {
-        self.with_acr_cycle(lease, shadow, fb_bytes, Some(graphics), true, |cycle| {
+        self.with_acr_cycle(lease, shadow, fb_bytes, Some(graphics), true, false, |cycle| {
             let channel = cycle.state.channel.as_ref().ok_or(-5)?;
             if cycle.state.context_bytes == 0 {
                 return Err(-5);
@@ -1519,7 +1524,7 @@ impl PreparedFirmware {
     #[inline(never)]
     fn with_acr_cycle(
         &self, lease: &GpuLease, shadow: u64, fb_bytes: u64,
-        graphics: Option<&NonContextInit>, probe_context: bool,
+        graphics: Option<&NonContextInit>, probe_context: bool, pmu_init: bool,
         operation: impl FnOnce(&mut ActiveAcrCycle<'_>) -> Result<(), i32>,
     ) -> Result<(), i32> {
         let mut guard = unsafe { lease.lock_register_io()? };
@@ -1528,17 +1533,17 @@ impl PreparedFirmware {
         let code = protected.checked_add(region).ok_or(-22)?;
         let instance = code.checked_add(0x10000).ok_or(-22)?;
         let firmware_end = instance.checked_add(INSTANCE_BYTES as u64).ok_or(-22)?;
-        let scratch = if probe_context && graphics.is_some() {
-            Some(firmware_end)
-        } else {
-            None
-        };
-        let end = if let Some(context_instance) = scratch {
-            context_instance.checked_add(SCRATCH_BYTES as u64)
-                .ok_or(-22)?
+        let end = if pmu_init {
+            if graphics.is_some() || self.shadow.size != PMU_REGION_BYTES as usize {
+                return Err(-22);
+            }
+            Framebuffer::place(firmware_end, fb_bytes).map_err(|_| -28)?.end
+        } else if probe_context && graphics.is_some() {
+            firmware_end.checked_add(SCRATCH_BYTES as u64).ok_or(-22)?
         } else {
             firmware_end
         };
+        let scratch = (probe_context && graphics.is_some()).then_some(firmware_end);
         if shadow & (WPR_ALIGNMENT - 1) != 0 || end > fb_bytes {
             return Err(-22);
         }
@@ -1598,6 +1603,9 @@ impl PreparedFirmware {
             let restore = cycle.restore(&mut aperture);
             return aperture.close().and(restore).and(Err(error));
         }
+        if pmu_init {
+            return cycle.verify_pmu(aperture, firmware_end, end);
+        }
         if let Err(error) = aperture.close() {
             return cycle.stop(&mut guard).and(Err(error));
         }
@@ -1624,6 +1632,34 @@ struct ActiveAcrCycle<'firmware> {
 }
 
 impl ActiveAcrCycle<'_> {
+    #[inline(never)]
+    fn verify_pmu(&mut self, mut aperture: Aperture<'_>, start: u64, end: u64) -> Result<(), i32> {
+        let pci = aperture.guard.pci_token();
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_00cb, 1) };
+        let result = Framebuffer::place(start, end)
+            .map_err(|_| pmu_probe::ProbeError::Init(-28))
+            .and_then(|framebuffer| pmu_probe::verify(&mut aperture, framebuffer));
+        match result {
+            Ok(()) => {
+                let restored = self.restore(&mut aperture);
+                aperture.close().and(restored)
+            }
+            Err(pmu_probe::ProbeError::Init(error)) => {
+                unsafe { nv_rs_bringup_note(pci, 0x4c47_00c9, error as u32) };
+                let restored = self.restore(&mut aperture);
+                aperture.close().and(restored)?;
+                unsafe { nv_rs_bringup_note(pci, 0x4c47_00ca, 1) };
+                Err(error)
+            }
+            Err(pmu_probe::ProbeError::Stop(error)) => {
+                // Keep the GPU mappings and framebuffer contents in place
+                // until the Falcon is confirmed to have stopped DMA.
+                unsafe { nv_rs_bringup_note(pci, 0x4c47_00c8, error as u32) };
+                aperture.close().and(Err(error))
+            }
+        }
+    }
+
     #[inline(never)]
     fn stop(&mut self, guard: &mut LockedGpuRegisters) -> Result<(), i32> {
         let mut aperture = Aperture::open(guard)?;

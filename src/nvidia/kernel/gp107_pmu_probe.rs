@@ -1,0 +1,387 @@
+//! One-shot GP107 Falcon INIT on the authenticated PMU image.
+//!
+//! The caller owns the saved framebuffer range, the exclusive register lease,
+//! and the ACR rollback. This probe only services the initial firmware message.
+
+use core::sync::atomic::{fence, Ordering};
+use nv_rs_abi::NvStatus;
+use nv_rs_core::gpu::{gp107_pmu_init, gr_level, pmu_fbq, pmu_irq_service, pmu_level, pmu_ls_start};
+use nv_rs_core::gpu::gp107_pmu_init::Framebuffer;
+
+use super::{instance_image, reset_falcon, write_image, Aperture, ImageBuffer, PAGE, PMU,
+    nv_rs_bringup_note, nv_rs_os_schedule_tick};
+use crate::clock::LinuxClock;
+
+const DEADLINE_NS: u64 = 2_000_000_000;
+const INVALID_STATE: NvStatus = NvStatus(0x40);
+const IO_ERROR: NvStatus = NvStatus(0xffff);
+const BOOT_VECTOR: u32 = 0x5e00;
+const OS_WORD: u32 = 0x0249_8436;
+const BUILD_MAGIC_OFFSET: u64 = 0x1_0610;
+const NOTE_INIT: u32 = 0x4c47_00d0;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ProbeError {
+    Init(i32),
+    Stop(i32),
+}
+
+fn errno(status: NvStatus) -> i32 {
+    match status {
+        pmu_ls_start::TIMEOUT => -110,
+        NvStatus::NOT_SUPPORTED => -95,
+        NvStatus::INVALID_ARGUMENT => -22,
+        NvStatus::INSUFFICIENT_RESOURCES => -12,
+        _ => -5,
+    }
+}
+
+pub(super) fn verify(
+    aperture: &mut Aperture<'_>,
+    framebuffer: Framebuffer,
+) -> Result<(), ProbeError> {
+    if Framebuffer::place(framebuffer.instance, framebuffer.end) != Ok(framebuffer) {
+        return Err(ProbeError::Init(-22));
+    }
+
+    let mut tables = ImageBuffer::allocate(gp107_pmu_init::INSTANCE_BYTES as usize)
+        .map_err(ProbeError::Init)?;
+    instance_image(
+        framebuffer.instance,
+        framebuffer.surface,
+        gp107_pmu_init::SURFACE_VA,
+        gp107_pmu_init::SURFACE_BYTES as usize,
+        0,
+        tables.bytes_mut(),
+    )
+    .map_err(ProbeError::Init)?;
+
+    // Remove any previous framebuffer contents, including the INIT slot, before
+    // a Falcon can use this instance. The caller already saved these pages.
+    for address in (framebuffer.instance..framebuffer.end).step_by(4) {
+        aperture.write(address, 0).map_err(ProbeError::Init)?;
+    }
+    let mut io = ProbeIo { aperture, framebuffer, tables, clock: LinuxClock };
+    let inputs = pmu_ls_start::Inputs {
+        instance_address: framebuffer.instance,
+        surface_address: framebuffer.surface,
+        surface_bytes: gp107_pmu_init::SURFACE_BYTES,
+        buffer: false,
+        boot_vector: BOOT_VECTOR,
+        os_version: OS_WORD,
+        gpu_90c: false,
+        gpu_916: false,
+        gpu_6d59: false,
+        argument_cb0: 0,
+        // GP107's PMU+2f8 returns immediately and the GCX child with
+        // GPU+998 clear has no access. The GV100 prefix reads scratch here.
+        gcx: false,
+        lpwr_gating: false,
+        second_surface: false,
+    };
+    let result = gp107_pmu_init::verify(
+        &mut io, &inputs, || unsafe { nv_rs_os_schedule_tick() }, ProbeIo::stop,
+    );
+    match &result {
+        Ok(receipt) => {
+            io.note(0x4c47_00d1, u32::from(receipt.falcon_value));
+            for (index, word) in receipt.arguments.chunks_exact(4).enumerate() {
+                io.note(0x4c47_00e0 + index as u32, super::get_word(word));
+            }
+            for (index, word) in receipt.build.iter().flat_map(|field| field.chunks_exact(4)).enumerate() {
+                io.note(0x4c47_00f0 + index as u32, super::get_word(word));
+            }
+            io.note(NOTE_INIT, 1);
+            Ok(())
+        }
+        Err(gp107_pmu_init::Error::Init(status)) => {
+            io.note(0x4c47_00d2, status.0);
+            Err(ProbeError::Init(errno(*status)))
+        }
+        Err(gp107_pmu_init::Error::Stop { status, init_error }) => {
+            io.note(0x4c47_00d3, status.0);
+            if let Some(status) = init_error {
+                io.note(0x4c47_00d2, status.0);
+            }
+            Err(ProbeError::Stop(errno(*status)))
+        }
+    }
+}
+
+struct ProbeIo<'a, 'b> {
+    aperture: &'a mut Aperture<'b>,
+    framebuffer: Framebuffer,
+    tables: ImageBuffer,
+    clock: LinuxClock,
+}
+
+impl ProbeIo<'_, '_> {
+    fn note(&self, stage: u32, value: u32) {
+        unsafe { nv_rs_bringup_note(self.aperture.guard.pci_token(), stage, value) }
+    }
+
+    fn register(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        self.aperture.guard.read(offset).map_err(|_| IO_ERROR)
+    }
+
+    fn write_register(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        self.aperture.guard.write(offset, value).map_err(|_| IO_ERROR)
+    }
+
+    fn now(&mut self) -> Result<u64, NvStatus> {
+        Ok(self.clock.monotonic_ns())
+    }
+
+    fn timeout(&mut self, started: u64) -> Result<NvStatus, NvStatus> {
+        if self.clock.monotonic_ns().wrapping_sub(started) >= DEADLINE_NS {
+            Ok(pmu_ls_start::TIMEOUT)
+        } else {
+            Ok(NvStatus::OK)
+        }
+    }
+
+    fn stop(&mut self) -> Result<(), NvStatus> {
+        // Keep the sampled status diagnostic even if INIT failed. None of the
+        // sampled words can by itself count as the firmware INIT receipt.
+        for (stage, offset) in [
+            (0x4c47_00d4, pmu_ls_start::CPUCTL),
+            (0x4c47_00d5, pmu_ls_start::IDLESTATE),
+            (0x4c47_00d6, pmu_irq_service::IRQSTAT),
+            (0x4c47_00d7, pmu_fbq::MSGQ_HEAD),
+            (0x4c47_00d8, pmu_fbq::MSGQ_TAIL),
+        ] {
+            if let Ok(value) = self.register(offset) {
+                self.note(stage, value);
+            }
+        }
+
+        // The diagnostic owns the Falcon. Mask host delivery and reset while
+        // every address the Falcon could reach remains reserved.
+        let masked = self.write_register(pmu_ls_start::IRQMCLR, pmu_ls_start::IRQMCLR_ALL);
+        let reset = reset_falcon(self.aperture.guard, PMU).map_err(|error| {
+            if error == -110 { pmu_ls_start::TIMEOUT } else { IO_ERROR }
+        });
+        masked.and(reset)?;
+        self.write_register(pmu_ls_start::IRQMCLR, pmu_ls_start::IRQMCLR_ALL)?;
+        if self.register(pmu_irq_service::IRQMASK)? & pmu_ls_start::IRQMCLR_ALL != 0
+            || self.register(pmu_ls_start::IDLESTATE)? & 0xffff != 0
+        {
+            return Err(INVALID_STATE);
+        }
+        Ok(())
+    }
+
+    fn flush_instance(&mut self) -> Result<(), NvStatus> {
+        // The pages are CPU-written through PRAMIN. A subsequent PCI read
+        // drains those posted writes before the Falcon instance is bound.
+        fence(Ordering::SeqCst);
+        self.aperture.read(self.framebuffer.instance + 0x200)
+            .map_err(|_| IO_ERROR)?;
+        Ok(())
+    }
+}
+
+impl nv_rs_core::gpu::registers::RegisterIo for ProbeIo<'_, '_> {
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        self.register(offset)
+    }
+
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        self.write_register(offset, value)
+    }
+}
+
+impl gr_level::FuseDiagnostics for ProbeIo<'_, '_> {
+    fn jtag_asserted(&mut self) -> Result<(), NvStatus> {
+        self.note(0x4c47_00d9, 1);
+        Ok(())
+    }
+}
+
+impl pmu_ls_start::Io for ProbeIo<'_, '_> {
+    type Timeout = u64;
+
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        self.register(offset)
+    }
+
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        self.write_register(offset, value)
+    }
+
+    fn timeout_start(&mut self) -> Result<Self::Timeout, NvStatus> {
+        self.now()
+    }
+
+    fn timeout_check(&mut self, started: &mut u64, _line: u32) -> Result<NvStatus, NvStatus> {
+        self.timeout(*started)
+    }
+
+    fn gpu_section(&mut self, _begin: bool) -> Result<(), NvStatus> {
+        // The caller holds the register lease throughout the probe.
+        Ok(())
+    }
+
+    fn feature_state(&mut self, feature: u32, engine: u32) -> Result<u32, NvStatus> {
+        if engine != pmu_ls_start::PMU_ENGINE {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        // Keep the clock-gating tables in their off profiles during this
+        // temporary Falcon startup. No RM policy objects are live.
+        if matches!(feature, pmu_ls_start::FEATURE_FIRST | pmu_ls_start::FEATURE_SECOND) {
+            Ok(1)
+        } else {
+            Err(NvStatus::NOT_SUPPORTED)
+        }
+    }
+
+    fn record_feature(&mut self, feature: u32, engine: u32, enabled: bool) -> Result<(), NvStatus> {
+        if engine == pmu_ls_start::PMU_ENGINE && feature == pmu_ls_start::FEATURE_SECOND && !enabled {
+            Ok(())
+        } else {
+            Err(NvStatus::NOT_SUPPORTED)
+        }
+    }
+
+    fn vbios_slot_238(&mut self, _argument: u32) -> Result<u32, NvStatus> {
+        Err(NvStatus::NOT_SUPPORTED)
+    }
+
+    fn gcx_slot_30(&mut self) -> Result<NvStatus, NvStatus> {
+        Err(NvStatus::NOT_SUPPORTED)
+    }
+
+    fn page_size(&mut self, memory: pmu_ls_start::Memory) -> Result<NvStatus, NvStatus> {
+        Ok(if memory == pmu_ls_start::Memory::Surface {
+            NvStatus::OK
+        } else {
+            NvStatus::NOT_SUPPORTED
+        })
+    }
+
+    fn address_space_map(
+        &mut self,
+        memory: pmu_ls_start::Memory,
+    ) -> Result<Result<u64, NvStatus>, NvStatus> {
+        if memory != pmu_ls_start::Memory::Surface {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        write_image(
+            self.aperture,
+            self.framebuffer.instance + PAGE,
+            &self.tables.bytes()[PAGE as usize..(2 * PAGE) as usize],
+        )
+        .map_err(|_| IO_ERROR)?;
+        Ok(Ok(gp107_pmu_init::SURFACE_VA))
+    }
+
+    fn instance_block_init(&mut self) -> Result<NvStatus, NvStatus> {
+        write_image(
+            self.aperture, self.framebuffer.instance, &self.tables.bytes()[..PAGE as usize],
+        )
+        .map_err(|_| IO_ERROR)?;
+        Ok(NvStatus::OK)
+    }
+
+    fn bus_flush(&mut self) -> Result<(), NvStatus> {
+        self.flush_instance()
+    }
+
+    fn surface_store_address(&mut self, address: u64) -> Result<bool, NvStatus> {
+        if address != self.framebuffer.surface {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        write_image(
+            self.aperture, self.framebuffer.instance + 2 * PAGE,
+            &self.tables.bytes()[(2 * PAGE) as usize..],
+        )
+        .map_err(|_| IO_ERROR)?;
+        write_image(
+            self.aperture, address + pmu_ls_start::SURFACE_ADDRESS_OFFSET, &address.to_le_bytes(),
+        )
+        .map_err(|_| IO_ERROR)?;
+        self.flush_instance()?;
+        Ok(true)
+    }
+
+    fn clock_frequency_khz(&mut self) -> Result<Result<u32, NvStatus>, NvStatus> {
+        pmu_level::clock_domain_13_khz(self, false, false)
+    }
+
+    fn fuse_slot_150(&mut self) -> Result<(NvStatus, bool), NvStatus> {
+        pmu_level::fuse_slot_150(self, false, false, true)
+    }
+
+    fn state_dump(&mut self) -> Result<(), NvStatus> {
+        self.note(0x4c47_00da, 1);
+        Ok(())
+    }
+}
+
+impl pmu_fbq::Io for ProbeIo<'_, '_> {
+    type Timeout = u64;
+
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        self.register(offset)
+    }
+
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        self.write_register(offset, value)
+    }
+
+    fn surface_read(&mut self, offset: u32, out: &mut [u8]) -> Result<(), NvStatus> {
+        if offset % 4 != 0 || out.len() % 4 != 0
+            || u64::from(offset) + out.len() as u64 > u64::from(gp107_pmu_init::SURFACE_BYTES)
+        {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        super::read_snapshot(self.aperture, self.framebuffer.surface + u64::from(offset), out)
+            .map_err(|_| IO_ERROR)
+    }
+
+    fn surface_write(&mut self, _offset: u32, _bytes: &[u8]) -> Result<(), NvStatus> {
+        Err(NvStatus::NOT_SUPPORTED)
+    }
+
+    fn bus_flush(&mut self) -> Result<(), NvStatus> {
+        Err(NvStatus::NOT_SUPPORTED)
+    }
+
+    fn timeout_start(&mut self) -> Result<Self::Timeout, NvStatus> {
+        self.now()
+    }
+
+    fn timeout_check(&mut self, started: &mut u64, _line: u32) -> Result<NvStatus, NvStatus> {
+        self.timeout(*started)
+    }
+
+    fn interrupt_pass(&mut self) -> Result<bool, NvStatus> {
+        // Poll the real Falcon interrupt under the exclusive diagnostic lease.
+        // pmu_irq_service tests the local destination and mask before consuming it.
+        Ok(self.register(pmu_irq_service::IRQSTAT)? & (pmu_irq_service::BIT_MESSAGE
+            | pmu_irq_service::BIT_HALT | pmu_irq_service::BIT_EXTERNAL_ERROR) != 0)
+    }
+
+    fn init_done(&mut self) -> Result<(), NvStatus> {
+        let magic = self.aperture.read(self.framebuffer.surface + BUILD_MAGIC_OFFSET)
+            .map_err(|_| IO_ERROR)?;
+        self.note(0x4c47_00db, magic);
+        Ok(())
+    }
+
+    fn gpu_section(&mut self, _begin: bool) -> Result<(), NvStatus> {
+        Ok(())
+    }
+
+    fn falcon_lookup(&mut self, _falcon: u32) -> Result<Option<bool>, NvStatus> {
+        Err(NvStatus::NOT_SUPPORTED)
+    }
+
+    fn state_dump(&mut self, _kind: u32) -> Result<(), NvStatus> {
+        Err(IO_ERROR)
+    }
+
+    fn halted(&mut self) -> Result<(), NvStatus> {
+        Err(INVALID_STATE)
+    }
+}
