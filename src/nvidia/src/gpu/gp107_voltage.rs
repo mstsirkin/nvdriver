@@ -25,7 +25,7 @@ fn invalid() -> NvStatus {
     NvStatus::INVALID_ARGUMENT
 }
 
-fn token_v2(rom: &[u8], bit: u32, id: rom_bit::BitTokenId) -> Result<&[u8], NvStatus> {
+pub(super) fn token_v2(rom: &[u8], bit: u32, id: rom_bit::BitTokenId) -> Result<&[u8], NvStatus> {
     let token = rom_bit::find_bit_token(rom, bit, id)?
         .filter(|token| token.data_version == 2)
         .ok_or(NvStatus::NOT_SUPPORTED)?;
@@ -34,7 +34,7 @@ fn token_v2(rom: &[u8], bit: u32, id: rom_bit::BitTokenId) -> Result<&[u8], NvSt
         .ok_or_else(invalid)
 }
 
-fn table_v10<'a>(
+pub(super) fn table_v10<'a>(
     rom: &'a [u8],
     power: &[u8],
     pointer: usize,

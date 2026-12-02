@@ -41,6 +41,8 @@ unsafe extern "C" {
     fn nv_rs_gp107_pmu_init_probe() -> bool;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_gp107_pmu_voltage_probe() -> bool;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_gp107_pmu_clock_probe() -> bool;
     fn nv_rs_bringup_level() -> u32;
     fn nv_rs_bringup_bar1() -> bool;
     fn nv_rs_runtime_engines() -> bool;
@@ -1875,7 +1877,8 @@ fn boot_maxwell_pascal_pre_gsp(
         let acr_probe = unsafe { nv_rs_gp107_acr_probe() };
         let pmu_init = unsafe { nv_rs_gp107_pmu_init_probe() };
         let pmu_voltage = unsafe { nv_rs_gp107_pmu_voltage_probe() };
-        if pmu_voltage && !(acr_probe && pmu_init) {
+        let pmu_clock = unsafe { nv_rs_gp107_pmu_clock_probe() };
+        if (pmu_voltage && !(acr_probe && pmu_init)) || (pmu_clock && !pmu_voltage) {
             return Err(-22);
         }
         let pmu_probe = if unsafe { nv_rs_gp107_pmu_firmware_probe() } {
@@ -1926,6 +1929,7 @@ fn boot_maxwell_pascal_pre_gsp(
                 probe_context,
                 pmu_init,
                 pmu_voltage,
+                pmu_clock,
             )?;
             unsafe { nv_rs_bringup_note(pci, 0x4c47_0035, 1) };
             return Err(-95);
