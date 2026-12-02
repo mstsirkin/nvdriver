@@ -3659,6 +3659,7 @@ pub enum Kind {
     /// `instance` is the subdevice instance.
     Subdevice,
     BinaryApi,
+    DebuggerSession,
     /// 0x2 (`NV01_CONTEXT_DMA`); `instance` holds the backing `hMemory` handle.
     ContextDma,
     ConfidentialCompute,
@@ -3731,12 +3732,27 @@ struct P2pEntry {
     state: P2p,
 }
 
+/// The GP107 physical debugger subscribes to six classes of exception. The
+/// session stores the full sixteen-bit request, including reserved bits.
+const DEBUG_EXCEPTION_MASK_ALL: u32 = 0xffff;
+const DEBUG_EXCEPTION_TYPES: u32 = 0x3f;
+
+#[derive(Clone, Copy)]
+struct DebuggerSession {
+    client: u32,
+    handle: u32,
+    graphics_object: u32,
+    graphics_context: u32,
+    mask: u32,
+}
+
 /// State of the GPU-bound objects, beside the resource server's handle database.
 pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     entries: Slab<Entry, N, A>,
     spaces: Slab<SpaceEntry, 0, A>,
     p2p: Slab<P2pEntry, 0, A>,
     p2p_links: Slab<P2pLinkEntry, 0, A>,
+    debugger_sessions: Slab<DebuggerSession, 0, A>,
     /// Memory objects and their CPU mappings (`rmapi::memory`).
     pub memory: memory::Table<A>,
     /// Channel groups, context shares, channels and engine objects (`rmapi::channel`).
@@ -3761,6 +3777,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             spaces: Slab::new(),
             p2p: Slab::new(),
             p2p_links: Slab::new(),
+            debugger_sessions: Slab::new(),
             memory: memory::Table::new(),
             channels: channel::Table::new_in(),
             events: event::Table::new(),
@@ -3781,6 +3798,27 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             .ok_or(status::INSUFFICIENT_RESOURCES)?;
         Ok(())
     }
+    /// Exception classes requested by the active debugger sessions of this
+    /// context. OR-ing the live subscriptions is equivalent to stock's six
+    /// reference counts projected onto the routing mask.
+    pub fn debugger_context_exception_mask(&self, client: u32, context: u32) -> u32 {
+        self.debugger_sessions
+            .iter()
+            .flatten()
+            .filter(|session| session.client == client && session.graphics_context == context)
+            .fold(0, |mask, session| mask | session.mask)
+            & DEBUG_EXCEPTION_TYPES
+    }
+
+    #[cfg(test)]
+    pub(super) fn debugger_exception_mask(&self, client: u32, handle: u32) -> Option<u32> {
+        self.debugger_sessions
+            .iter()
+            .flatten()
+            .find(|session| session.client == client && session.handle == handle)
+            .map(|session| session.mask)
+    }
+
     /// The first device bound to `gpu_id`, in table order.
     pub fn device_on(&self, gpu_id: u32) -> Option<Entry> {
         self.entries
@@ -3884,6 +3922,11 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
     }
     fn remove(&mut self, client: u32, handle: u32) -> Option<Entry> {
+        for slot in self.debugger_sessions.iter_mut() {
+            if slot.is_some_and(|session| session.client == client && session.handle == handle) {
+                *slot = None;
+            }
+        }
         for slot in self.spaces.iter_mut() {
             if slot.is_some_and(|entry| entry.client == client && entry.handle == handle) {
                 *slot = None;
@@ -5038,6 +5081,96 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         }
     }
 
+    /// Public `_nv042280rm` binds the debugger to its target compute object.
+    /// Physical `_nv056709rm` subscribes the new session to every exception.
+    fn gp107_debugger(&mut self, object: &ObjectRef, params: &[u8], scope: &Scope) -> NvStatus {
+        if params.len() != 12 || get(params, 0) != 0 {
+            return status::INVALID_ARGUMENT;
+        }
+        let app_client = get(params, 4);
+        if app_client != 0 && app_client != object.client {
+            return if (scope.owner_of)(app_client).is_some() {
+                // Cross-client debugging requires explicit DEBUG resource rights and
+                // cross-client lifetime dependencies, which this path does not implement.
+                status::NOT_SUPPORTED
+            } else {
+                status::INVALID_CLIENT
+            };
+        }
+        let graphics_object = get(params, 8);
+        let Some(target) = self.classes.find(object.client, graphics_object) else {
+            return status::INVALID_OBJECT_PARENT;
+        };
+        let Some(graphics) = self.classes.channels.object(object.client, graphics_object) else {
+            return status::INVALID_OBJECT;
+        };
+        if graphics.class != channel::CLASS_GP107_COMPUTE {
+            return status::INVALID_OBJECT;
+        }
+        let Some(device) = self.classes.find(object.client, object.parent) else {
+            return status::INVALID_OBJECT_PARENT;
+        };
+        if target.gpu_id != device.gpu_id {
+            return status::INVALID_ARGUMENT;
+        }
+        let Some(target_device) = self
+            .classes
+            .ancestor_device(object.client, graphics.channel)
+        else {
+            return status::INVALID_OBJECT_PARENT;
+        };
+        if !self.classes.entries.iter().flatten().any(|entry| {
+            entry.client == object.client
+                && entry.parent == target_device.handle
+                && entry.kind == Kind::Subdevice
+                && entry.instance == 0
+        }) {
+            return status::OBJECT_NOT_FOUND;
+        }
+        let Some(group) = self
+            .classes
+            .channels
+            .channel(object.client, graphics.channel)
+            .and_then(|channel| self.classes.channels.group(object.client, channel.group))
+        else {
+            return status::INVALID_STATE;
+        };
+        let Some(slot) = self.classes.debugger_sessions.alloc_slot() else {
+            return status::INSUFFICIENT_RESOURCES;
+        };
+        let result = self.child(object, Kind::DebuggerSession);
+        if result == status::OK {
+            self.classes.debugger_sessions[slot] = Some(DebuggerSession {
+                client: object.client,
+                handle: object.handle,
+                graphics_object,
+                graphics_context: group.graphics_context,
+                mask: DEBUG_EXCEPTION_MASK_ALL,
+            });
+        }
+        result
+    }
+
+    /// Physical `_nv056721rm` replaces this session's subscription and leaves
+    /// the parameter block untouched. It performs no register accesses.
+    fn gp107_set_debugger_exception_mask(&mut self, object: &ObjectRef, params: &[u8]) -> NvStatus {
+        let mask = get(params, 0);
+        if mask > DEBUG_EXCEPTION_MASK_ALL {
+            return status::INVALID_ARGUMENT;
+        }
+        let Some(session) = self
+            .classes
+            .debugger_sessions
+            .iter_mut()
+            .flatten()
+            .find(|session| session.client == object.client && session.handle == object.handle)
+        else {
+            return status::INVALID_OBJECT;
+        };
+        session.mask = mask;
+        status::OK
+    }
+
     fn child(&mut self, object: &ObjectRef, kind: Kind) -> NvStatus {
         let gpu_id = self
             .classes
@@ -5120,6 +5253,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     }
                 }
                 st
+            }
+            CLASS_DEBUGGER
+                if self
+                    .classes
+                    .find(object.client, object.parent)
+                    .is_some_and(|parent| self.engine.is_gp107(parent.gpu_id)) =>
+            {
+                self.gp107_debugger(object, params, scope)
             }
             CLASS_BINARY_API
             | CLASS_DEBUGGER
@@ -5352,6 +5493,20 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         if candidate.client != client || candidate.handle == object.handle {
             return false;
         }
+        if candidate.class == CLASS_DEBUGGER
+            && self
+                .classes
+                .debugger_sessions
+                .iter()
+                .flatten()
+                .any(|session| {
+                    session.client == client
+                        && session.handle == candidate.handle
+                        && session.graphics_object == object.handle
+                })
+        {
+            return true;
+        }
         // A reservation, context share, or channel group in an address space depends on it.
         if object.class == vaspace::CLASS_VASPACE {
             if self.classes.memory.find(client, candidate.handle).is_some_and(
@@ -5456,6 +5611,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         let Some(entry) = self.classes.find(object.client, object.handle) else {
             return status::NOT_SUPPORTED;
         };
+        if entry.kind == Kind::DebuggerSession && method.id == CMD_DEBUG_SET_EXCEPTION_MASK {
+            return self.gp107_set_debugger_exception_mask(object, params);
+        }
         let system = self.gpus.props;
         if method.id == CMD_CC_CAPABILITIES {
             return cc_capabilities(&system, params);
