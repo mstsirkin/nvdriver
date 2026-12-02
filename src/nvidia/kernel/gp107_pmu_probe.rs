@@ -122,7 +122,8 @@ pub(super) fn verify(
         second_surface: false,
     };
     let result = gp107_pmu_init::verify(
-        &mut io, &inputs, || unsafe { nv_rs_os_schedule_tick() }, ProbeIo::stop,
+        &mut io, &inputs, || unsafe { nv_rs_os_schedule_tick() },
+        ProbeIo::register_acr_region, ProbeIo::stop,
     );
     match &result {
         Ok(receipt) => {
@@ -248,13 +249,20 @@ impl ProbeIo<'_, '_> {
     }
 
     #[inline(never)]
+    fn register_acr_region(&mut self, transport: &mut pmu_fbq::Transport) -> Result<(), NvStatus> {
+        // _nv016743rm registers the WPR header at region 1, offset 0
+        // before its first Falcon bootstrap request.
+        let mut request = pmu_fbq::region_request(1, 0);
+        let status = transport.execute(self, &mut request)?;
+        self.note(0x4c47_0185, status.0);
+        if status == NvStatus::OK { Ok(()) } else { Err(status) }
+    }
+
+    #[inline(never)]
     fn detach(&mut self, transport: &mut pmu_fbq::Transport) -> Result<(), NvStatus> {
         // The diagnostic is the sole owner of the framebuffer range. Leave
         // the firmware transport available until it acknowledges detach.
         self.flush_instance()?;
-        transport.interrupt_entry = Some(pmu_irq_service::Gate::running(
-            pmu_irq_service::STATE_INIT_DONE,
-        ));
         if !pmu_unload::detach(self, transport)? {
             return Err(INVALID_STATE);
         }
