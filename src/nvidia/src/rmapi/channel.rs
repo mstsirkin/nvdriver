@@ -83,10 +83,6 @@ pub const CLASS_GROUP_CONTEXT: u32 = 0x93;
 pub const CLASS_GRAPHICS_CONTEXT: u32 = 0x90;
 pub const CLASS_PHYSICAL_CHANNEL: u32 = 0xc572;
 
-fn is_compute_class(class: u32) -> bool {
-    matches!(class, CLASS_COMPUTE | CLASS_GP107_COMPUTE)
-}
-
 pub const CMD_SCHEDULE: u32 = 0xa06c_0101;
 pub const CMD_SET_TIMESLICE: u32 = 0xa06c_0103;
 pub const CMD_PREEMPT: u32 = 0xa06c_0105;
@@ -1738,11 +1734,14 @@ impl<A: RmAlloc> Table<A> {
                     .map(|address| (None, address))
                     .or_else(|| {
                         (!engine.is_gp107(request.gpu)
-                            && matches!(request.class, CLASS_CHANNEL_MAXWELL | CLASS_CHANNEL_PASCAL))
-                            .then(|| {
-                                let slot_offset = u64::from(id) * fifo::USERD_BYTES as u64;
-                                (None, slot_offset)
-                            })
+                            && matches!(
+                                request.class,
+                                CLASS_CHANNEL_MAXWELL | CLASS_CHANNEL_PASCAL
+                            ))
+                        .then(|| {
+                            let slot_offset = u64::from(id) * fifo::USERD_BYTES as u64;
+                            (None, slot_offset)
+                        })
                     })
                     .ok_or(status::NOT_SUPPORTED);
             }

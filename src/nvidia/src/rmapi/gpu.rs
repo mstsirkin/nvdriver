@@ -4928,11 +4928,11 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             return status::NOT_SUPPORTED;
         }
         // The class database of the GPU says which engines still own the class.
-        let Some((arch, stage)) = self
+        let class_stage = self
             .gpus
             .facts_mut(device.gpu_id)
-            .and_then(|facts| facts.class_stage().map(|s| (facts.arch(), s)))
-        else {
+            .and_then(|facts| facts.class_stage().map(|stage| (facts.arch(), stage)));
+        if !gp107 && class_stage.is_none() {
             return status::NOT_SUPPORTED;
         }
         // GP107 graphics and copy runlists were read from TOP at firmware
@@ -4945,7 +4945,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     _ => false,
                 };
             }
-            class_db::records_for_arch(arch, stage).any(|record| record == (class, descriptor))
+            class_stage.is_some_and(|(arch, stage)| {
+                class_db::records_for_arch(arch, stage).any(|record| record == (class, descriptor))
+            })
         };
         let classes = &mut *self.classes;
         let view = View {
@@ -5914,11 +5916,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     return gpu_gid_info(entry.gpu_id, gpu, params);
                 }
                 CMD_FB_INFO_V2 => {
-                    return gp107_fb_info_v2(
-                        gpu,
-                        self.classes.memory.video_allocated_bytes(entry.gpu_id),
-                        params,
-                    );
+                    let allocated = match self.classes.memory.video_allocated_bytes(entry.gpu_id) {
+                        Ok(allocated) => allocated,
+                        Err(status) => return status,
+                    };
+                    return gp107_fb_info_v2(gpu, allocated, params);
                 }
                 _ => {}
             }
