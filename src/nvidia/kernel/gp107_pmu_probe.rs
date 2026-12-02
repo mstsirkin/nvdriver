@@ -20,6 +20,9 @@ const OS_WORD: u32 = 0x0249_8436;
 const BUILD_MAGIC_OFFSET: u64 = 0x1_0610;
 const NOTE_INIT: u32 = 0x4c47_00d0;
 const BUS_FLUSH: u32 = 0x7_0000;
+const TRACE_INDEX: u32 = PMU + 0x148;
+const TRACE_PC: u32 = PMU + 0x14c;
+const CPU_HALTED: u32 = 0x10;
 
 const GATING_REGISTERS: [u32; 4] = [
     pmu_ls_start::GATING_FIRST[0].0,
@@ -183,6 +186,27 @@ impl ProbeIo<'_, '_> {
         }
     }
 
+    #[inline(never)]
+    fn note_halt_trace(&mut self) -> Result<(), NvStatus> {
+        if self.register(pmu_ls_start::CPUCTL)? & CPU_HALTED == 0 {
+            return Ok(());
+        }
+        // GM200-family Falcons expose their recent PCs through a bank
+        // selector. Read it only while halted and restore the original bank.
+        let selector = self.register(TRACE_INDEX)?;
+        self.note(0x4c47_0160, selector);
+        let count = ((selector >> 16) & 0xff).min(32);
+        let captured = (|| {
+            for index in 0..count {
+                self.write_register(TRACE_INDEX, index)?;
+                let address = self.register(TRACE_PC)?;
+                self.note(0x4c47_0161 + index, address);
+            }
+            Ok(())
+        })();
+        captured.and(self.write_register(TRACE_INDEX, selector & 0xff))
+    }
+
     fn stop(&mut self) -> Result<(), NvStatus> {
         // Keep the sampled status diagnostic even if INIT failed. None of the
         // sampled words can by itself count as the firmware INIT receipt.
@@ -198,6 +222,9 @@ impl ProbeIo<'_, '_> {
             }
         }
         self.note_boot_registers(0x20);
+        if let Err(status) = self.note_halt_trace() {
+            self.note(0x4c47_0181, status.0);
+        }
 
         // The diagnostic owns the Falcon. Mask host delivery and reset while
         // every address the Falcon could reach remains reserved.
