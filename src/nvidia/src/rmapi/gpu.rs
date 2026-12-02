@@ -3322,7 +3322,7 @@ fn gr_info_for_device(
 }
 
 /// GP107's graphics limits and one SM per active TPC. The table follows the
-/// same NV2080 GR indices as the stock P2000 CUDA discovery transcript.
+/// same NV2080 GR indices as the P2000 CUDA discovery trace from NVIDIA's driver.
 fn gp107_gr_info_word(index: u32, gpc_count: u32, tpc_count: u32) -> u32 {
     match index {
         0x00 | 0x2a => 8,
@@ -3701,8 +3701,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         Ok(())
     }
     /// Exception classes requested by the active debugger sessions of this
-    /// context. OR-ing the live subscriptions is equivalent to stock's six
-    /// reference counts projected onto the routing mask.
+    /// context. OR-ing the live subscriptions is equivalent to the six
+    /// reference counts NVIDIA's driver projects onto the routing mask.
     pub fn debugger_context_exception_mask(&self, client: u32, context: u32) -> u32 {
         self.debugger_sessions
             .iter()

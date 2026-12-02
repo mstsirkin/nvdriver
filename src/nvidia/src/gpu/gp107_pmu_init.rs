@@ -2,7 +2,7 @@
 //!
 //! The transaction owns the firmware, framebuffer bytes, register lock and DMA
 //! mappings. It stages an instance block and a zeroed framebuffer surface before
-//! calling the stock Load body. A successful probe still stops the Falcon before
+//! calling the Load routine in NVIDIA's driver. A successful probe still stops the Falcon before
 //! the caller starts ACR unload or restores any VRAM.
 
 use super::{pmu_fbq, pmu_irq_service, pmu_ls_start};

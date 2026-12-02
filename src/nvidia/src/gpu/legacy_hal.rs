@@ -1412,7 +1412,7 @@ pub mod fifo {
     }
 
     /// GP107 runlist channel entry. The second word is the video-memory
-    /// instance page, as observed at stock `_nv028203rm` before submission.
+    /// instance page, as observed in NVIDIA's `_nv028203rm` before submission.
     pub const fn encode_gp107_runlist_channel(
         chid: u32,
         runqueue: u32,

@@ -78,7 +78,7 @@ pub struct PmuWprClients<'a> {
     pub sec2_hwcfg: u32,
 }
 
-/// Additional signed clients used with the stock GP107 PMU ACR task.
+/// Additional signed clients used with NVIDIA's GP107 PMU ACR task.
 pub struct AuxiliaryWprClients<'a> {
     pub dpu: PmuFirmware<'a>,
     pub nvdec_segments: &'a [u8],
@@ -373,8 +373,8 @@ pub fn compose(
     Ok(region)
 }
 
-/// Build the GP107 protected layout with graphics and the stock PMU/SEC2
-/// firmware pair, in the order of those clients in the stock WPR table.
+/// Build the GP107 protected layout with graphics and NVIDIA's PMU/SEC2
+/// firmware pair, in the order of those clients in NVIDIA's WPR table.
 /// Producing this shadow image does not authenticate or start any Falcon.
 pub fn compose_with_pmu(
     fecs: GraphicsFirmware<'_>,
@@ -386,7 +386,7 @@ pub fn compose_with_pmu(
     compose_pmu_clients(fecs, gpccs, controllers, None, wpr_address, output)
 }
 
-/// Compose the whole stock GP107 WPR list, including NVDEC and DPU.
+/// Compose NVIDIA's complete GP107 WPR list, including NVDEC and DPU.
 pub fn compose_pmu_clients(
     fecs: GraphicsFirmware<'_>,
     gpccs: GraphicsFirmware<'_>,

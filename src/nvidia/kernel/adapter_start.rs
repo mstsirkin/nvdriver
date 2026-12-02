@@ -1694,7 +1694,7 @@ fn boot_maxwell_pascal_pre_gsp(
         if pmu_init && pmu_probe.is_none() {
             return Err(-22);
         }
-        // The stock Pascal signer selects through the PMU fuse
+        // NVIDIA's Pascal driver selects the signature through the PMU fuse
         // (_nv016965rm -> _nv052308rm). The legacy loader uses SEC2.
         let debug_register = if pmu_init { 0x10_ac08 } else { 0x8_7408 };
         let debug = guard.read(debug_register)? & 0x0010_0000 != 0;

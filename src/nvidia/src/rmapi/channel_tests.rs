@@ -957,7 +957,7 @@ fn channel_uses_driver_owned_userd_when_no_memory_handle_is_supplied() {
     };
     assert_eq!(world.channel(TSG, CH0, &params).0, status::NOT_SUPPORTED.0);
 
-    // Stock protects all eight slots sharing a CPU page under one owner.
+    // NVIDIA's driver protects all eight slots sharing a CPU page under one owner.
     // The first page here belongs to the kernel.
     world.engine.kernel.channel_blocks = 1;
     world.engine.userd_pool = Some(0xfee0_0000);

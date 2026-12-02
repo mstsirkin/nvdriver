@@ -10,7 +10,7 @@
 //! | LPQ   | 1       | head 0x10a804          | 16 x 0x800 | 0x8200         |
 //! | MSGQ  | 2       | head 0x10a4c8, tail 0x10a4cc | 16 x 0x40 | 0x10200  |
 //!
-//! The table gives the GV100 register offsets. Stock GP107 selects command
+//! The table gives the GV100 register offsets. NVIDIA's GP107 driver selects command
 //! heads 0x10a4a0 and 0x10a4a4 from Falcon queue information populated by
 //! _nv052061rm. Both chips use the same surface layout and message registers.
 //!
@@ -373,7 +373,7 @@ impl Default for Transport {
 }
 
 impl Transport {
-    /// The stock GP107 framebuffer queues use the Pascal command doorbells.
+    /// NVIDIA's GP107 framebuffer queues use the Pascal command doorbells.
     pub fn for_gp107() -> Self {
         Self::with_command_heads([GP107_HPQ_HEAD, GP107_LPQ_HEAD])
     }

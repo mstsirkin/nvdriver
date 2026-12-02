@@ -216,7 +216,7 @@ pub fn boost_operating_point(
         sys_khz: slave(SYS_DOMAIN, SYS2CLK)?,
     };
     // The logic-rail floor also covers the independent video and memory
-    // clock programs in the stock GP107 active descriptor.
+    // clock programs in NVIDIA's GP107 active descriptor.
     let memory = active.clocks[usize::from(MEMORY_DOMAIN)].nominal_mhz;
     let video = active.clocks[usize::from(VIDEO_DOMAIN)].max_mhz;
     let (_, memory) = point_at_or_above(&domains, &programs, status, MEMORY_DOMAIN, memory)?;

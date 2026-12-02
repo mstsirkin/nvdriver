@@ -481,7 +481,7 @@ impl Topology {
     fn program_tile_mapping(&self, guard: &mut LockedGpuRegisters, tpcs: u32) -> Result<(), i32> {
         let mut packed = [0u32; 6];
         let (_, tiles) = self.raster_map(tpcs);
-        // Stock and Nouveau encode unused tile slots as 7.
+        // NVIDIA's driver and Nouveau encode unused tile slots as 7.
         let mapped_tiles = tiles[..tpcs as usize].iter().copied();
         for (index, gpc) in mapped_tiles.chain(core::iter::repeat(7)).take(32).enumerate() {
             packed[index / 6] |= u32::from(gpc) << ((index % 6) * 5);

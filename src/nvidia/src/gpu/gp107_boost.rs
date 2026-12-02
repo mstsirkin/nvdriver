@@ -23,7 +23,7 @@ const REFERENCE_ERROR: NvStatus = NvStatus(0xffff);
 
 #[derive(Debug)]
 pub struct Admission {
-    /// Stock Perf+0x8aa28. A value other than 0x13 selects CUDA slot 1.
+    /// Perf+0x8aa28 in NVIDIA's driver. A value other than 0x13 selects CUDA slot 1.
     pub cuda_selector: u32,
     /// Maximum state index in the installed board policy (Perf+0x380/+0x190).
     pub highest_target: u32,
@@ -45,7 +45,7 @@ pub struct Demand {
 /// update is acceptable when the admitted GPU is already changing state.
 pub trait Policy {
     /// Read the current policy under the owner's serialization. This scope
-    /// requires the stock reason-0x13 path, without the alternate limit group.
+    /// requires the CUDA limit group selected by reason 0x13 in NVIDIA's driver.
     /// Reject an unavailable, busy or different policy with its own status.
     fn admit_cuda(&mut self) -> Result<Admission, NvStatus>;
 
@@ -53,7 +53,7 @@ pub trait Policy {
     /// transition pass. Only return success once the update has been accepted.
     fn acquire_cuda(&mut self, target: u32) -> Result<(), NvStatus>;
 
-    /// Accept the demand reported by the stock-style countdown tick.
+    /// Accept the demand reported by the countdown tick modeled on NVIDIA's driver.
     fn update_demand(&mut self, demand: Demand) -> Result<(), NvStatus>;
 }
 
@@ -85,7 +85,7 @@ pub struct State {
 impl State {
     /// Support permanent CUDA acquire (0x12, u32::MAX) and CUDA clear (0x10, 0).
     /// The other two operation codes with the same CUDA bits and overlong
-    /// finite durations return the stock invalid-argument error. Finite
+    /// finite durations return the same invalid-argument error as NVIDIA's driver. Finite
     /// successes, the forced-slot and asynchronous encodings, high flag bits,
     /// nonzero clear duration, and non-CUDA clients remain outside this API.
     pub fn control<P: Policy>(

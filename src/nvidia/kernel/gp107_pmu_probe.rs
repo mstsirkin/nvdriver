@@ -144,7 +144,7 @@ fn prepare(
         tables.bytes_mut(),
     )
     .map_err(ProbeError::Init)?;
-    // GP107 stock _nv052304rm programs an inclusive 0x23ff_ffff limit
+    // NVIDIA's _nv052304rm programs an inclusive 0x23ff_ffff limit on GP107
     // for the PMU instance. The shared image builder uses the GR VA limit.
     tables.bytes_mut()[0x208..0x210].copy_from_slice(&pmu_bar2::VA_LIMIT.to_le_bytes());
 
@@ -174,7 +174,7 @@ fn inputs(framebuffer: Framebuffer) -> pmu_ls_start::Inputs {
         // GP107's PMU+2f8 returns immediately and the GCX child with
         // GPU+998 clear has no access. The GV100 prefix reads scratch here.
         gcx: false,
-        // Stock GP107 reapplies both PMU gating tables after the CPU start.
+        // NVIDIA's GP107 driver reapplies both PMU gating tables after the CPU start.
         lpwr_gating: true,
         second_surface: false,
     }
@@ -1359,7 +1359,7 @@ impl ProbeIo<'_, '_> {
 
     fn flush_instance(&mut self) -> Result<(), NvStatus> {
         // Drain CPU writes through PRAMIN before asking the GPU to flush its
-        // bus. Stock _nv052304rm also flushes the GPU bus before binding the
+        // bus. NVIDIA's _nv052304rm also flushes the GPU bus before binding the
         // PMU instance, so the Falcon sees the published framebuffer words.
         fence(Ordering::SeqCst);
         self.aperture.read(self.framebuffer.instance + 0x200)
@@ -1436,7 +1436,7 @@ impl pmu_ls_start::Io for ProbeIo<'_, '_> {
         if engine != pmu_ls_start::PMU_ENGINE {
             return Err(NvStatus::NOT_SUPPORTED);
         }
-        // Stock GP107 reapplies the enabled profiles on each reset and after
+        // NVIDIA's GP107 driver reapplies the enabled profiles on each reset and after
         // start. The diagnostic has no persistent RM policy object.
         if matches!(feature, pmu_ls_start::FEATURE_FIRST | pmu_ls_start::FEATURE_SECOND) {
             Ok(0)
