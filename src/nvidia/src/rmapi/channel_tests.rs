@@ -1053,6 +1053,130 @@ fn gp107_reports_pascal_compute_class_and_graphics_engine() {
 }
 
 #[test]
+fn gp107_debugger_exception_masks_follow_context_and_session_lifetimes() {
+    use super::gpu::{CLASS_DEBUGGER, CMD_DEBUG_SET_EXCEPTION_MASK};
+    let mut world = World::new();
+    world.engine.gp107 = true;
+    world.compute_group(TSG, SHARE);
+    let channel = ChannelParams::workload(0, NOTIFIER, SHARE);
+    assert_eq!(world.channel(TSG, CH0, &channel).0, 0);
+    let compute = 0x5c00_0050;
+    assert_eq!(
+        world
+            .alloc(CH0, compute, channel::CLASS_GP107_COMPUTE, &[0; 16])
+            .0,
+        0
+    );
+    let first = compute + 1;
+    let second = compute + 2;
+    let mut params = [0; 12];
+    put(&mut params, 4, world.client);
+    put(&mut params, 8, compute);
+    let context = world
+        .node
+        .classes
+        .channels
+        .group(world.client, TSG)
+        .unwrap()
+        .graphics_context;
+
+    assert_eq!(world.alloc(DEVICE, first, CLASS_DEBUGGER, &params).0, 0);
+    assert_eq!(
+        world
+            .node
+            .classes
+            .debugger_exception_mask(world.client, first),
+        Some(0xffff)
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .debugger_context_exception_mask(world.client, context),
+        0x3f
+    );
+
+    let captured = 0x3au32.to_le_bytes();
+    assert_eq!(
+        world.control(first, CMD_DEBUG_SET_EXCEPTION_MASK, &captured),
+        (0, captured.to_vec())
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .debugger_context_exception_mask(world.client, context),
+        0x3a
+    );
+    assert_eq!(
+        world
+            .control(
+                first,
+                CMD_DEBUG_SET_EXCEPTION_MASK,
+                &0x10000u32.to_le_bytes()
+            )
+            .0,
+        status::INVALID_ARGUMENT.0
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .debugger_exception_mask(world.client, first),
+        Some(0x3a)
+    );
+
+    assert_eq!(world.alloc(DEVICE, second, CLASS_DEBUGGER, &params).0, 0);
+    assert_eq!(
+        world
+            .control(
+                second,
+                CMD_DEBUG_SET_EXCEPTION_MASK,
+                &0x8007u32.to_le_bytes()
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .debugger_exception_mask(world.client, second),
+        Some(0x8007)
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .debugger_context_exception_mask(world.client, context),
+        0x3f
+    );
+    assert_eq!(world.free(first), 0);
+    assert_eq!(
+        world
+            .node
+            .classes
+            .debugger_context_exception_mask(world.client, context),
+        7
+    );
+    assert_eq!(world.free(compute), 0);
+    assert_eq!(
+        world
+            .node
+            .classes
+            .debugger_exception_mask(world.client, second),
+        None
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .debugger_context_exception_mask(world.client, context),
+        0
+    );
+}
+
+#[test]
 fn gp107_direct_copy_channel_has_no_hardware_group() {
     let mut world = World::new();
     world.engine.gp107 = true;
