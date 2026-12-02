@@ -1630,12 +1630,14 @@ impl PreparedFirmware {
     #[inline(never)]
     pub(crate) fn run_runtime(
         &self, lease: &GpuLease, shadow: u64, fb_bytes: u64, graphics: &NonContextInit,
-        pmu_init: bool, clock_board: bool,
+        pmu_init: bool, clock_board: bool, automatic_board: Option<&RuntimeBoostBoard>,
         run: impl FnOnce(&Gp107RuntimeResources, Option<RuntimeClockControl<'_, '_>>) -> Result<(), i32>,
     ) -> Result<(), i32> {
         let clocks = pmu_init && clock_board && pmu_probe::runtime_clock_probe_enabled();
-        let board = clocks.then(|| Self::prepare_board(lease, true)).transpose()?;
-        self.with_acr_cycle(lease, shadow, fb_bytes, Some(graphics), true, pmu_init, board.as_ref(), |cycle, clock| {
+        let explicit_board = (clocks && automatic_board.is_none())
+            .then(|| Self::prepare_board(lease, true)).transpose()?;
+        let board = automatic_board.map(|board| &board.0).or(explicit_board.as_ref());
+        self.with_acr_cycle(lease, shadow, fb_bytes, Some(graphics), true, pmu_init, board, |cycle, clock| {
             let channel = cycle.state.channel.as_ref().ok_or(-5)?;
             if cycle.state.context_bytes == 0 {
                 return Err(-5);
@@ -1977,6 +1979,30 @@ impl RuntimeClockControl<'_, '_> {
 
 pub(crate) fn runtime_clock_enabled() -> bool {
     pmu_probe::runtime_clock_probe_enabled()
+}
+
+pub(crate) struct RuntimeBoostBoard(pmu_probe::BoardGroups);
+
+/// Check the board and prepare the optional firmware before touching GPU state.
+#[inline(never)]
+pub(crate) fn prepare_runtime_boost(
+    lease: &GpuLease, shadow: u64,
+) -> Result<Option<(PreparedFirmware, RuntimeBoostBoard)>, i32> {
+    if !pmu_probe::automatic_runtime_boost() {
+        return Ok(None);
+    }
+    let board = PreparedFirmware::prepare_board(lease, true)?;
+    let mut guard = unsafe { lease.lock_register_io()? };
+    let pci = guard.pci_token();
+    let debug = guard.read(PMU + 0xc08)? & (1 << 20) != 0;
+    let registers = PmuProbeRegisters {
+        pmu_hwcfg: guard.read(0x10_a108)?,
+        sec2_hwcfg: guard.read(0x8_7108)?,
+        dpu_hwcfg: guard.read(0x62_7108)?,
+    };
+    drop(guard);
+    let firmware = unsafe { prepare(pci, shadow, debug, Some(registers), true)? };
+    Ok(Some((firmware, RuntimeBoostBoard(board))))
 }
 
 /// GPU allocations borrowed from the active firmware transaction. The RM
