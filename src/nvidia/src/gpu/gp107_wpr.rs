@@ -25,15 +25,16 @@
 // ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
 // OTHER DEALINGS IN THE SOFTWARE.
 
-use super::lsf_entry::{BootstrapOwner, Entry, Loader, Placement, Policy};
+use super::lsf_entry::{BootstrapOwner, Entry, Loader, Placement, Policy, Segments};
 use super::lsf_image::Signature;
 use super::pmu_ls_start::ARGUMENT_BYTES;
 use super::wpr_blob::{
-    dmem_bytes, BOOT_DESCRIPTOR_BYTES, FALCON_FECS, FALCON_GPCCS, FALCON_PMU, FALCON_SEC2,
-    LSB_HEADER_BYTES, WPR_HEADER_BYTES,
+    dmem_bytes, BOOT_DESCRIPTOR_BYTES, FALCON_FECS, FALCON_GPCCS, FALCON_NVDEC, FALCON_PMU,
+    FALCON_SEC2, LSB_HEADER_BYTES, WPR_HEADER_BYTES,
 };
 
 const FIRST_LSB: u32 = 0x300;
+const FALCON_DPU: u32 = 1;
 const WPR_ALIGNMENT: u32 = 0x4_0000;
 const SEC2_EMEM_ARGUMENT: u32 = 0x100_0000;
 const SEC2_UCODE_DMA: u32 = 6;
@@ -77,6 +78,15 @@ pub struct PmuWprClients<'a> {
     pub sec2_hwcfg: u32,
 }
 
+/// Additional signed clients used with the stock GP107 PMU ACR task.
+pub struct AuxiliaryWprClients<'a> {
+    pub dpu: PmuFirmware<'a>,
+    pub nvdec_segments: &'a [u8],
+    pub nvdec_image: &'a [u8],
+    pub nvdec_signature: &'a [u8],
+    pub dpu_hwcfg: u32,
+}
+
 struct Client<'a> {
     signature: Signature<'a>,
     loader: Loader,
@@ -95,6 +105,12 @@ const GRAPHICS_BOOT: Bootstrap = Bootstrap {
     lazy: true,
     dma_context: 0,
     arguments: None,
+};
+
+const AUXILIARY_POLICY: Policy = Policy {
+    bootstrap_owner: BootstrapOwner::Seven,
+    falcon_3a2: true,
+    owner_513: false,
 };
 
 fn aligned(value: u32, alignment: u32) -> Result<u32, Error> {
@@ -367,6 +383,18 @@ pub fn compose_with_pmu(
     wpr_address: u64,
     output: &mut [u8],
 ) -> Result<u32, Error> {
+    compose_pmu_clients(fecs, gpccs, controllers, None, wpr_address, output)
+}
+
+/// Compose the whole stock GP107 WPR list, including NVDEC and DPU.
+pub fn compose_pmu_clients(
+    fecs: GraphicsFirmware<'_>,
+    gpccs: GraphicsFirmware<'_>,
+    controllers: PmuWprClients<'_>,
+    auxiliary: Option<&AuxiliaryWprClients<'_>>,
+    wpr_address: u64,
+    output: &mut [u8],
+) -> Result<u32, Error> {
     const SEC2_ARGUMENT_BYTES: u32 = 0x78;
     if wpr_address & u64::from(WPR_ALIGNMENT - 1) != 0 {
         return Err(Error::Placement);
@@ -380,8 +408,26 @@ pub fn compose_with_pmu(
         .checked_sub(SEC2_ARGUMENT_BYTES)
         .ok_or(Error::Placement)?;
     let pmu_bytes = u32::try_from(controllers.pmu.image.len()).map_err(|_| Error::Firmware)?;
-    let next = next_entry(FIRST_LSB, inspect_graphics(gpccs, FALCON_GPCCS)?)?;
+    let (first_graphics, graphics_index, pmu_index) = if let Some(auxiliary) = auxiliary {
+        (
+            nvdec_entry(auxiliary)?
+                .place(FIRST_LSB)
+                .map_err(|_| Error::Placement)?
+                .next_offset,
+            1,
+            4,
+        )
+    } else {
+        (FIRST_LSB, 0, 2)
+    };
+    let next = next_entry(first_graphics, inspect_graphics(gpccs, FALCON_GPCCS)?)?;
     let next = next_entry(next, inspect_graphics(fecs, FALCON_FECS)?)?;
+    let next = if let Some(auxiliary) = auxiliary {
+        let bytes = u32::try_from(auxiliary.dpu.image.len()).map_err(|_| Error::Firmware)?;
+        next_entry(next, bytes)?
+    } else {
+        next
+    };
     let next = next_entry(next, pmu_bytes)?;
     let next = next_entry(next, inspect_sec2(controllers.sec2)?)?;
     let region = aligned(next, WPR_ALIGNMENT)?;
@@ -392,12 +438,34 @@ pub fn compose_with_pmu(
     for byte in output.iter_mut() {
         *byte = core::hint::black_box(0);
     }
-    let next = write_graphics(gpccs, FALCON_GPCCS, FIRST_LSB, 0, wpr_address, output)?;
-    let next = write_graphics(fecs, FALCON_FECS, next, 1, wpr_address, output)?;
+    if let Some(auxiliary) = auxiliary {
+        write_nvdec(auxiliary, output)?;
+    }
+    let next = write_graphics(
+        gpccs,
+        FALCON_GPCCS,
+        first_graphics,
+        graphics_index,
+        wpr_address,
+        output,
+    )?;
+    let next = write_graphics(
+        fecs,
+        FALCON_FECS,
+        next,
+        graphics_index + 1,
+        wpr_address,
+        output,
+    )?;
+    let next = if let Some(auxiliary) = auxiliary {
+        write_dpu(auxiliary, next, pmu_index - 1, wpr_address, output)?
+    } else {
+        next
+    };
     let pmu = write_pmu_entry(
         controllers.pmu,
         next,
-        2,
+        pmu_index,
         wpr_address,
         controllers.pmu_hwcfg,
         output,
@@ -405,7 +473,7 @@ pub fn compose_with_pmu(
     write_sec2(
         controllers.sec2,
         pmu.next_offset,
-        3,
+        pmu_index + 1,
         wpr_address,
         output,
         Bootstrap {
@@ -414,8 +482,74 @@ pub fn compose_with_pmu(
             arguments: Some(sec2_arguments),
         },
     )?;
-    output[4 * WPR_HEADER_BYTES..4 * WPR_HEADER_BYTES + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+    let terminator = (pmu_index + 2) * WPR_HEADER_BYTES;
+    output[terminator..terminator + 4].copy_from_slice(&u32::MAX.to_le_bytes());
     Ok(region)
+}
+
+#[inline(always)]
+fn nvdec_entry<'a>(firmware: &AuxiliaryWprClients<'a>) -> Result<Entry<'a>, Error> {
+    let segments = Segments::parse(firmware.nvdec_segments).map_err(|_| Error::Firmware)?;
+    let bytes = u32::try_from(firmware.nvdec_image.len()).map_err(|_| Error::Firmware)?;
+    if bytes == 0
+        || segments
+            .bootloader_data_offset
+            .checked_add(segments.bootloader_data_size)
+            .is_none_or(|end| end > bytes)
+    {
+        return Err(Error::Firmware);
+    }
+    Ok(Entry::from_segments(
+        signed_for(firmware.nvdec_signature, FALCON_NVDEC)?,
+        segments,
+        bytes,
+        AUXILIARY_POLICY,
+    ))
+}
+
+#[inline(never)]
+fn write_nvdec(firmware: &AuxiliaryWprClients<'_>, output: &mut [u8]) -> Result<(), Error> {
+    let mut entry = nvdec_entry(firmware)?;
+    let placement = entry.place(FIRST_LSB).map_err(|_| Error::Placement)?;
+    let (table, records) = output.split_at_mut(placement.lsb_offset as usize);
+    entry
+        .write_headers(table, records, true)
+        .map_err(|_| Error::Placement)?;
+    let image = &mut output[placement.image_offset as usize..placement.next_offset as usize];
+    for (byte, source) in image.iter_mut().zip(firmware.nvdec_image) {
+        *byte = core::hint::black_box(*source);
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn write_dpu(
+    firmware: &AuxiliaryWprClients<'_>,
+    cursor: u32,
+    index: usize,
+    wpr: u64,
+    output: &mut [u8],
+) -> Result<u32, Error> {
+    if firmware.dpu.layout.len() != 0x294 || word(firmware.dpu.layout, 8)? != 4 {
+        return Err(Error::Firmware);
+    }
+    let client = monolithic(firmware.dpu, FALCON_DPU)?;
+    let arguments = dmem_bytes(firmware.dpu_hwcfg)
+        .checked_sub(0x20)
+        .filter(|offset| *offset >= client.loader.data_size)
+        .ok_or(Error::Placement)?;
+    write_entry(
+        &client,
+        cursor,
+        index,
+        wpr,
+        output,
+        Bootstrap {
+            lazy: true,
+            dma_context: 0,
+            arguments: Some(arguments),
+        },
+    )
 }
 
 /// Serialize a GP107 Falcon 0 record at the caller's WPR table index and
@@ -434,32 +568,13 @@ pub fn write_pmu_entry(
     if firmware.layout.len() != 0x3ac || word(firmware.layout, 8)? != 4 {
         return Err(Error::Firmware);
     }
-    let signature = signed_for(firmware.signature, FALCON_PMU)?;
-    let loader = Loader::parse(firmware.layout).map_err(|_| Error::Firmware)?;
-    let image_bytes = u32::try_from(firmware.image.len()).map_err(|_| Error::Firmware)?;
-    let app_end = loader
-        .app_start
-        .checked_add(loader.app_size)
-        .ok_or(Error::Firmware)?;
-    let code_end = loader
-        .code_offset
-        .checked_add(loader.code_size)
-        .ok_or(Error::Firmware)?;
-    let data_end = loader
-        .data_offset
-        .checked_add(loader.data_size)
-        .ok_or(Error::Firmware)?;
-    if app_end != image_bytes
-        || (loader.app_start | loader.code_offset | loader.data_offset | image_bytes) & 255 != 0
-        || loader.bootloader_size == 0
-        || loader.bootloader_size > loader.app_start
-        || loader.code_size == 0
-        || loader.data_size == 0
-        || code_end > loader.data_offset
-        || data_end > loader.app_size
-    {
-        return Err(Error::Firmware);
-    }
+    let client = monolithic(firmware, FALCON_PMU)?;
+    let Client {
+        signature,
+        loader,
+        image_bytes,
+        ..
+    } = client;
     // _nv052146rm sets argv to the end of Falcon DMEM minus its 48-byte block.
     let arguments = dmem_bytes(hwcfg)
         .checked_sub(ARGUMENT_BYTES as u32)
@@ -517,6 +632,42 @@ pub fn write_pmu_entry(
         *destination = core::hint::black_box(*source);
     }
     Ok(placement)
+}
+
+#[inline(always)]
+fn monolithic(firmware: PmuFirmware<'_>, id: u32) -> Result<Client<'_>, Error> {
+    let signature = signed_for(firmware.signature, id)?;
+    let loader = Loader::parse(firmware.layout).map_err(|_| Error::Firmware)?;
+    let image_bytes = u32::try_from(firmware.image.len()).map_err(|_| Error::Firmware)?;
+    let app_end = loader
+        .app_start
+        .checked_add(loader.app_size)
+        .ok_or(Error::Firmware)?;
+    let code_end = loader
+        .code_offset
+        .checked_add(loader.code_size)
+        .ok_or(Error::Firmware)?;
+    let data_end = loader
+        .data_offset
+        .checked_add(loader.data_size)
+        .ok_or(Error::Firmware)?;
+    if app_end != image_bytes
+        || (loader.app_start | loader.code_offset | loader.data_offset | image_bytes) & 255 != 0
+        || loader.bootloader_size == 0
+        || loader.bootloader_size > loader.app_start
+        || loader.code_size == 0
+        || loader.data_size == 0
+        || code_end > loader.data_offset
+        || data_end > loader.app_size
+    {
+        return Err(Error::Firmware);
+    }
+    Ok(Client {
+        signature,
+        loader,
+        image_bytes,
+        parts: [firmware.image, &[], &[]],
+    })
 }
 
 #[cfg(test)]

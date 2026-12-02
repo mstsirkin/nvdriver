@@ -8,7 +8,7 @@ use nv_rs_core::gpu::{
     gp107_sec2::{self, GP107_SEC2 as SEC2},
     firmware_pack::Pack,
     firmware_unpack::{Limits, Role},
-    gp107_wpr::{self, GraphicsFirmware, PmuFirmware, PmuWprClients, Sec2Firmware},
+    gp107_wpr::{self, AuxiliaryWprClients, GraphicsFirmware, PmuFirmware, PmuWprClients, Sec2Firmware},
 };
 
 use crate::firmware::Firmware;
@@ -21,6 +21,7 @@ mod pmu_probe;
 const WPR_ALIGNMENT: u64 = 0x40000;
 const GRAPHICS_REGION_BYTES: u32 = WPR_ALIGNMENT as u32;
 const PMU_REGION_BYTES: u32 = 0xc0000;
+const FULL_PMU_REGION_BYTES: u32 = 0x100000;
 
 extern "C" {
     fn nv_rs_bringup_note(pci: *mut c_void, stage: u32, value: u32);
@@ -143,6 +144,7 @@ impl LoadUcode {
 pub(crate) struct PmuProbeRegisters {
     pub pmu_hwcfg: u32,
     pub sec2_hwcfg: u32,
+    pub dpu_hwcfg: u32,
 }
 
 impl PreparedFirmware {
@@ -172,24 +174,24 @@ pub(crate) unsafe fn prepare(
         gp107_file!("gr/gpccs_bl"), gp107_file!("gr/gpccs_inst"),
         gp107_file!("gr/gpccs_data"), gp107_file!("gr/gpccs_sig"),
     ])?;
-    let region = if pmu_probe.is_some() { PMU_REGION_BYTES } else { GRAPHICS_REGION_BYTES };
-    let protected_address = shadow_address.checked_add(u64::from(region)).ok_or(-22)?;
-    let mut shadow = ImageBuffer::allocate(region as usize)?;
-    let used = if let Some(registers) = pmu_probe {
-        compose_pmu_probe(pci, fecs.borrow(), gpccs.borrow(), registers, protected_address, shadow.bytes_mut())?
+    let (shadow, protected_address) = if let Some(registers) = pmu_probe {
+        compose_pmu_probe(pci, fecs.borrow(), gpccs.borrow(), registers, shadow_address)?
     } else {
+        let protected = shadow_address.checked_add(u64::from(GRAPHICS_REGION_BYTES)).ok_or(-22)?;
+        let mut shadow = ImageBuffer::allocate(GRAPHICS_REGION_BYTES as usize)?;
         let descriptor = FirmwareBytes::request(pci, gp107_file!("sec2/desc-1"))?;
         let image = FirmwareBytes::request(pci, gp107_file!("sec2/image-1"))?;
         let signature = FirmwareBytes::request(pci, gp107_file!("sec2/sig-1"))?;
-        gp107_wpr::compose(
+        let used = gp107_wpr::compose(
             fecs.borrow(), gpccs.borrow(),
             Sec2Firmware { descriptor: descriptor.bytes(), image: image.bytes(), signature: signature.bytes() },
-            protected_address, shadow.bytes_mut(),
-        ).map_err(|_| -22)?
+            protected, shadow.bytes_mut(),
+        ).map_err(|_| -22)?;
+        if used != GRAPHICS_REGION_BYTES {
+            return Err(-22);
+        }
+        (shadow, protected)
     };
-    if used as usize != shadow.size {
-        return Err(-22);
-    }
     let boot = FirmwareBytes::request(pci, gp107_file!("acr/bl"))?;
     let ucode = if pmu_init {
         request_stock_acr(pci)?
@@ -198,7 +200,7 @@ pub(crate) unsafe fn prepare(
     };
     let acr = ucode.parse(&boot)?;
     let mut load = ImageBuffer::allocate(acr.image_size())?;
-    acr.prepare_load(shadow_address, protected_address, used, debug_device, load.bytes_mut())
+    acr.prepare_load(shadow_address, protected_address, shadow.size as u32, debug_device, load.bytes_mut())
         .map_err(|_| -22)?;
 
     let unload = FirmwareBytes::request(pci, gp107_file!("acr/ucode_unload"))?;
@@ -249,14 +251,20 @@ unsafe fn compose_pmu_probe(
     fecs: GraphicsFirmware<'_>,
     gpccs: GraphicsFirmware<'_>,
     registers: PmuProbeRegisters,
-    protected: u64,
-    shadow: &mut [u8],
-) -> Result<u32, i32> {
+    shadow_address: u64,
+) -> Result<(ImageBuffer, u64), i32> {
     let loaded = LoadedPack::request_gp107_pmu(pci).map_err(|error| match error {
         firmware_pack::Error::Request(errno) => errno,
         firmware_pack::Error::Format(_) => -22,
     })?;
     let pack = loaded.pack().map_err(|_| -22)?;
+    let region = match pack.len() {
+        6 => PMU_REGION_BYTES,
+        12 => FULL_PMU_REGION_BYTES,
+        _ => return Err(-22),
+    };
+    let protected = shadow_address.checked_add(u64::from(region)).ok_or(-22)?;
+    let mut shadow = ImageBuffer::allocate(region as usize)?;
     let pmu_layout = decode_probe_asset(&pack, 0x114f680)?;
     let pmu_image = decode_probe_asset(&pack, 0x114f698)?;
     let pmu_signature = decode_probe_asset(&pack, 0x114b120)?;
@@ -277,7 +285,44 @@ unsafe fn compose_pmu_probe(
         pmu_hwcfg: registers.pmu_hwcfg,
         sec2_hwcfg: registers.sec2_hwcfg,
     };
-    gp107_wpr::compose_with_pmu(fecs, gpccs, controllers, protected, shadow).map_err(|_| -22)
+    let used = if region == FULL_PMU_REGION_BYTES {
+        compose_full_pmu(
+            &pack, fecs, gpccs, controllers, registers.dpu_hwcfg, protected, shadow.bytes_mut(),
+        )?
+    } else {
+        gp107_wpr::compose_with_pmu(fecs, gpccs, controllers, protected, shadow.bytes_mut())
+            .map_err(|_| -22)?
+    };
+    if used != region {
+        return Err(-22);
+    }
+    Ok((shadow, protected))
+}
+
+#[inline(never)]
+fn compose_full_pmu(
+    pack: &Pack<'_>, fecs: GraphicsFirmware<'_>, gpccs: GraphicsFirmware<'_>,
+    controllers: PmuWprClients<'_>, dpu_hwcfg: u32, protected: u64, shadow: &mut [u8],
+) -> Result<u32, i32> {
+    let dpu_layout = decode_probe_asset(pack, 0x114c290)?;
+    let dpu_image = decode_probe_asset(pack, 0x114c278)?;
+    let dpu_signature = decode_probe_asset(pack, 0x1147a60)?;
+    let nvdec_segments = decode_probe_asset(pack, 0x1147190)?;
+    let nvdec_image = decode_probe_asset(pack, 0x11471c0)?;
+    let nvdec_signature = decode_probe_asset(pack, 0x11475f8)?;
+    let auxiliary = AuxiliaryWprClients {
+        dpu: PmuFirmware {
+            layout: dpu_layout.bytes().ok_or(-22)?,
+            image: dpu_image.bytes().ok_or(-22)?,
+            signature: dpu_signature.bytes().ok_or(-22)?,
+        },
+        nvdec_segments: nvdec_segments.bytes().ok_or(-22)?,
+        nvdec_image: nvdec_image.bytes().ok_or(-22)?,
+        nvdec_signature: nvdec_signature.bytes().ok_or(-22)?,
+        dpu_hwcfg,
+    };
+    gp107_wpr::compose_pmu_clients(fecs, gpccs, controllers, Some(&auxiliary), protected, shadow)
+        .map_err(|_| -22)
 }
 
 const PRAMIN_WINDOW: u32 = 0x1700;
@@ -1606,7 +1651,7 @@ impl PreparedFirmware {
         let instance = code.checked_add(0x10000).ok_or(-22)?;
         let firmware_end = instance.checked_add(INSTANCE_BYTES as u64).ok_or(-22)?;
         let end = if pmu_init {
-            if graphics.is_some() || self.shadow.size != PMU_REGION_BYTES as usize {
+            if graphics.is_some() || !matches!(self.shadow.size as u32, PMU_REGION_BYTES | FULL_PMU_REGION_BYTES) {
                 return Err(-22);
             }
             Framebuffer::place(firmware_end, fb_bytes).map_err(|_| -28)?.end

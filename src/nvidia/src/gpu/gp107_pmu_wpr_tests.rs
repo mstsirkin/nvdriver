@@ -1,8 +1,8 @@
 extern crate std;
 
 use super::{
-    compose_with_pmu, write_pmu_entry, Error, GraphicsFirmware, PmuFirmware, PmuWprClients,
-    Sec2Firmware,
+    compose_pmu_clients, compose_with_pmu, write_pmu_entry, AuxiliaryWprClients, Error,
+    GraphicsFirmware, PmuFirmware, PmuWprClients, Sec2Firmware,
 };
 use crate::gpu::firmware_pack::{Pack, Record};
 use crate::gpu::firmware_unpack::{unpack, Limits, Workspace};
@@ -208,6 +208,59 @@ fn pmu_entry_composes_with_matching_sec2() {
         ),
         Err(Error::Firmware)
     );
+    if pack.descriptor(0x114c290).is_some() {
+        let dpu = [0x114c290, 0x114c278, 0x1147a60].map(|id| decode(pack.descriptor(id).unwrap()));
+        let nvdec =
+            [0x1147190, 0x11471c0, 0x11475f8].map(|id| decode(pack.descriptor(id).unwrap()));
+        let auxiliary = AuxiliaryWprClients {
+            dpu: PmuFirmware {
+                layout: &dpu[0],
+                image: &dpu[1],
+                signature: &dpu[2],
+            },
+            nvdec_segments: &nvdec[0],
+            nvdec_image: &nvdec[1],
+            nvdec_signature: &nvdec[2],
+            dpu_hwcfg: 0xc000,
+        };
+        shadow.resize(0x10_0000, 0xcc);
+        assert_eq!(
+            compose_pmu_clients(
+                graphics(&fecs),
+                graphics(&gpccs),
+                input,
+                Some(&auxiliary),
+                WPR_BASE,
+                &mut shadow,
+            ),
+            Ok(0x10_0000)
+        );
+        // The installed Linux GR images have shorter code sections than the
+        // stock driver images. The following Falcon image starts still match.
+        for (index, (id, lsb, image, descriptor)) in [
+            (4, 0x300, 0x1000, 0x38e00),
+            (3, 0x39300, 0x3a000, 0x3dc00),
+            (2, 0x3dd00, 0x3e000, 0x44600),
+            (1, 0x44700, 0x45000, 0x56d00),
+            (0, 0x56e00, 0x57000, 0xa0500),
+            (7, 0xa0600, 0xa1000, 0xd7100),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(word(&shadow, 24 * index), id);
+            assert_eq!(word(&shadow, 24 * index + 4), lsb);
+            assert_eq!(word(&shadow, lsb as usize + 0xc0), image);
+            assert_eq!(word(&shadow, lsb as usize + 0xd4), descriptor);
+        }
+        assert_eq!(word(&shadow, 6 * 24), u32::MAX);
+        assert_eq!(&shadow[0x1000..0x39300], &nvdec[1]);
+        assert_eq!(&shadow[0x45000..0x56d00], &dpu[1]);
+        let boot = &shadow[0x56d00..0x56d54];
+        assert_eq!(qword(boot, 0x24), WPR_BASE + 0x45100);
+        assert_eq!(qword(boot, 0x40), WPR_BASE + 0x51000);
+        assert_eq!(word(boot, 0x50), 0x5fe0);
+    }
 }
 
 #[test]
