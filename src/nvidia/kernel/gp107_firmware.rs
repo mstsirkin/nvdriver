@@ -3,7 +3,7 @@ use core::{ffi::c_void, num::NonZeroUsize, ptr::NonNull};
 use nv_rs_core::dma::{Backend, Backing, DeviceMapping};
 use nv_rs_core::gpu::{
     acr_inputs::{FLUSH_ADDRESS_REGISTER, FLUSH_ADDRESS_SHIFT, FLUSH_BYTES},
-    gp107_acr::{self, AcrFirmware},
+    gp107_acr::{self, AcrFirmware, StockLoad},
     gp107_pmu_init::Framebuffer,
     gp107_sec2::{self, GP107_SEC2 as SEC2},
     firmware_pack::Pack,
@@ -94,12 +94,49 @@ impl Graphics {
 }
 
 pub(crate) struct PreparedFirmware {
-    load_ucode: FirmwareBytes,
+    load_ucode: LoadUcode,
     load_boot: FirmwareBytes,
     shadow: ImageBuffer,
     load: ImageBuffer,
     unload: FirmwareBytes,
     unload_boot: FirmwareBytes,
+}
+
+const STOCK_ACR_RECORDS: [(u32, usize); 6] = [
+    (0x114fcb0, 0x4300),
+    (0x114fcc8, 0x24),
+    (0x114fce0, 0x10),
+    (0x114fcf8, 0x10),
+    (0x114fd10, 0x04),
+    (0x114fd28, 0x04),
+];
+
+enum LoadUcode {
+    Linux(FirmwareBytes),
+    Stock(ImageBuffer),
+}
+
+impl LoadUcode {
+    #[inline(never)]
+    fn parse<'a>(&'a self, boot: &'a FirmwareBytes) -> Result<AcrFirmware<'a>, i32> {
+        let acr = match self {
+            Self::Linux(image) => AcrFirmware::parse(image.bytes(), boot.bytes()),
+            Self::Stock(records) => {
+                let mut rest = records.bytes();
+                let [image, layout, production, debug, patch_location, patch_index] =
+                    STOCK_ACR_RECORDS.map(|(_, size)| {
+                        let (record, tail) = rest.split_at(size);
+                        rest = tail;
+                        record
+                    });
+                AcrFirmware::parse_stock_load(
+                    &StockLoad { image, layout, production, debug, patch_location, patch_index },
+                    boot.bytes(),
+                )
+            }
+        };
+        acr.map_err(|_| -22)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -125,6 +162,7 @@ pub(crate) unsafe fn prepare(
     shadow_address: u64,
     debug_device: bool,
     pmu_probe: Option<PmuProbeRegisters>,
+    pmu_init: bool,
 ) -> Result<PreparedFirmware, i32> {
     let fecs = Graphics::request(pci, [
         gp107_file!("gr/fecs_bl"), gp107_file!("gr/fecs_inst"),
@@ -153,8 +191,12 @@ pub(crate) unsafe fn prepare(
         return Err(-22);
     }
     let boot = FirmwareBytes::request(pci, gp107_file!("acr/bl"))?;
-    let ucode = FirmwareBytes::request(pci, gp107_file!("acr/ucode_load"))?;
-    let acr = AcrFirmware::parse(ucode.bytes(), boot.bytes()).map_err(|_| -22)?;
+    let ucode = if pmu_init {
+        request_stock_acr(pci)?
+    } else {
+        LoadUcode::Linux(FirmwareBytes::request(pci, gp107_file!("acr/ucode_load"))?)
+    };
+    let acr = ucode.parse(&boot)?;
     let mut load = ImageBuffer::allocate(acr.image_size())?;
     acr.prepare_load(shadow_address, protected_address, used, debug_device, load.bytes_mut())
         .map_err(|_| -22)?;
@@ -163,6 +205,27 @@ pub(crate) unsafe fn prepare(
     let unload_boot = FirmwareBytes::request(pci, gp107_file!("acr/unload_bl"))?;
     AcrFirmware::parse(unload.bytes(), unload_boot.bytes()).map_err(|_| -22)?;
     Ok(PreparedFirmware { load_ucode: ucode, load_boot: boot, shadow, load, unload, unload_boot })
+}
+
+#[inline(never)]
+unsafe fn request_stock_acr(pci: *mut c_void) -> Result<LoadUcode, i32> {
+    let loaded = LoadedPack::request_gp107_acr(pci).map_err(|error| match error {
+        firmware_pack::Error::Request(errno) => errno,
+        firmware_pack::Error::Format(_) => -22,
+    })?;
+    let pack = loaded.pack().map_err(|_| -22)?;
+    let mut records = ImageBuffer::allocate(STOCK_ACR_RECORDS.iter().map(|entry| entry.1).sum())?;
+    let mut output = records.bytes_mut();
+    for (key, size) in STOCK_ACR_RECORDS {
+        let record = decode_probe_asset(&pack, key)?;
+        let record = record.bytes().filter(|bytes| bytes.len() == size).ok_or(-22)?;
+        let (target, tail) = output.split_at_mut(size);
+        for (byte, source) in target.iter_mut().zip(record) {
+            *byte = core::hint::black_box(*source);
+        }
+        output = tail;
+    }
+    Ok(LoadUcode::Stock(records))
 }
 
 #[inline(never)]
@@ -555,8 +618,9 @@ fn stage_falcon_bootloader(
         }
     }
 
-    let mut descriptor = [0; 76];
-    acr.boot_descriptor(CODE_VA, &mut descriptor).map_err(|_| -22)?;
+    let mut descriptor = [0; 84];
+    let descriptor = &mut descriptor[..acr.boot_descriptor_bytes()];
+    acr.boot_descriptor(CODE_VA, descriptor).map_err(|_| -22)?;
     guard.write(base + 0x1c0, 1 << 24)?;
     for word in descriptor.chunks_exact(4) {
         guard.write(base + 0x1c4, get_word(word))?;
@@ -650,8 +714,7 @@ impl PreparedFirmware {
         instance_image(instance, code, CODE_VA, self.load.size, 0, page_tables.bytes_mut())?;
         verify_image(guard, shadow, self.shadow.bytes(), None)?;
         verify_image(guard, code, self.load.bytes(), None)?;
-        let acr = AcrFirmware::parse(self.load_ucode.bytes(), self.load_boot.bytes())
-            .map_err(|_| -22)?;
+        let acr = self.load_ucode.parse(&self.load_boot)?;
         verify_image(guard, instance, page_tables.bytes(), Some(&acr))?;
         Ok((self.shadow.size + self.load.size + INSTANCE_BYTES) as u32)
     }
@@ -1567,7 +1630,7 @@ impl PreparedFirmware {
         // of which SEC2 signature was selected for ACR load.
         let pmu_debug = guard.read(PMU + 0xc08)? & (1 << 20) != 0;
         let unload = AcrFirmware::parse(self.unload.bytes(), self.unload_boot.bytes()).map_err(|_| -22)?;
-        let acr = AcrFirmware::parse(self.load_ucode.bytes(), self.load_boot.bytes()).map_err(|_| -22)?;
+        let acr = self.load_ucode.parse(&self.load_boot)?;
         let mut unload_image = ImageBuffer::allocate(unload.image_size())?;
         unload.prepare_unload(pmu_debug, unload_image.bytes_mut()).map_err(|_| -22)?;
         let mut page_tables = ImageBuffer::allocate(INSTANCE_BYTES)?;

@@ -1869,7 +1869,6 @@ fn boot_maxwell_pascal_pre_gsp(
         if fb_bytes <= 512 << 20 {
             return Err(-19);
         }
-        let debug = guard.read(0x8_7408)? & 0x0010_0000 != 0;
         let vram_probe = unsafe { nv_rs_gp107_vram_probe() };
         let acr_probe = unsafe { nv_rs_gp107_acr_probe() };
         let pmu_probe = if unsafe { nv_rs_gp107_pmu_firmware_probe() } {
@@ -1887,9 +1886,13 @@ fn boot_maxwell_pascal_pre_gsp(
         if pmu_init && pmu_probe.is_none() {
             return Err(-22);
         }
+        // The stock Pascal signer selects through the PMU fuse
+        // (_nv016965rm -> _nv052308rm). The legacy loader uses SEC2.
+        let debug_register = if pmu_init { 0x10_ac08 } else { 0x8_7408 };
+        let debug = guard.read(debug_register)? & 0x0010_0000 != 0;
         drop(guard);
         let shadow = fb_bytes.checked_sub(0x0800_0000).ok_or(-19)?;
-        let firmware = unsafe { crate::gp107_firmware::prepare(pci, shadow, debug, pmu_probe)? };
+        let firmware = unsafe { crate::gp107_firmware::prepare(pci, shadow, debug, pmu_probe, pmu_init)? };
         let (wpr_bytes, load_bytes, unload_bytes) = firmware.sizes()?;
         unsafe {
             nv_rs_bringup_note(pci, 0x4c47_0010, wpr_bytes);
