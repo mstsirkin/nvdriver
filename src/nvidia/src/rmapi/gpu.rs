@@ -4808,7 +4808,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             Ok(device) => device,
             Err(status) => return status,
         };
-        if (object.class == channel::CLASS_GP107_CHANNEL) != self.engine.is_gp107(device.gpu_id) {
+        if self.engine.is_gp107(device.gpu_id) && object.class != channel::CLASS_GP107_CHANNEL {
             return status::NOT_SUPPORTED;
         }
         let parent_is_group = self

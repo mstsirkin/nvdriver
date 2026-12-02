@@ -1737,7 +1737,8 @@ impl<A: RmAlloc> Table<A> {
                     .preallocated_userd(request.gpu, id)
                     .map(|address| (None, address))
                     .or_else(|| {
-                        matches!(request.class, CLASS_CHANNEL_MAXWELL | CLASS_CHANNEL_PASCAL)
+                        (!engine.is_gp107(request.gpu)
+                            && matches!(request.class, CLASS_CHANNEL_MAXWELL | CLASS_CHANNEL_PASCAL))
                             .then(|| {
                                 let slot_offset = u64::from(id) * fifo::USERD_BYTES as u64;
                                 (None, slot_offset)
