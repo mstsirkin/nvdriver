@@ -88,6 +88,8 @@ pub struct GpuProperties {
     pub plc_supported: bool,
     /// Page sizes of the MMU mode (`hal->page_sizes()`), as a mask.
     pub page_sizes: u64,
+    /// The GPU supports replayable faults and uses the pre-Volta atomic policy.
+    pub supports_system_wide_atomics: bool,
 }
 
 impl GpuProperties {
@@ -103,6 +105,14 @@ impl GpuProperties {
             max_channel_va: 1 << 40,
             plc_supported: false,
             page_sizes: 0x1000 | 0x1_0000 | 0x20_0000,
+            supports_system_wide_atomics: false,
+        }
+    }
+
+    pub const fn pascal(id: u8, uuid: [u8; 16]) -> Self {
+        Self {
+            supports_system_wide_atomics: true,
+            ..Self::volta(id, uuid)
         }
     }
 }
@@ -417,6 +427,7 @@ struct ExternalMap {
 struct Gpu {
     properties: GpuProperties,
     va_space: Option<u64>,
+    system_wide_atomics_enabled: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -822,6 +833,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         self.gpus[slot] = Some(Gpu {
             properties,
             va_space: None,
+            system_wide_atomics_enabled: properties.supports_system_wide_atomics,
         });
         // uvm_va_range_register_gpu: only semaphore pools act.
         for index in 0..R {
@@ -2731,12 +2743,33 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 }
             }
             ioctl::UVM_ENABLE_SYSTEM_WIDE_ATOMICS | ioctl::UVM_DISABLE_SYSTEM_WIDE_ATOMICS => {
-                // uvm_policy.c:963: Volta+ sets scoped_atomics_supported = true -> NOT_SUPPORTED.
-                if self.gpu_by_uuid(&uuid(block, 0)).is_none() {
-                    status::INVALID_DEVICE
-                } else {
-                    status::NOT_SUPPORTED
+                let uuid = uuid(block, 0);
+                let Some(gpu) = self
+                    .gpus
+                    .iter_mut()
+                    .flatten()
+                    .find(|gpu| gpu.properties.uuid == uuid)
+                else {
+                    return Ok(status::INVALID_DEVICE);
+                };
+                if !gpu.properties.supports_system_wide_atomics {
+                    return Ok(status::NOT_SUPPORTED);
                 }
+                let enable = command == ioctl::UVM_ENABLE_SYSTEM_WIDE_ATOMICS;
+                // On enable, NVIDIA revokes atomic access on nonresident
+                // managed pages. The current backend cannot revoke those PTEs.
+                if enable
+                    && !gpu.system_wide_atomics_enabled
+                    && self
+                        .ranges
+                        .iter()
+                        .flatten()
+                        .any(|range| matches!(range.kind, RangeKind::Managed { .. }))
+                {
+                    return Ok(status::NOT_SUPPORTED);
+                }
+                gpu.system_wide_atomics_enabled = enable;
+                status::OK
             }
             ioctl::UVM_TOOLS_FLUSH_EVENTS
             | ioctl::UVM_CLEAN_UP_ZOMBIE_RESOURCES

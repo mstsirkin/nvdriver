@@ -2,12 +2,21 @@
 import copy
 import json
 from pathlib import Path
+import re
 import sys
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools/vm"))
-from guest_results import validate_guest_results
+from guest_results import RMAPI_USER_CHECKS, validate_guest_results
+
+
+def recorded_check_count(serial):
+    counts = re.findall(r'^NV_RS_VM_RMAPI_PASS \{"checks":(\d+),', serial, re.M)
+    if counts == ["457", "457"]:
+        # The committed captures predate the SubdeviceDiag allocation check.
+        return 457
+    return RMAPI_USER_CHECKS
 
 
 class ResultGate(unittest.TestCase):
@@ -15,9 +24,13 @@ class ResultGate(unittest.TestCase):
         report = json.loads((ROOT / "reports/vm-adapter-validation.json").read_text())
         serial = (ROOT / "reports/vm-adapter-serial.log").read_text()
         results = report["guest_results"]
+        checks = recorded_check_count(serial)
+
+        def validate_recorded_results(results, serial, iommu):
+            return validate_guest_results(results, serial, iommu, rmapi_user_checks=checks)
 
         with self.subTest(row=None):
-            self.assertTrue(validate_guest_results([None, results[1]], serial, False))
+            self.assertTrue(validate_recorded_results([None, results[1]], serial, False))
 
         for field, value in (
             ("irq_mode", 2.0),
@@ -31,20 +44,27 @@ class ResultGate(unittest.TestCase):
             with self.subTest(field=field, value=value):
                 modified = copy.deepcopy(results)
                 modified[0][field] = value
-                self.assertTrue(validate_guest_results(modified, serial, False))
+                self.assertTrue(validate_recorded_results(modified, serial, False))
 
         with self.subTest(rmapi="integer reported as a boolean"):
             modified_serial = serial.replace('"gpus":1', '"gpus":true', 1)
             self.assertNotEqual(modified_serial, serial)
-            self.assertTrue(validate_guest_results(results, modified_serial, False))
+            self.assertTrue(validate_recorded_results(results, modified_serial, False))
 
     def test_recorded_runs_and_tampered_evidence(self):
         for iommu, suffix in ((False, ""), (True, "-iommu")):
             report = json.loads((ROOT / f"reports/vm-adapter{suffix}-validation.json").read_text())
             serial = (ROOT / f"reports/vm-adapter{suffix}-serial.log").read_text()
             results = report["guest_results"]
+            checks = recorded_check_count(serial)
+
+            def validate_recorded_results(results, serial, iommu):
+                return validate_guest_results(results, serial, iommu, rmapi_user_checks=checks)
+
             with self.subTest(iommu=iommu, mutation="unchanged"):
-                self.assertEqual(validate_guest_results(results, serial, iommu), [])
+                self.assertEqual(validate_recorded_results(results, serial, iommu), [])
+                if checks != RMAPI_USER_CHECKS:
+                    self.assertTrue(validate_guest_results(results, serial, iommu))
             for field, value in (("checks", 143), ("checks", 145), ("rust_backing_checks", 34),
                                  ("native_memory_checks", 0), ("native_memory_checks", None), ("native_memory_checks", 23), ("native_memory_checks", 25), ("native_memory_checks", 24.0),
                                  ("gpu_cleanup_retries", 0), ("gpu_cleanup_retries", None),
@@ -68,17 +88,17 @@ class ResultGate(unittest.TestCase):
                 modified = copy.deepcopy(results)
                 modified[0][field] = value
                 with self.subTest(iommu=iommu, mutation=(field, value)):
-                    self.assertTrue(validate_guest_results(modified, serial, iommu))
+                    self.assertTrue(validate_recorded_results(modified, serial, iommu))
             for modified_serial in (serial.replace("NV_RS_VM_CLEAN_UNLOAD_4", "missing"),
                                     serial + "\nNV_RS_VM_FAIL injected\n",
                                     serial + "\nrefcount_t: underflow\n",
                                     serial + "\nBUG: scheduling while atomic\n",
                                     serial + "\nuse-after-free\n",
                                     serial.replace("NV_RS_VM_RMAPI_PASS", "missing", 1),
-                                    serial.replace('NV_RS_VM_RMAPI_PASS {"checks":457', 'NV_RS_VM_RMAPI_PASS {"checks":456', 1),
+                                    serial.replace(f'NV_RS_VM_RMAPI_PASS {{"checks":{checks}', f'NV_RS_VM_RMAPI_PASS {{"checks":{checks - 1}', 1),
                                     serial + "\nNV_RS_VM_RMAPI_FAIL line 1 errno 0\n"):
-                self.assertTrue(validate_guest_results(results, modified_serial, iommu))
-            self.assertTrue(validate_guest_results(results[:1], serial, iommu))
+                self.assertTrue(validate_recorded_results(results, modified_serial, iommu))
+            self.assertTrue(validate_recorded_results(results[:1], serial, iommu))
 
 
 if __name__ == "__main__":

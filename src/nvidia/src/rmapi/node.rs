@@ -653,6 +653,49 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if !matches!(parent.kind, Kind::Device | Kind::Subdevice) {
             return status::INVALID_OBJECT_PARENT;
         }
+        if target.kind == Kind::Channel {
+            let Some((gpu, chid)) =
+                self.classes
+                    .channels
+                    .mapped_userd_slot(client, handle, caller.owner)
+            else {
+                return status::NOT_SUPPORTED;
+            };
+            if gpu != parent.gpu_id {
+                return status::INVALID_OBJECT_PARENT;
+            }
+            let flags = match memory::map_flags(sent) {
+                Ok(flags) => flags,
+                Err(error) => return error,
+            };
+            if let Err(error) = memory::map_range(crate::fifo::USERD_BYTES as u64, offset, length) {
+                return error;
+            }
+            if !self.classes.memory.mapping_room() {
+                return status::INSUFFICIENT_RESOURCES;
+            }
+            let address = match os.map_userd(&memory::UserdMap {
+                owner: caller.owner,
+                gpu,
+                chid,
+                offset,
+                length,
+                descriptor,
+                protection: memory::map_protection(flags),
+            }) {
+                Ok(address) => address,
+                Err(error) => return error,
+            };
+            top[32..40].copy_from_slice(&address.to_le_bytes());
+            set_word(top, 44, flags);
+            let _ = self.classes.memory.add_mapping(memory::Mapping {
+                client,
+                memory: handle,
+                address,
+                video: true,
+            });
+            return status::OK;
+        }
         let object = match target.kind {
             Kind::Memory => match self.classes.memory.find(client, handle) {
                 Some(object) => object,
@@ -929,13 +972,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         map_len,
                         |cur, phys, chunk| {
                             let dst_va = va.checked_add(cur).ok_or(status::NO_MEMORY)?;
-                            let st = engine.map_default_vram(
-                                gpu,
-                                dst_va,
-                                phys,
-                                chunk,
-                                pte_kind,
-                            );
+                            let st = engine.map_default_vram(gpu, dst_va, phys, chunk, pte_kind);
                             if st == status::OK {
                                 mapped_bytes = mapped_bytes.saturating_add(chunk);
                                 Ok(())
@@ -2024,7 +2061,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             engine,
             nested: &mut [],
         };
-        self.server.close_owner(owner, &mut bound)
+        let result = self.server.close_owner(owner, &mut bound);
+        self.classes.channels.close_userd_pages(owner);
+        result
     }
 
     /// A file of the device node with this minor number was opened. The first open

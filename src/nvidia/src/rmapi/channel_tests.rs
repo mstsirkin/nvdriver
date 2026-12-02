@@ -48,6 +48,8 @@ fn test_runlist(engine: u32) -> Option<u32> {
 /// The hardware side for tests: a log of every effect, in order.
 pub(super) struct RecordingEngine {
     pub present: bool,
+    pub gp107: bool,
+    gp107_has_gr_main: bool,
     pub kernel: KernelIds,
     pub policy: RamfcPolicy,
     pub time: u64,
@@ -60,6 +62,7 @@ pub(super) struct RecordingEngine {
     pub scrub_rebuild_runlist: Option<u32>,
     pub timeslice: Option<(u8, u8)>,
     pub dummy: Option<u64>,
+    pub userd_pool: Option<u64>,
     instances: u64,
 }
 
@@ -67,6 +70,8 @@ impl Default for RecordingEngine {
     fn default() -> Self {
         Self {
             present: true,
+            gp107: false,
+            gp107_has_gr_main: false,
             kernel: KernelIds {
                 channel_blocks: 0,
                 groups: 0,
@@ -85,6 +90,7 @@ impl Default for RecordingEngine {
             scrub_rebuild_runlist: None,
             timeslice: None,
             dummy: None,
+            userd_pool: None,
             instances: 0,
         }
     }
@@ -109,10 +115,36 @@ impl Engine for RecordingEngine {
     fn present(&self, _: u32) -> bool {
         self.present
     }
+    fn is_gp107(&self, _: u32) -> bool {
+        self.gp107
+    }
+    fn gp107_has_gr_main(&self, _: u32, _: u32) -> bool {
+        self.gp107_has_gr_main
+    }
+    fn gp107_write_compute_preemption(
+        &mut self,
+        _: u32,
+        group: u32,
+        quiesce: bool,
+        mode: crate::gpu::cilp_preempt::ComputePreemptMode,
+    ) -> NvStatus {
+        self.log.push(format!(
+            "compute-preemption group={group:x} quiesce={quiesce} mode={}",
+            mode as u32
+        ));
+        self.result("compute-preemption")
+    }
     fn kernel_ids(&mut self, _: u32) -> KernelIds {
         self.kernel
     }
+    fn preallocated_userd(&mut self, _: u32, channel: u32) -> Option<u64> {
+        self.userd_pool
+            .map(|base| base + u64::from(channel) * fifo::USERD_BYTES as u64)
+    }
     fn engine_runlist(&mut self, _: u32, engine: u32) -> Option<u32> {
+        if self.gp107 && matches!(engine, 11 | 12) {
+            return Some(engine - 6);
+        }
         test_runlist(engine)
     }
     fn ramfc_policy(&mut self, _: u32) -> RamfcPolicy {
@@ -353,6 +385,7 @@ impl Engine for RecordingEngine {
 pub(super) struct TestOs {
     tokens: u64,
     pub stored: BTreeMap<(OsToken, u64), Vec<u8>>,
+    userd_bar1: Option<u64>,
 }
 
 impl OsMemory for TestOs {
@@ -408,6 +441,11 @@ impl OsMemory for TestOs {
         Err(status::NO_MEMORY)
     }
     fn unmap_video(&mut self, _: u32, _: u64) {}
+    fn map_userd(&mut self, map: &memory::UserdMap) -> Result<u64, NvStatus> {
+        self.userd_bar1
+            .map(|base| base + u64::from(map.chid) * fifo::USERD_BYTES as u64 + map.offset)
+            .ok_or(status::NOT_SUPPORTED)
+    }
     fn map_register(
         &mut self,
         _: u32,
@@ -740,7 +778,12 @@ impl World {
         );
     }
     fn channel(&mut self, group: u32, handle: u32, params: &ChannelParams) -> (u32, Vec<u8>) {
-        self.alloc(group, handle, channel::CLASS_CHANNEL, &params.bytes())
+        let class = if self.engine.gp107 {
+            channel::CLASS_GP107_CHANNEL
+        } else {
+            channel::CLASS_CHANNEL
+        };
+        self.alloc(group, handle, class, &params.bytes())
     }
     fn id(&self, handle: u32) -> u32 {
         self.node
@@ -916,6 +959,642 @@ fn share_ids_and_the_page_directory_precondition() {
     assert_eq!(world.free(first_sync), 0);
     assert_eq!(share(&mut world, 0, 0).1, 0);
     assert!(world.engine.take().len() == 1);
+}
+
+#[test]
+fn channel_uses_driver_owned_userd_when_no_memory_handle_is_supplied() {
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    let params = ChannelParams {
+        userd: 0,
+        userd_offset: 0,
+        ..ChannelParams::workload(0, NOTIFIER, SHARE)
+    };
+    assert_eq!(world.channel(TSG, CH0, &params).0, status::NOT_SUPPORTED.0);
+
+    // NVIDIA's driver protects all eight slots sharing a CPU page under one owner.
+    // The first page here belongs to the kernel.
+    world.engine.kernel.channel_blocks = 1;
+    world.engine.userd_pool = Some(0xfee0_0000);
+    assert_eq!(world.channel(TSG, CH0, &params).0, 0);
+    let channel = world
+        .node
+        .classes
+        .channels
+        .channel(world.client, CH0)
+        .unwrap();
+    assert_eq!(channel.id, 8);
+    assert_eq!(channel.userd_memory, 0);
+    assert_eq!(channel.userd_base, None);
+    assert_eq!(channel.userd, 0xfee0_1000);
+    assert_eq!(
+        world.engine.word(channel.instance.address, 8),
+        Some(0xfee0_1000)
+    );
+    assert_eq!(world.free(CH0), 0);
+}
+
+#[test]
+fn gp107_channel_uses_the_pascal_base_directory() {
+    let mut world = World::new();
+    world.engine.gp107 = true;
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, NOTIFIER, SHARE))
+            .0,
+        0
+    );
+    let instance = world
+        .node
+        .classes
+        .channels
+        .channel(world.client, CH0)
+        .unwrap()
+        .instance
+        .address;
+    assert_eq!(
+        world.engine.word(instance, 0x200),
+        Some(DIRECTORY.address as u32 | 0xc30)
+    );
+    assert_eq!(world.engine.word(instance, 0x204), Some(7));
+    assert_eq!(world.engine.word(instance, 0x298), None);
+    assert_eq!(world.engine.word(instance, 0x2a0), None);
+}
+
+#[test]
+fn gp107_fifo_class_is_selected_only_for_gp107() {
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    let params = ChannelParams::workload(0, NOTIFIER, SHARE).bytes();
+    assert_eq!(
+        world
+            .alloc(TSG, CH0, channel::CLASS_GP107_CHANNEL, &params)
+            .0,
+        status::NOT_SUPPORTED.0
+    );
+    world.engine.gp107 = true;
+    let gpu = world.node.gpus.facts_mut(GPU).unwrap();
+    gpu.boot0 = 0x1370_00a1;
+    gpu.pci_device_id = 0x1cba_10de;
+    assert_eq!(
+        world.alloc(TSG, CH0, channel::CLASS_CHANNEL, &params).0,
+        status::NOT_SUPPORTED.0
+    );
+    assert_eq!(
+        world
+            .alloc(TSG, CH0, channel::CLASS_GP107_CHANNEL, &params)
+            .0,
+        0
+    );
+}
+
+#[test]
+fn gp107_compute_preemption_targets_only_the_client_tsg_image() {
+    use crate::gpu::cilp_preempt::ComputePreemptMode;
+    let mut world = World::new();
+    world.engine.gp107 = true;
+    let gpu = world.node.gpus.facts_mut(GPU).unwrap();
+    gpu.boot0 = 0x1370_00a1;
+    gpu.pci_device_id = 0x1cba_10de;
+    world.compute_group(TSG, SHARE);
+    let channel = ChannelParams::workload(0, NOTIFIER, SHARE);
+    assert_eq!(world.channel(TSG, CH0, &channel).0, 0);
+    assert_eq!(
+        world
+            .alloc(CH0, 0x5c00_0050, channel::CLASS_GP107_COMPUTE, &[0; 16])
+            .0,
+        0
+    );
+    world.engine.take();
+
+    let command = super::gpu::CMD_GR_SET_CTXSW_PREEMPTION_MODE;
+    let mut params = [0; 32];
+    put(&mut params, 0, 1);
+    put(&mut params, 4, TSG);
+    put(&mut params, 12, 1);
+    let (result, reply) = world.control(SUBDEVICE, command, &params);
+    assert_eq!((result, reply.as_slice()), (0, params.as_slice()));
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .channel_info(world.client, CH0)
+            .unwrap()
+            .compute_preemption,
+        ComputePreemptMode::Cta
+    );
+    assert!(world.engine.take().is_empty());
+
+    world.engine.gp107_has_gr_main = true;
+    assert!(world
+        .node
+        .classes
+        .channels
+        .set_context_bound(world.client, CH0, true));
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    world.engine.take();
+    let info = world
+        .node
+        .classes
+        .channels
+        .channel_info(world.client, CH0)
+        .unwrap();
+    put(&mut params, 12, 2);
+    assert_eq!(world.control(SUBDEVICE, command, &params).0, 0);
+    assert_eq!(
+        world.engine.take(),
+        [
+            format!("disable ch={:x}", info.id),
+            format!(
+                "compute-preemption group={:x} quiesce=true mode=2",
+                info.group_id
+            ),
+            format!("enable ch={:x}", info.id),
+        ]
+    );
+
+    put(&mut params, 12, 3);
+    assert_eq!(
+        world.control(SUBDEVICE, command, &params).0,
+        status::INVALID_ARGUMENT.0
+    );
+    assert!(world.engine.take().is_empty());
+    world.engine.fail = Some(("compute-preemption", NvStatus(0x65)));
+    put(&mut params, 12, 0);
+    assert_eq!(world.control(SUBDEVICE, command, &params).0, 0x65);
+    assert_eq!(
+        world.engine.take().last(),
+        Some(&format!("enable ch={:x}", info.id))
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .channel_info(world.client, CH0)
+            .unwrap()
+            .compute_preemption,
+        ComputePreemptMode::Cilp
+    );
+}
+
+#[test]
+fn gp107_reports_pascal_compute_class_and_graphics_engine() {
+    let mut world = World::new();
+    world.engine.gp107 = true;
+    world.compute_group(TSG, SHARE);
+    let params = ChannelParams::workload(0, NOTIFIER, SHARE);
+    assert_eq!(world.channel(TSG, CH0, &params).0, 0);
+    let object = 0x5c00_0050;
+    let compute = [0; 16];
+    assert_eq!(
+        world
+            .alloc(CH0, object, channel::CLASS_GP107_COMPUTE, &compute)
+            .0,
+        0
+    );
+    let mut params = [0; 16];
+    put(&mut params, 0, object);
+    let (status, reply) = world.control(CH0, channel::CMD_CLASS_ENGINE_ID, &params);
+    assert_eq!(status, 0);
+    assert_eq!(word(&reply, 4), channel::CLASS_GP107_COMPUTE);
+    assert_eq!(word(&reply, 8), channel::CLASS_GP107_COMPUTE);
+    assert_eq!(word(&reply, 12), 1);
+    assert_eq!(world.free(object), 0);
+    assert_eq!(
+        world
+            .alloc(CH0, object, channel::CLASS_GP107_COPY, &copy_params(0, 1))
+            .0,
+        0
+    );
+    let (status, reply) = world.control(CH0, channel::CMD_CLASS_ENGINE_ID, &params);
+    assert_eq!(status, 0);
+    assert_eq!(word(&reply, 4), channel::CLASS_GP107_COPY);
+    assert_eq!(word(&reply, 8), channel::CLASS_GP107_COPY);
+    assert_eq!(word(&reply, 12), 10);
+}
+
+#[test]
+fn gp107_debugger_exception_masks_follow_context_and_session_lifetimes() {
+    use super::gpu::{CLASS_DEBUGGER, CMD_DEBUG_SET_EXCEPTION_MASK};
+    let mut world = World::new();
+    world.engine.gp107 = true;
+    world.compute_group(TSG, SHARE);
+    let channel = ChannelParams::workload(0, NOTIFIER, SHARE);
+    assert_eq!(world.channel(TSG, CH0, &channel).0, 0);
+    let compute = 0x5c00_0050;
+    assert_eq!(
+        world
+            .alloc(CH0, compute, channel::CLASS_GP107_COMPUTE, &[0; 16])
+            .0,
+        0
+    );
+    let first = compute + 1;
+    let second = compute + 2;
+    let mut params = [0; 12];
+    put(&mut params, 4, world.client);
+    put(&mut params, 8, compute);
+    let context = world
+        .node
+        .classes
+        .channels
+        .group(world.client, TSG)
+        .unwrap()
+        .graphics_context;
+
+    assert_eq!(world.alloc(DEVICE, first, CLASS_DEBUGGER, &params).0, 0);
+    assert_eq!(
+        world
+            .node
+            .classes
+            .debugger_exception_mask(world.client, first),
+        Some(0xffff)
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .debugger_context_exception_mask(world.client, context),
+        0x3f
+    );
+
+    let captured = 0x3au32.to_le_bytes();
+    assert_eq!(
+        world.control(first, CMD_DEBUG_SET_EXCEPTION_MASK, &captured),
+        (0, captured.to_vec())
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .debugger_context_exception_mask(world.client, context),
+        0x3a
+    );
+    assert_eq!(
+        world
+            .control(
+                first,
+                CMD_DEBUG_SET_EXCEPTION_MASK,
+                &0x10000u32.to_le_bytes()
+            )
+            .0,
+        status::INVALID_ARGUMENT.0
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .debugger_exception_mask(world.client, first),
+        Some(0x3a)
+    );
+
+    assert_eq!(world.alloc(DEVICE, second, CLASS_DEBUGGER, &params).0, 0);
+    assert_eq!(
+        world
+            .control(
+                second,
+                CMD_DEBUG_SET_EXCEPTION_MASK,
+                &0x8007u32.to_le_bytes()
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .debugger_exception_mask(world.client, second),
+        Some(0x8007)
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .debugger_context_exception_mask(world.client, context),
+        0x3f
+    );
+    assert_eq!(world.free(first), 0);
+    assert_eq!(
+        world
+            .node
+            .classes
+            .debugger_context_exception_mask(world.client, context),
+        7
+    );
+    assert_eq!(world.free(compute), 0);
+    assert_eq!(
+        world
+            .node
+            .classes
+            .debugger_exception_mask(world.client, second),
+        None
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .debugger_context_exception_mask(world.client, context),
+        0
+    );
+}
+
+#[test]
+fn gp107_direct_copy_channel_has_no_hardware_group() {
+    let mut world = World::new();
+    world.engine.gp107 = true;
+    let params = ChannelParams {
+        space: SPACE,
+        ..ChannelParams::workload(0, NOTIFIER, 0)
+    };
+    assert_eq!(world.channel(DEVICE, CH0, &params).0, 0);
+    assert_eq!(
+        world
+            .alloc(
+                CH0,
+                0x5c00_0050,
+                channel::CLASS_GP107_COPY,
+                &copy_params(0, 2)
+            )
+            .0,
+        0
+    );
+    world.engine.take();
+    assert_eq!(
+        world
+            .control(CH0, channel::CMD_CHANNEL_SCHEDULE, &[1, 0, 0])
+            .0,
+        0
+    );
+    let ops = world.engine.take();
+    assert!(ops.iter().any(|op| op.starts_with("runlist-channel ")));
+    assert!(ops.iter().any(|op| op == "runlist-submit rl=5"));
+    assert!(!ops.iter().any(|op| op.starts_with("runlist-group ")));
+    assert_eq!(world.free(CH0), 0);
+    let ops = world.engine.take();
+    assert!(ops.iter().any(|op| op == "runlist-submit rl=5"));
+    assert!(!ops.iter().any(|op| op.starts_with("preempt ")));
+}
+
+#[test]
+fn cuda_discovery_reports_the_captured_p2000_class_list() {
+    let mut world = World::new();
+    let gpu = world.node.gpus.facts_mut(GPU).unwrap();
+    gpu.boot0 = 0x1370_00a1;
+    gpu.pci_device_id = 0x1cba_10de;
+    gpu.display_fuse = None;
+    gpu.uuid = [0x5a; 16];
+
+    let (status, reply) = world.control(DEVICE, super::gpu::CMD_CLASS_LIST, &[0; 804]);
+    assert_eq!(status, 0);
+    assert_eq!(word(&reply, 0), 105);
+    assert_eq!(word(&reply, 4), 0xf);
+    assert_eq!(word(&reply, 4 + 29 * 4), 0);
+    assert_eq!(word(&reply, 4 + 99 * 4), channel::CLASS_GP107_CHANNEL);
+    assert_eq!(word(&reply, 4 + 100 * 4), channel::CLASS_GP107_COMPUTE);
+    let (status, reply) = world.control(DEVICE, super::gpu::CMD_NUM_SUBDEVICES, &[0; 4]);
+    assert_eq!((status, word(&reply, 0)), (0, 1));
+    let (status, reply) = world.control(SUBDEVICE, super::gpu::CMD_ARCH_INFO, &[0; 16]);
+    assert_eq!((status, word(&reply, 0), word(&reply, 4)), (0, 0x130, 7));
+    let (status, reply) = world.control(SUBDEVICE, super::gpu::CMD_PCI_INFO, &[0; 16]);
+    assert_eq!((status, word(&reply, 0)), (0, 0x1cba_10de));
+    let mut input = [0; 268];
+    put(&mut input, 4, 2);
+    let (status, reply) = world.control(SUBDEVICE, super::gpu::CMD_GPU_GID_INFO, &input);
+    assert_eq!((status, word(&reply, 8)), (0, 16));
+    assert_eq!(reply[12..28], [0x5a; 16]);
+}
+
+#[test]
+fn gp107_cuda_limit_is_counted_per_device() {
+    let mut world = World::new();
+    let gpu = world.node.gpus.facts_mut(GPU).unwrap();
+    gpu.boot0 = 0x1370_00a1;
+    gpu.pci_device_id = 0x1cba_10de;
+
+    let other = DEVICE + 0x100;
+    let mut params = [0; 56];
+    put(&mut params, 4, world.client);
+    params[48] = 2;
+    assert_eq!(
+        world
+            .alloc(world.client, other, super::gpu::CLASS_DEVICE, &params)
+            .0,
+        0
+    );
+
+    let command = super::gpu::CMD_PERF_SET_CUDA_LIMIT;
+    assert_eq!(world.control(DEVICE, command, &[1]).0, status::OK.0);
+    assert_eq!(
+        world.control(other, command, &[0]).0,
+        status::INVALID_REQUEST.0
+    );
+    assert_eq!(world.control(DEVICE, command, &[0]).0, status::OK.0);
+    assert_eq!(
+        world.control(DEVICE, command, &[0]).0,
+        status::INVALID_REQUEST.0
+    );
+}
+
+#[test]
+fn p2000_framebuffer_queries_report_detected_capacity_and_board_properties() {
+    let mut world = World::new();
+    let gpu = world.node.gpus.facts_mut(GPU).unwrap();
+    gpu.boot0 = 0x1370_00a1;
+    gpu.pci_device_id = 0x1cba_10de;
+    gpu.gp107_framebuffer_bytes = Some(4 << 30);
+    gpu.video = Some(VideoRegion {
+        base: 0,
+        last: (4 << 30) - (512 << 20) - 1,
+    });
+    let mut params = [0; 1028];
+    let expected = [
+        (0x8, 0x40_0000),
+        (0x9, 0x38_0000),
+        (0xb, 128),
+        (0xd, 8),
+        (0x1b, 0x10_0000),
+    ];
+    put(&mut params, 0, expected.len() as u32);
+    for (i, (index, _)) in expected.iter().enumerate() {
+        put(&mut params, 4 + i * 8, *index);
+    }
+    let (status, result) = world.control(SUBDEVICE, super::gpu::CMD_FB_INFO_V2, &params);
+    assert_eq!(status, 0);
+    for (i, (_, value)) in expected.iter().enumerate() {
+        assert_eq!(word(&result, 8 + i * 8), *value);
+    }
+}
+
+#[test]
+fn gp107_accepts_both_cuda_va_space_requests() {
+    let mut world = World::new();
+    world.engine.gp107 = true;
+    let gpu = world.node.gpus.facts_mut(GPU).unwrap();
+    gpu.boot0 = 0x1370_00a1;
+    gpu.pci_device_id = 0x1cba_10de;
+    for (i, (flags, base, size)) in [
+        (0x48, 0x1000u64, 0x1_ffff_ffff_f000),
+        (0, 0x0500_0000, 0x1_ffff_fb00_0000),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut params = [0; 56];
+        put(&mut params, 4, flags);
+        params[40..48].copy_from_slice(&base.to_le_bytes());
+        let (status, reply) = world.alloc(
+            DEVICE,
+            0x5c00_0060 + i as u32,
+            vaspace::CLASS_VASPACE,
+            &params,
+        );
+        assert_eq!(status, 0);
+        assert_eq!(u64::from_le_bytes(reply[8..16].try_into().unwrap()), size);
+        assert_eq!(u64::from_le_bytes(reply[40..48].try_into().unwrap()), base);
+    }
+}
+
+#[test]
+fn gp107_userd_mapping_keeps_the_page_with_its_control_owner() {
+    let mut world = World::new();
+    world.engine.gp107 = true;
+    world.engine.kernel.channel_blocks = 1;
+    world.engine.userd_pool = Some(0xfee0_0000);
+    world.compute_group(TSG, SHARE);
+    let params = ChannelParams {
+        userd: 0,
+        userd_offset: 0,
+        ..ChannelParams::workload(0, NOTIFIER, SHARE)
+    };
+    assert_eq!(world.channel(TSG, CH0, &params).0, 0);
+    assert_eq!(world.id(CH0), 8);
+    let mut query = [0u8; 12];
+    put(&mut query, 0, CH0);
+    let (result, reply) = world.control(world.client, memory::CMD_ADDR_SPACE_TYPE, &query);
+    assert_eq!((result, word(&reply, 8)), (0, memory::ADDR_SPACE_FBMEM));
+    let caller = world.who;
+    let mut map = [0u8; 0x38];
+    put(&mut map, 0, world.client);
+    put(&mut map, 4, SUBDEVICE);
+    put(&mut map, 8, CH0);
+    map[24..32].copy_from_slice(&0x200u64.to_le_bytes());
+    put(&mut map, 48, 5);
+    let (_, failed, _) = world.call(&caller, escape::RM_MAP_MEMORY, true, &map, &[], &mut []);
+    assert_eq!(word(&failed, 40), status::NOT_SUPPORTED.0);
+    world.os.userd_bar1 = Some(0x70_0fdf_0000);
+    let (rc, output, _) = world.call(&caller, escape::RM_MAP_MEMORY, true, &map, &[], &mut []);
+    assert_eq!((rc, word(&output, 40)), (0, 0));
+    assert_eq!(
+        u64::from_le_bytes(output[32..40].try_into().unwrap()),
+        0x70_0fdf_1000
+    );
+    assert_eq!(word(&output, 44), 0x0300_0000);
+    assert_eq!(world.free(CH0), 0);
+
+    let other = world.root(0x2000);
+    world.populate(other);
+    assert_eq!(
+        world
+            .alloc_in(
+                other,
+                DEVICE,
+                TSG,
+                channel::CLASS_GROUP,
+                &group_params(0, 0, 1)
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc_in(
+                other,
+                TSG,
+                SHARE,
+                channel::CLASS_SHARE,
+                &share_params(SPACE, 1, 0)
+            )
+            .0,
+        0
+    );
+    let allocate_other = |world: &mut World, handle| {
+        let result = world.alloc_in(
+            other,
+            TSG,
+            handle,
+            channel::CLASS_GP107_CHANNEL,
+            &params.bytes(),
+        );
+        assert_eq!(result.0, 0);
+        world
+            .node
+            .classes
+            .channels
+            .channel(other, handle)
+            .unwrap()
+            .id
+    };
+    assert_eq!(allocate_other(&mut world, CH0), 16);
+    world
+        .node
+        .close_full(&mut world.os, &mut world.engine, caller.owner);
+    assert_eq!(allocate_other(&mut world, CH0 + 1), 8);
+}
+
+#[test]
+fn gp107_client_ramfc_matches_stock_for_root_and_unprivileged_cuda() {
+    for admin in [false, true] {
+        let mut world = World::new();
+        world.who.admin = admin;
+        world.engine.gp107 = true;
+        world.engine.kernel.channel_blocks = 1;
+        world.engine.userd_pool = Some(0xfee0_0000);
+        world.compute_group(TSG, SHARE);
+        let params = ChannelParams {
+            gpfifo: 0x2_0020_0000,
+            userd: 0,
+            userd_offset: 0,
+            ..ChannelParams::workload(0, NOTIFIER, SHARE)
+        };
+        assert_eq!(world.channel(TSG, CH0, &params).0, 0);
+        let instance = world
+            .node
+            .classes
+            .channels
+            .channel(world.client, CH0)
+            .unwrap()
+            .instance
+            .address;
+        let stock = [
+            (0x08, 0xfee0_1000),
+            (0x10, 0xface),
+            (0x30, 0x7fff_f902),
+            (0x48, 0x0020_0000),
+            (0x4c, 0x000a_0002),
+            (0x84, 0x2040_0000),
+            (0x94, 0x3000_0001),
+            (0x9c, 0x100),
+            (0xe4, if admin { 0x20 } else { 0 }),
+            (0xe8, 8),
+            (0xf4, if admin { 0x100 } else { 0 }),
+            (0xf8, 0x1000_3080),
+        ];
+        for offset in (0..0x200).step_by(4) {
+            let expected = stock
+                .iter()
+                .find(|(address, _)| *address == offset)
+                .map_or(0, |(_, word)| *word);
+            assert_eq!(
+                world.engine.word(instance, offset).unwrap_or(0),
+                expected,
+                "RAMFC mismatch at {offset:#x}, admin={admin}"
+            );
+        }
+        assert_eq!(world.engine.word(instance, 0x218), None);
+        assert_eq!(world.engine.word(instance, 0x220), None);
+    }
 }
 
 #[test]
@@ -1241,6 +1920,7 @@ fn image_has_the_words_of_the_traced_kernel_channel() {
                 gpu: GPU,
                 admin: false,
                 owner: 1,
+                mapping_owner: 1,
                 params: &mut params,
                 internal: &generated,
             },
@@ -1977,6 +2657,7 @@ fn work_submit_token_writes_the_notifier() {
                 gpu: GPU,
                 admin: false,
                 owner: 1,
+                mapping_owner: 1,
                 params: &mut params,
                 internal: &generated,
             },
@@ -3476,6 +4157,11 @@ fn context_buffer_total_rule() {
         ]),
         0x1000 + 0x1000 + 0x2000 + 0x2_0000 + 0x2_0000 + 0x1000 + 0x1000
     );
+    let mut pascal = [buffer(0, 0); CONTEXT_BUFFERS];
+    let count = image::gp107_context_buffers(0x33b00, &mut pascal);
+    assert_eq!(count, 9);
+    assert_eq!(pascal[5], buffer(0x33b00, 0x1000));
+    assert_eq!(image::context_buffer_total(&pascal[..count]), 0x2cb000);
 }
 
 #[test]
