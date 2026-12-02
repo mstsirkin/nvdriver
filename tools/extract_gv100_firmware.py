@@ -84,13 +84,22 @@ GP107_PMU_RECORDS = (
     (0x23, 0x114f698, 0x49500, 0x1ec50, 0xb),
     (0, 0x114b120, 0xc0, 0xc0, 2),
 )
+# GP107 SEC2 Falcon prepare selects bundle 0x11404c8. Its version-2
+# signature names PMU firmware version 2; the older Linux firmware sig-1
+# names PMU version 4. Keep the signed pair from the same stock driver.
+GP107_SEC2_BUNDLE = 0x11404c8
+GP107_SEC2_RECORDS = (
+    (0x23, 0x1153af0, 0x36100, 0x159d1, 0xb),
+    (0x12, 0x1153b08, 0x290, 0x142, 0xb),
+    (0x27, 0x1153b20, 0xc0, 0xc0, 2),
+)
 PACK_DIRECTORY = Path("nvidia-rs/580.178.04")
 
 parser = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawTextHelpFormatter)
 parser.add_argument("--rm-object", type=Path, default=DEFAULT_OBJECT)
 parser.add_argument("--gp107-pmu", action="store_true",
-                    help="select the GP107 light-secure PMU assets instead of the GV100 pack")
+                    help="select the GP107 light-secure PMU and matching SEC2 assets")
 parser.add_argument("--out", type=Path)
 parser.add_argument("--manifest", type=Path)
 parser.add_argument("--check", action="store_true",
@@ -216,21 +225,26 @@ def gv100_records():
     return records
 
 
-def gp107_pmu_records():
-    bundle = GP107_PMU_BUNDLE
-    if word(bundle) != 2:
-        raise SystemExit("GP107 PMU bundle has an unexpected number of tags")
+def gp107_bundle_records(bundle, tag_count):
+    if word(bundle) != tag_count:
+        raise SystemExit(f"GP107 bundle {bundle:#x} has an unexpected number of tags")
     records = []
-    for index in range(2):
+    for index in range(tag_count):
         entry = bundle + 8 + 16 * index
         records.append(descriptor(pointers[entry + 8], bundle, word(entry)))
+    return records
+
+
+def gp107_pmu_records():
+    records = gp107_bundle_records(GP107_PMU_BUNDLE, 2)
     records.append(descriptor(GP107_PMU_RECORDS[-1][1]))
+    records += gp107_bundle_records(GP107_SEC2_BUNDLE, 3)
     fields = ("tag", "descriptor", "decoded_size", "stored_bytes", "flags")
     actual = tuple(tuple(record[field] for field in fields) for record in records)
-    if actual != GP107_PMU_RECORDS:
-        raise SystemExit("GP107 PMU firmware records differ from the selected Falcon descriptors")
+    if actual != GP107_PMU_RECORDS + GP107_SEC2_RECORDS:
+        raise SystemExit("GP107 firmware records differ from the selected PMU and SEC2 descriptors")
     if any(record["produced"] != record["decoded_size"] for record in records):
-        raise SystemExit("GP107 PMU firmware has an unexpected decoded size")
+        raise SystemExit("GP107 firmware has an unexpected decoded size")
     return records
 
 
