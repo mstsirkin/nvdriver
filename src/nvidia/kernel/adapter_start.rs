@@ -43,6 +43,8 @@ unsafe extern "C" {
     fn nv_rs_gp107_pmu_voltage_probe() -> bool;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_gp107_pmu_clock_probe() -> bool;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_runtime_park(pci: *mut core::ffi::c_void);
     fn nv_rs_bringup_level() -> u32;
     fn nv_rs_bringup_bar1() -> bool;
     fn nv_rs_runtime_engines() -> bool;

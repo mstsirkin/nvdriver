@@ -44,25 +44,27 @@ impl FirmwareBytes {
     /// `pci` is the live adapter token of the calling owner and the caller is
     /// in sleepable process context without spinlocks held.
     pub(crate) unsafe fn request(pci: *mut c_void, name: &[u8]) -> Result<Self, i32> {
-        if name.last() != Some(&0) {
-            return Err(-22);
-        }
-        let mut data = core::ptr::null();
-        let mut size = 0;
-        let mut handle = core::ptr::null_mut();
-        let error =
-            nv_rs_firmware_request(pci, name.as_ptr(), &mut data, &mut size, &mut handle);
-        if error != 0 {
-            return Err(error);
-        }
-        let (Some(handle), Some(data)) = (NonNull::new(handle), NonNull::new(data.cast_mut()))
-        else {
-            if !handle.is_null() {
-                nv_rs_firmware_release(handle);
+        unsafe {
+            if name.last() != Some(&0) {
+                return Err(-22);
             }
-            return Err(-5);
-        };
-        Ok(Self { handle, data, size })
+            let mut data = core::ptr::null();
+            let mut size = 0;
+            let mut handle = core::ptr::null_mut();
+            let error =
+                nv_rs_firmware_request(pci, name.as_ptr(), &mut data, &mut size, &mut handle);
+            if error != 0 {
+                return Err(error);
+            }
+            let (Some(handle), Some(data)) = (NonNull::new(handle), NonNull::new(data.cast_mut()))
+            else {
+                if !handle.is_null() {
+                    nv_rs_firmware_release(handle);
+                }
+                return Err(-5);
+            };
+            Ok(Self { handle, data, size })
+        }
     }
 
     pub(crate) fn bytes(&self) -> &[u8] {

@@ -15,7 +15,7 @@ const GPC_MMU_CONTROL: u32 = 0x418880;
 const MAX_GPCS: usize = 2;
 const MAX_TPCS_PER_GPC: u32 = 3;
 
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_os_schedule_tick();
     fn nv_rs_bringup_note(pci: *mut c_void, stage: u32, value: u32);
 }
@@ -27,19 +27,21 @@ pub(crate) struct NonContextInit {
 
 impl NonContextInit {
     pub(crate) unsafe fn request(pci: *mut c_void, with_golden: bool) -> Result<Self, i32> {
-        let data = FirmwareBytes::request(pci, b"nvidia/gp107/gr/sw_nonctx.bin\0")?;
-        let (rows, remainder) = data.bytes().as_chunks::<8>();
-        if rows.is_empty() || rows.len() > 4096 || !remainder.is_empty() {
-            return Err(-22);
-        }
-        for row in rows {
-            let address = u32::from_le_bytes([row[0], row[1], row[2], row[3]]);
-            if !(0x400000..0x420000).contains(&address) || address & 3 != 0 {
+        unsafe {
+            let data = FirmwareBytes::request(pci, b"nvidia/gp107/gr/sw_nonctx.bin\0")?;
+            let (rows, remainder) = data.bytes().as_chunks::<8>();
+            if rows.is_empty() || rows.len() > 4096 || !remainder.is_empty() {
                 return Err(-22);
             }
+            for row in rows {
+                let address = u32::from_le_bytes([row[0], row[1], row[2], row[3]]);
+                if !(0x400000..0x420000).contains(&address) || address & 3 != 0 {
+                    return Err(-22);
+                }
+            }
+            let golden = with_golden.then(|| GoldenInit::request(pci)).transpose()?;
+            Ok(Self { registers: data, golden })
         }
-        let golden = with_golden.then(|| GoldenInit::request(pci)).transpose()?;
-        Ok(Self { registers: data, golden })
     }
 
     pub(crate) fn initialize_context(
@@ -123,35 +125,37 @@ struct GoldenInit {
 
 impl GoldenInit {
     unsafe fn request(pci: *mut c_void) -> Result<Self, i32> {
-        let context = FirmwareBytes::request(pci, b"nvidia/gp107/gr/sw_ctx.bin\0")?;
-        let bundles = FirmwareBytes::request(pci, b"nvidia/gp107/gr/sw_bundle_init.bin\0")?;
-        let methods = FirmwareBytes::request(pci, b"nvidia/gp107/gr/sw_method_init.bin\0")?;
-        let (registers, remainder) = context.bytes().as_chunks::<12>();
-        if registers.is_empty() || registers.len() > 4096 || !remainder.is_empty() {
-            return Err(-22);
-        }
-        for record in registers {
-            let address = word(&record[..4]);
-            if !(0x400000..0x420000).contains(&address) || address & 3 != 0 || word(&record[4..8]) != 0 {
+        unsafe {
+            let context = FirmwareBytes::request(pci, b"nvidia/gp107/gr/sw_ctx.bin\0")?;
+            let bundles = FirmwareBytes::request(pci, b"nvidia/gp107/gr/sw_bundle_init.bin\0")?;
+            let methods = FirmwareBytes::request(pci, b"nvidia/gp107/gr/sw_method_init.bin\0")?;
+            let (registers, remainder) = context.bytes().as_chunks::<12>();
+            if registers.is_empty() || registers.len() > 4096 || !remainder.is_empty() {
                 return Err(-22);
             }
-        }
-        let (bundles_rows, remainder) = bundles.bytes().as_chunks::<8>();
-        if bundles_rows.is_empty() || bundles_rows.len() > 4096 || !remainder.is_empty()
-            || bundles_rows.iter().any(|record| word(&record[..4]) >= 0x20000)
-        {
-            return Err(-22);
-        }
-        let (method_rows, remainder) = methods.bytes().as_chunks::<8>();
-        if method_rows.is_empty() || method_rows.len() > 4096 || !remainder.is_empty()
-            || method_rows.iter().any(|record| {
+            for record in registers {
                 let address = word(&record[..4]);
-                address & 0xf000_0000 != 0 || !matches!(address as u16, 0x902d | 0xc197 | 0xc1c0)
-            })
-        {
-            return Err(-22);
+                if !(0x400000..0x420000).contains(&address) || address & 3 != 0 || word(&record[4..8]) != 0 {
+                    return Err(-22);
+                }
+            }
+            let (bundles_rows, remainder) = bundles.bytes().as_chunks::<8>();
+            if bundles_rows.is_empty() || bundles_rows.len() > 4096 || !remainder.is_empty()
+                || bundles_rows.iter().any(|record| word(&record[..4]) >= 0x20000)
+            {
+                return Err(-22);
+            }
+            let (method_rows, remainder) = methods.bytes().as_chunks::<8>();
+            if method_rows.is_empty() || method_rows.len() > 4096 || !remainder.is_empty()
+                || method_rows.iter().any(|record| {
+                    let address = word(&record[..4]);
+                    address & 0xf000_0000 != 0 || !matches!(address as u16, 0x902d | 0xc197 | 0xc1c0)
+                })
+            {
+                return Err(-22);
+            }
+            Ok(Self { context, bundles, methods })
         }
-        Ok(Self { context, bundles, methods })
     }
 
     #[inline(never)]

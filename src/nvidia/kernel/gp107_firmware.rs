@@ -23,7 +23,7 @@ const GRAPHICS_REGION_BYTES: u32 = WPR_ALIGNMENT as u32;
 const PMU_REGION_BYTES: u32 = 0xc0000;
 const FULL_PMU_REGION_BYTES: u32 = 0x100000;
 
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_bringup_note(pci: *mut c_void, stage: u32, value: u32);
     fn nv_rs_pci_bus_master(pci: *mut c_void, enabled: bool) -> i32;
     fn nv_rs_pci_bar1_bytes(pci: *mut c_void, bytes: *mut u64) -> i32;
@@ -76,12 +76,14 @@ struct Graphics {
 
 impl Graphics {
     unsafe fn request(pci: *mut c_void, paths: [&[u8]; 4]) -> Result<Self, i32> {
-        Ok(Self {
-            boot: FirmwareBytes::request(pci, paths[0])?,
-            instructions: FirmwareBytes::request(pci, paths[1])?,
-            data: FirmwareBytes::request(pci, paths[2])?,
-            signature: FirmwareBytes::request(pci, paths[3])?,
-        })
+        unsafe {
+            Ok(Self {
+                boot: FirmwareBytes::request(pci, paths[0])?,
+                instructions: FirmwareBytes::request(pci, paths[1])?,
+                data: FirmwareBytes::request(pci, paths[2])?,
+                signature: FirmwareBytes::request(pci, paths[3])?,
+            })
+        }
     }
 
     fn borrow(&self) -> GraphicsFirmware<'_> {
@@ -175,68 +177,72 @@ pub(crate) unsafe fn prepare(
     pmu_probe: Option<PmuProbeRegisters>,
     pmu_init: bool,
 ) -> Result<PreparedFirmware, i32> {
-    let fecs = Graphics::request(pci, [
-        gp107_file!("gr/fecs_bl"), gp107_file!("gr/fecs_inst"),
-        gp107_file!("gr/fecs_data"), gp107_file!("gr/fecs_sig"),
-    ])?;
-    let gpccs = Graphics::request(pci, [
-        gp107_file!("gr/gpccs_bl"), gp107_file!("gr/gpccs_inst"),
-        gp107_file!("gr/gpccs_data"), gp107_file!("gr/gpccs_sig"),
-    ])?;
-    let (shadow, protected_address) = if let Some(registers) = pmu_probe {
-        compose_pmu_probe(pci, fecs.borrow(), gpccs.borrow(), registers, shadow_address)?
-    } else {
-        let protected = shadow_address.checked_add(u64::from(GRAPHICS_REGION_BYTES)).ok_or(-22)?;
-        let mut shadow = ImageBuffer::allocate(GRAPHICS_REGION_BYTES as usize)?;
-        let descriptor = FirmwareBytes::request(pci, gp107_file!("sec2/desc-1"))?;
-        let image = FirmwareBytes::request(pci, gp107_file!("sec2/image-1"))?;
-        let signature = FirmwareBytes::request(pci, gp107_file!("sec2/sig-1"))?;
-        let used = gp107_wpr::compose(
-            fecs.borrow(), gpccs.borrow(),
-            Sec2Firmware { descriptor: descriptor.bytes(), image: image.bytes(), signature: signature.bytes() },
-            protected, shadow.bytes_mut(),
-        ).map_err(|_| -22)?;
-        if used != GRAPHICS_REGION_BYTES {
-            return Err(-22);
-        }
-        (shadow, protected)
-    };
-    let boot = FirmwareBytes::request(pci, gp107_file!("acr/bl"))?;
-    let ucode = if pmu_init {
-        request_stock_acr(pci)?
-    } else {
-        LoadUcode::Linux(FirmwareBytes::request(pci, gp107_file!("acr/ucode_load"))?)
-    };
-    let acr = ucode.parse(&boot)?;
-    let mut load = ImageBuffer::allocate(acr.image_size())?;
-    acr.prepare_load(shadow_address, protected_address, shadow.size as u32, debug_device, load.bytes_mut())
-        .map_err(|_| -22)?;
+    unsafe {
+        let fecs = Graphics::request(pci, [
+            gp107_file!("gr/fecs_bl"), gp107_file!("gr/fecs_inst"),
+            gp107_file!("gr/fecs_data"), gp107_file!("gr/fecs_sig"),
+        ])?;
+        let gpccs = Graphics::request(pci, [
+            gp107_file!("gr/gpccs_bl"), gp107_file!("gr/gpccs_inst"),
+            gp107_file!("gr/gpccs_data"), gp107_file!("gr/gpccs_sig"),
+        ])?;
+        let (shadow, protected_address) = if let Some(registers) = pmu_probe {
+            compose_pmu_probe(pci, fecs.borrow(), gpccs.borrow(), registers, shadow_address)?
+        } else {
+            let protected = shadow_address.checked_add(u64::from(GRAPHICS_REGION_BYTES)).ok_or(-22)?;
+            let mut shadow = ImageBuffer::allocate(GRAPHICS_REGION_BYTES as usize)?;
+            let descriptor = FirmwareBytes::request(pci, gp107_file!("sec2/desc-1"))?;
+            let image = FirmwareBytes::request(pci, gp107_file!("sec2/image-1"))?;
+            let signature = FirmwareBytes::request(pci, gp107_file!("sec2/sig-1"))?;
+            let used = gp107_wpr::compose(
+                fecs.borrow(), gpccs.borrow(),
+                Sec2Firmware { descriptor: descriptor.bytes(), image: image.bytes(), signature: signature.bytes() },
+                protected, shadow.bytes_mut(),
+            ).map_err(|_| -22)?;
+            if used != GRAPHICS_REGION_BYTES {
+                return Err(-22);
+            }
+            (shadow, protected)
+        };
+        let boot = FirmwareBytes::request(pci, gp107_file!("acr/bl"))?;
+        let ucode = if pmu_init {
+            request_stock_acr(pci)?
+        } else {
+            LoadUcode::Linux(FirmwareBytes::request(pci, gp107_file!("acr/ucode_load"))?)
+        };
+        let acr = ucode.parse(&boot)?;
+        let mut load = ImageBuffer::allocate(acr.image_size())?;
+        acr.prepare_load(shadow_address, protected_address, shadow.size as u32, debug_device, load.bytes_mut())
+            .map_err(|_| -22)?;
 
-    let unload = FirmwareBytes::request(pci, gp107_file!("acr/ucode_unload"))?;
-    let unload_boot = FirmwareBytes::request(pci, gp107_file!("acr/unload_bl"))?;
-    AcrFirmware::parse(unload.bytes(), unload_boot.bytes()).map_err(|_| -22)?;
-    Ok(PreparedFirmware { load_ucode: ucode, load_boot: boot, shadow, load, unload, unload_boot })
+        let unload = FirmwareBytes::request(pci, gp107_file!("acr/ucode_unload"))?;
+        let unload_boot = FirmwareBytes::request(pci, gp107_file!("acr/unload_bl"))?;
+        AcrFirmware::parse(unload.bytes(), unload_boot.bytes()).map_err(|_| -22)?;
+        Ok(PreparedFirmware { load_ucode: ucode, load_boot: boot, shadow, load, unload, unload_boot })
+    }
 }
 
 #[inline(never)]
 unsafe fn request_stock_acr(pci: *mut c_void) -> Result<LoadUcode, i32> {
-    let loaded = LoadedPack::request_gp107_acr(pci).map_err(|error| match error {
-        firmware_pack::Error::Request(errno) => errno,
-        firmware_pack::Error::Format(_) => -22,
-    })?;
-    let pack = loaded.pack().map_err(|_| -22)?;
-    let mut records = ImageBuffer::allocate(STOCK_ACR_RECORDS.iter().map(|entry| entry.1).sum())?;
-    let mut output = records.bytes_mut();
-    for (key, size) in STOCK_ACR_RECORDS {
-        let record = decode_probe_asset(&pack, key)?;
-        let record = record.bytes().filter(|bytes| bytes.len() == size).ok_or(-22)?;
-        let (target, tail) = output.split_at_mut(size);
-        for (byte, source) in target.iter_mut().zip(record) {
-            *byte = core::hint::black_box(*source);
+    unsafe {
+        let loaded = LoadedPack::request_gp107_acr(pci).map_err(|error| match error {
+            firmware_pack::Error::Request(errno) => errno,
+            firmware_pack::Error::Format(_) => -22,
+        })?;
+        let pack = loaded.pack().map_err(|_| -22)?;
+        let mut records = ImageBuffer::allocate(STOCK_ACR_RECORDS.iter().map(|entry| entry.1).sum())?;
+        let mut output = records.bytes_mut();
+        for (key, size) in STOCK_ACR_RECORDS {
+            let record = decode_probe_asset(&pack, key)?;
+            let record = record.bytes().filter(|bytes| bytes.len() == size).ok_or(-22)?;
+            let (target, tail) = output.split_at_mut(size);
+            for (byte, source) in target.iter_mut().zip(record) {
+                *byte = core::hint::black_box(*source);
+            }
+            output = tail;
         }
-        output = tail;
+        Ok(LoadUcode::Stock(records))
     }
-    Ok(LoadUcode::Stock(records))
 }
 
 #[inline(never)]
@@ -262,50 +268,52 @@ unsafe fn compose_pmu_probe(
     registers: PmuProbeRegisters,
     shadow_address: u64,
 ) -> Result<(ImageBuffer, u64), i32> {
-    let loaded = LoadedPack::request_gp107_pmu(pci).map_err(|error| match error {
-        firmware_pack::Error::Request(errno) => errno,
-        firmware_pack::Error::Format(_) => -22,
-    })?;
-    let pack = loaded.pack().map_err(|_| -22)?;
-    let region = match pack.len() {
-        6 => PMU_REGION_BYTES,
-        12 => FULL_PMU_REGION_BYTES,
-        _ => return Err(-22),
-    };
-    let protected = shadow_address.checked_add(u64::from(region)).ok_or(-22)?;
-    let mut shadow = ImageBuffer::allocate(region as usize)?;
-    let pmu_layout = decode_probe_asset(&pack, 0x114f680)?;
-    let pmu_image = decode_probe_asset(&pack, 0x114f698)?;
-    let pmu_signature = decode_probe_asset(&pack, 0x114b120)?;
-    let sec2_layout = decode_probe_asset(&pack, 0x1153b08)?;
-    let sec2_image = decode_probe_asset(&pack, 0x1153af0)?;
-    let sec2_signature = decode_probe_asset(&pack, 0x1153b20)?;
-    let controllers = PmuWprClients {
-        pmu: PmuFirmware {
-            layout: pmu_layout.bytes().ok_or(-22)?,
-            image: pmu_image.bytes().ok_or(-22)?,
-            signature: pmu_signature.bytes().ok_or(-22)?,
-        },
-        sec2: Sec2Firmware {
-            descriptor: sec2_layout.bytes().ok_or(-22)?,
-            image: sec2_image.bytes().ok_or(-22)?,
-            signature: sec2_signature.bytes().ok_or(-22)?,
-        },
-        pmu_hwcfg: registers.pmu_hwcfg,
-        sec2_hwcfg: registers.sec2_hwcfg,
-    };
-    let used = if region == FULL_PMU_REGION_BYTES {
-        compose_full_pmu(
-            &pack, fecs, gpccs, controllers, registers.dpu_hwcfg, protected, shadow.bytes_mut(),
-        )?
-    } else {
-        gp107_wpr::compose_with_pmu(fecs, gpccs, controllers, protected, shadow.bytes_mut())
-            .map_err(|_| -22)?
-    };
-    if used != region {
-        return Err(-22);
+    unsafe {
+        let loaded = LoadedPack::request_gp107_pmu(pci).map_err(|error| match error {
+            firmware_pack::Error::Request(errno) => errno,
+            firmware_pack::Error::Format(_) => -22,
+        })?;
+        let pack = loaded.pack().map_err(|_| -22)?;
+        let region = match pack.len() {
+            6 => PMU_REGION_BYTES,
+            12 => FULL_PMU_REGION_BYTES,
+            _ => return Err(-22),
+        };
+        let protected = shadow_address.checked_add(u64::from(region)).ok_or(-22)?;
+        let mut shadow = ImageBuffer::allocate(region as usize)?;
+        let pmu_layout = decode_probe_asset(&pack, 0x114f680)?;
+        let pmu_image = decode_probe_asset(&pack, 0x114f698)?;
+        let pmu_signature = decode_probe_asset(&pack, 0x114b120)?;
+        let sec2_layout = decode_probe_asset(&pack, 0x1153b08)?;
+        let sec2_image = decode_probe_asset(&pack, 0x1153af0)?;
+        let sec2_signature = decode_probe_asset(&pack, 0x1153b20)?;
+        let controllers = PmuWprClients {
+            pmu: PmuFirmware {
+                layout: pmu_layout.bytes().ok_or(-22)?,
+                image: pmu_image.bytes().ok_or(-22)?,
+                signature: pmu_signature.bytes().ok_or(-22)?,
+            },
+            sec2: Sec2Firmware {
+                descriptor: sec2_layout.bytes().ok_or(-22)?,
+                image: sec2_image.bytes().ok_or(-22)?,
+                signature: sec2_signature.bytes().ok_or(-22)?,
+            },
+            pmu_hwcfg: registers.pmu_hwcfg,
+            sec2_hwcfg: registers.sec2_hwcfg,
+        };
+        let used = if region == FULL_PMU_REGION_BYTES {
+            compose_full_pmu(
+                &pack, fecs, gpccs, controllers, registers.dpu_hwcfg, protected, shadow.bytes_mut(),
+            )?
+        } else {
+            gp107_wpr::compose_with_pmu(fecs, gpccs, controllers, protected, shadow.bytes_mut())
+                .map_err(|_| -22)?
+        };
+        if used != region {
+            return Err(-22);
+        }
+        Ok((shadow, protected))
     }
-    Ok((shadow, protected))
 }
 
 #[inline(never)]
@@ -1935,35 +1943,37 @@ pub(crate) struct RuntimeClockControl<'a, 'board> {
 
 impl RuntimeClockControl<'_, '_> {
     pub(crate) unsafe fn park(&mut self, pci: *mut c_void) {
-        extern "C" {
-            fn nv_rs_runtime_set_clock_available(pci: *mut c_void, available: bool);
-            fn nv_rs_runtime_park_wait(pci: *mut c_void) -> i32;
-            fn nv_rs_runtime_get_clock_request(pci: *mut c_void, args: *mut u32);
-            fn nv_rs_runtime_complete_clock_request(pci: *mut c_void, status: u32);
-            fn nv_rs_runtime_gr_reset_complete(pci: *mut c_void, rc: i32);
-            fn nv_rs_runtime_hshub_complete(pci: *mut c_void, rc: i32);
-        }
-        nv_rs_runtime_set_clock_available(pci, true);
-        loop {
-            match nv_rs_runtime_park_wait(pci) {
-                0 => break,
-                1 => nv_rs_runtime_gr_reset_complete(pci, -38),
-                3 => nv_rs_runtime_hshub_complete(pci, -38),
-                4 => {
-                    let mut args = [0; 5];
-                    nv_rs_runtime_get_clock_request(pci, args.as_mut_ptr());
-                    let status = self.service(Some(args));
-                    nv_rs_runtime_complete_clock_request(pci, status);
-                }
-                _ => {
-                    let status = self.service(None);
-                    if status != 0 {
-                        nv_rs_bringup_note(pci, 0x4c47_01b4, status);
+        unsafe {
+            unsafe extern "C" {
+                fn nv_rs_runtime_set_clock_available(pci: *mut c_void, available: bool);
+                fn nv_rs_runtime_park_wait(pci: *mut c_void) -> i32;
+                fn nv_rs_runtime_get_clock_request(pci: *mut c_void, args: *mut u32);
+                fn nv_rs_runtime_complete_clock_request(pci: *mut c_void, status: u32);
+                fn nv_rs_runtime_gr_reset_complete(pci: *mut c_void, rc: i32);
+                fn nv_rs_runtime_hshub_complete(pci: *mut c_void, rc: i32);
+            }
+            nv_rs_runtime_set_clock_available(pci, true);
+            loop {
+                match nv_rs_runtime_park_wait(pci) {
+                    0 => break,
+                    1 => nv_rs_runtime_gr_reset_complete(pci, -38),
+                    3 => nv_rs_runtime_hshub_complete(pci, -38),
+                    4 => {
+                        let mut args = [0; 5];
+                        nv_rs_runtime_get_clock_request(pci, args.as_mut_ptr());
+                        let status = self.service(Some(args));
+                        nv_rs_runtime_complete_clock_request(pci, status);
+                    }
+                    _ => {
+                        let status = self.service(None);
+                        if status != 0 {
+                            nv_rs_bringup_note(pci, 0x4c47_01b4, status);
+                        }
                     }
                 }
             }
+            nv_rs_runtime_set_clock_available(pci, false);
         }
-        nv_rs_runtime_set_clock_available(pci, false);
     }
 
     fn service(&mut self, request: Option<[u32; 5]>) -> u32 {

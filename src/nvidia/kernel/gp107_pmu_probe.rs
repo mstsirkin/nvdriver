@@ -68,7 +68,7 @@ fn verify_clock_state(io: &mut ProbeIo<'_, '_>, state: &[u32; 10]) -> Result<(),
     Ok(())
 }
 
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_gp107_pmu_voltage_transition_probe() -> bool;
     fn nv_rs_gp107_pmu_clock_transition_probe() -> bool;
     fn nv_rs_gp107_pmu_runtime_clock_probe() -> bool;
@@ -312,34 +312,36 @@ impl BoardGroups {
     pub(super) unsafe fn from_acpi(
         pci: *mut c_void, fuses: Option<&gp107_clock_vin::Fuses>,
     ) -> Result<Self, i32> {
-        let mut header = ImageBuffer::allocate(PAGE as usize)?;
-        Self::read_rom(pci, 0, header.bytes_mut())?;
-        let header = header.bytes();
-        if header[..2] != [0x55, 0xaa] {
-            return Err(-22);
+        unsafe {
+            let mut header = ImageBuffer::allocate(PAGE as usize)?;
+            Self::read_rom(pci, 0, header.bytes_mut())?;
+            let header = header.bytes();
+            if header[..2] != [0x55, 0xaa] {
+                return Err(-22);
+            }
+            let offset = usize::from(u16::from_le_bytes([header[0x18], header[0x19]]));
+            let pcir = header.get(offset..offset + 0x18).ok_or(-22)?;
+            // This probe has been verified on the GP107GLM Quadro P2000 Mobile.
+            if pcir[..8] != *b"PCIR\xde\x10\xba\x1c" || pcir[0x14] != 0 {
+                return Err(-95);
+            }
+            let size = usize::from(u16::from_le_bytes([pcir[0x10], pcir[0x11]])) * 512;
+            if !(PAGE as usize..=nv_rs_core::gpu::rom_acpi::CAPACITY).contains(&size) {
+                return Err(-22);
+            }
+            let mut image = ImageBuffer::allocate(size)?;
+            for (index, page) in image.bytes_mut().chunks_mut(PAGE as usize).enumerate() {
+                Self::read_rom(pci, index as u32 * PAGE as u32, page)?;
+            }
+            let mut voltage = ImageBuffer::allocate(gp107_voltage::GROUP_BYTES)?;
+            gp107_voltage::serialize_groups(image.bytes(), voltage.bytes_mut()).map_err(errno)?;
+            let clock = if let Some(fuses) = fuses {
+                Some(ClockBoard { groups: Self::make_clock_groups(image.bytes(), fuses)?, rom: image })
+            } else {
+                None
+            };
+            Ok(Self { voltage, clock })
         }
-        let offset = usize::from(u16::from_le_bytes([header[0x18], header[0x19]]));
-        let pcir = header.get(offset..offset + 0x18).ok_or(-22)?;
-        // This probe has been verified on the GP107GLM Quadro P2000 Mobile.
-        if pcir[..8] != *b"PCIR\xde\x10\xba\x1c" || pcir[0x14] != 0 {
-            return Err(-95);
-        }
-        let size = usize::from(u16::from_le_bytes([pcir[0x10], pcir[0x11]])) * 512;
-        if !(PAGE as usize..=nv_rs_core::gpu::rom_acpi::CAPACITY).contains(&size) {
-            return Err(-22);
-        }
-        let mut image = ImageBuffer::allocate(size)?;
-        for (index, page) in image.bytes_mut().chunks_mut(PAGE as usize).enumerate() {
-            Self::read_rom(pci, index as u32 * PAGE as u32, page)?;
-        }
-        let mut voltage = ImageBuffer::allocate(gp107_voltage::GROUP_BYTES)?;
-        gp107_voltage::serialize_groups(image.bytes(), voltage.bytes_mut()).map_err(errno)?;
-        let clock = if let Some(fuses) = fuses {
-            Some(ClockBoard { groups: Self::make_clock_groups(image.bytes(), fuses)?, rom: image })
-        } else {
-            None
-        };
-        Ok(Self { voltage, clock })
     }
 
     #[inline(never)]
@@ -387,19 +389,21 @@ impl BoardGroups {
     }
 
     unsafe fn read_rom(pci: *mut c_void, offset: u32, bytes: &mut [u8]) -> Result<(), i32> {
-        extern "C" {
-            fn nv_rs_rom_acpi_read(
-                pci: *mut c_void, offset: u32, bytes: u32, destination: *mut c_void, status: *mut u32,
-            ) -> i32;
+        unsafe {
+            unsafe extern "C" {
+                fn nv_rs_rom_acpi_read(
+                    pci: *mut c_void, offset: u32, bytes: u32, destination: *mut c_void, status: *mut u32,
+                ) -> i32;
+            }
+            let mut result = IO_ERROR.0;
+            let error = nv_rs_rom_acpi_read(
+                pci, offset, bytes.len() as u32, bytes.as_mut_ptr().cast(), &mut result,
+            );
+            if error != 0 {
+                return Err(error);
+            }
+            if result == NvStatus::OK.0 { Ok(()) } else { Err(errno(NvStatus(result))) }
         }
-        let mut result = IO_ERROR.0;
-        let error = nv_rs_rom_acpi_read(
-            pci, offset, bytes.len() as u32, bytes.as_mut_ptr().cast(), &mut result,
-        );
-        if error != 0 {
-            return Err(error);
-        }
-        if result == NvStatus::OK.0 { Ok(()) } else { Err(errno(NvStatus(result))) }
     }
 
     #[inline(never)]
