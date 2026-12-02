@@ -14,6 +14,52 @@ pub const LUT_MIN_UV: u32 = 450_000;
 pub const LUT_STEP_UV: u32 = 10_000;
 pub const LUT_POINTS: u8 = (800_000 / LUT_STEP_UV) as u8;
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct FllScale {
+    reference_mhz: u32,
+    divisor: u32,
+}
+
+impl FllScale {
+    /// Largest FLL output that does not exceed the requested whole MHz.
+    pub fn round_down(self, target_mhz: u16) -> u32 {
+        let divisor = u64::from(self.divisor);
+        let reference = u64::from(self.reference_mhz);
+        let limit = (u64::from(target_mhz) + 1) * divisor;
+        let coefficient = (limit - 1) / reference;
+        (coefficient * reference / divisor) as u32
+    }
+}
+
+pub fn frequency_scale(group: &[u8], domain: u32) -> Result<FllScale, NvStatus> {
+    if group.len() != GROUP_BYTES || group[..3] != [1, 1, 4] {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    let mut scale = None;
+    for row in group[HEADER_BYTES..].as_chunks::<RECORD_BYTES>().0 {
+        let mask = u32::from_le_bytes([row[0x10], row[0x11], row[0x12], row[0x13]]);
+        if row[0] != 1 || mask != domain {
+            continue;
+        }
+        // Falcon 0x216d7 populates the operands read by the FLL frequency
+        // converters at 0x23811 and 0x238bb.
+        let reference_mhz = u32::from(u16::from_le_bytes([row[0xa], row[0xb]]));
+        let divisor = u32::from(row[5]) * u32::from(u16::from_le_bytes([row[0xc], row[0xd]]));
+        if reference_mhz == 0 || divisor == 0 || row[0x25] != 0 {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        let value = FllScale {
+            reference_mhz,
+            divisor,
+        };
+        if scale.is_some_and(|other| other != value) {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        scale = Some(value);
+    }
+    scale.ok_or(NvStatus::NOT_SUPPORTED)
+}
+
 fn write(out: &mut [u8], offset: usize, bytes: &[u8]) {
     for (target, source) in out[offset..offset + bytes.len()].iter_mut().zip(bytes) {
         *target = core::hint::black_box(*source);

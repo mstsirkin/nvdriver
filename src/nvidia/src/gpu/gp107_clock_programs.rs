@@ -92,6 +92,19 @@ impl<'a> ClockPrograms<'a> {
         Ok(Self { records })
     }
 
+    pub fn slave_ratio(&self, program: u8, domain: u8) -> Option<u8> {
+        let record = self.records.get(usize::from(program))?;
+        if record[0] & 0x0f != MASTER_RATIO {
+            return None;
+        }
+        record[ROM_SLAVES_OFFSET..ROM_VFE_INDEX_OFFSET]
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .find(|entry| entry[0] == domain && entry[1] != 0)
+            .map(|entry| entry[1])
+    }
+
     /// Visit V/F point ranges in their PMU allocation order. The class 0x05
     /// group must use the same order, including the ranges allocated by FLL.
     pub fn visit_vf_programs(
