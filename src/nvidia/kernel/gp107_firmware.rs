@@ -494,6 +494,7 @@ fn verify_image(
 
 const PMU: u32 = 0x10_a000;
 const PMC_ENABLE: u32 = 0x200;
+const PMC_ENABLE_FIFO: u32 = 1 << 8;
 const FECS: u32 = 0x40_9000;
 const GPCCS: u32 = 0x41_a000;
 
@@ -1845,14 +1846,20 @@ fn start_acr_transaction(
     }
     unsafe { nv_rs_bringup_note(pci, 0x4c47_0034, (lo >> 16) as u32) };
     if let Some(non_context) = graphics {
-        let mask = engine_pmc_mask(aperture.guard, 0)?;
+        let channel = scratch.map(|instance| ScratchChannel::locate(aperture.guard, instance))
+            .transpose()?;
+        let graphics_mask = engine_pmc_mask(aperture.guard, 0)?;
+        // Stock Pascal _nv043609rm pulses GR and FIFO together before using
+        // a runlist. The idle check in locate precedes the FIFO reset.
+        let mask = if channel.is_some() { graphics_mask | PMC_ENABLE_FIFO } else { graphics_mask };
         state.graphics_state = Some((mask, aperture.guard.read(PMC_ENABLE)?));
         masked_write(aperture.guard, PMC_ENABLE, mask, 0)?;
         let _ = aperture.guard.read(PMC_ENABLE)?;
+        unsafe { nv_rs_os_busy_us(2) };
         masked_write(aperture.guard, PMC_ENABLE, mask, mask)?;
         let _ = aperture.guard.read(PMC_ENABLE)?;
-        if let Some(context_instance) = scratch {
-            let prepared = ScratchChannel::locate(aperture.guard, context_instance)?;
+        unsafe { nv_rs_os_busy_us(2) };
+        if let Some(prepared) = channel {
             prepared.stage(aperture)?;
             state.channel = Some(prepared);
             let prepared = state.channel.as_ref().ok_or(-5)?;
