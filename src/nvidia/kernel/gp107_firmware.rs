@@ -1612,9 +1612,15 @@ impl PreparedFirmware {
     #[inline(never)]
     pub(crate) fn verify_acr_cycle(
         &self, lease: &GpuLease, shadow: u64, fb_bytes: u64, graphics: Option<&NonContextInit>, probe_context: bool,
-        pmu_init: bool,
+        pmu_init: bool, pmu_voltage: bool,
     ) -> Result<(), i32> {
-        self.with_acr_cycle(lease, shadow, fb_bytes, graphics, probe_context, pmu_init, |_| Ok(()))
+        let voltage = if pmu_voltage {
+            let pci = unsafe { lease.lock_register_io()? }.pci_token();
+            Some(unsafe { pmu_probe::VoltageGroups::from_acpi(pci)? })
+        } else {
+            None
+        };
+        self.with_acr_cycle(lease, shadow, fb_bytes, graphics, probe_context, pmu_init, voltage.as_ref(), |_| Ok(()))
     }
 
     #[inline(never)]
@@ -1623,7 +1629,7 @@ impl PreparedFirmware {
         pmu_init: bool,
         run: impl FnOnce(&Gp107RuntimeResources) -> Result<(), i32>,
     ) -> Result<(), i32> {
-        self.with_acr_cycle(lease, shadow, fb_bytes, Some(graphics), true, pmu_init, |cycle| {
+        self.with_acr_cycle(lease, shadow, fb_bytes, Some(graphics), true, pmu_init, None, |cycle| {
             let channel = cycle.state.channel.as_ref().ok_or(-5)?;
             if cycle.state.context_bytes == 0 {
                 return Err(-5);
@@ -1649,6 +1655,7 @@ impl PreparedFirmware {
     fn with_acr_cycle(
         &self, lease: &GpuLease, shadow: u64, fb_bytes: u64,
         graphics: Option<&NonContextInit>, probe_context: bool, pmu_init: bool,
+        voltage: Option<&pmu_probe::VoltageGroups>,
         operation: impl FnOnce(&mut ActiveAcrCycle<'_>) -> Result<(), i32>,
     ) -> Result<(), i32> {
         let mut guard = unsafe { lease.lock_register_io()? };
@@ -1728,7 +1735,7 @@ impl PreparedFirmware {
                 drop(guard);
                 return cycle.run_pmu(lease, framebuffer, non_context, scratch, operation);
             }
-            return cycle.verify_pmu(aperture, firmware_end, pmu_end);
+            return cycle.verify_pmu(aperture, firmware_end, pmu_end, voltage);
         }
         if let Some(non_context) = graphics {
             let started = start_graphics(&mut aperture, non_context, scratch, &mut cycle.state, None);
@@ -1818,7 +1825,9 @@ impl ActiveAcrCycle<'_> {
     }
 
     #[inline(never)]
-    fn verify_pmu(&mut self, mut aperture: Aperture<'_>, start: u64, end: u64) -> Result<(), i32> {
+    fn verify_pmu(
+        &mut self, mut aperture: Aperture<'_>, start: u64, end: u64, voltage: Option<&pmu_probe::VoltageGroups>,
+    ) -> Result<(), i32> {
         let pci = aperture.guard.pci_token();
         unsafe { nv_rs_bringup_note(pci, 0x4c47_00cb, 1) };
         let result = (|| {
@@ -1832,7 +1841,7 @@ impl ActiveAcrCycle<'_> {
                 .map_err(pmu_probe::ProbeError::Init)?;
             // Code follows the equal-sized shadow and protected allocations.
             let has_complete_wpr = self.code - self.shadow == 2 * u64::from(FULL_PMU_REGION_BYTES);
-            pmu_probe::verify(&mut aperture, framebuffer, has_complete_wpr)
+            pmu_probe::verify(&mut aperture, framebuffer, has_complete_wpr, voltage)
         })();
         match result {
             Ok(()) => {
