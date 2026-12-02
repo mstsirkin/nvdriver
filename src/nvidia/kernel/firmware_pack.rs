@@ -9,6 +9,7 @@ use nv_rs_core::gpu::firmware_pack::{self, Pack};
 /// Path below the firmware search directories, NUL terminated.
 const GV100: &[u8] = b"nvidia-rs/580.178.04/gv100.fw\0";
 const GP107_PMU: &[u8] = b"nvidia-rs/580.178.04/gp107-pmu.fw\0";
+const GP107_ACR: &[u8] = b"nvidia-rs/580.178.04/gp107-acr.fw\0";
 
 extern "C" {
     fn nv_rs_firmware_request(
@@ -84,6 +85,10 @@ impl LoadedPack {
 
     pub unsafe fn request_gp107_pmu(pci: *mut c_void) -> Result<Self, Error> {
         Self::request(pci, GP107_PMU)
+    }
+
+    pub unsafe fn request_gp107_acr(pci: *mut c_void) -> Result<Self, Error> {
+        Self::request(pci, GP107_ACR)
     }
 
     unsafe fn request(pci: *mut c_void, name: &[u8]) -> Result<Self, Error> {
