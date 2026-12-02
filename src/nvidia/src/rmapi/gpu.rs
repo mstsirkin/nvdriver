@@ -5850,6 +5850,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     return gr_global_sm_order_for_arch(gpu.arch(), fs, params);
                 }
                 CMD_GR_CAPS_V2 if gpu.gr_fs.is_some() => return gp107_gr_caps_v2(params),
+                CMD_GR_SET_CTXSW_PREEMPTION_MODE if self.engine.is_gp107(entry.gpu_id) => {
+                    return self.classes.channels.set_gp107_compute_preemption(
+                        &mut *self.engine,
+                        entry.gpu_id,
+                        object.client,
+                        params,
+                    );
+                }
                 CMD_GRMGR_FS_INFO => {
                     let Some(fs) = &gpu.gr_fs else {
                         return status::NOT_SUPPORTED;

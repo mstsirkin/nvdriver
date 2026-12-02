@@ -556,12 +556,22 @@ pub(crate) unsafe fn lookup_channel(
             return Err(nv_rs_core::rmapi::status::INVALID_CHANNEL);
         };
         use nv_rs_core::rmapi::channel::Engine;
-        let (ctx_vram, ctx_size) = match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(info.gpu) {
-            Some(eng) if if eng.is_gp107(info.gpu) { info.has_graphics_object } else { info.runlist == 0 } => {
-                eng.gr_context_buffer_for_group(info.group_id, &node.classes.channels)?
-            }
-            _ => (0, 0),
-        };
+        let (ctx_vram, ctx_size) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
+            .by_gpu_mut(info.gpu)
+            .map_or(Ok((0, 0)), |eng| {
+                let gp107 = eng.is_gp107(info.gpu);
+                let needs_context = if gp107 { info.has_graphics_object } else { info.runlist == 0 };
+                if !needs_context {
+                    return Ok((0, 0));
+                }
+                let context = eng.gr_context_buffer_for_group(
+                    info.group_id, info.compute_preemption, &node.classes.channels,
+                )?;
+                if gp107 && context == (0, 0) {
+                    return Err(nv_rs_core::rmapi::status::NO_MEMORY);
+                }
+                Ok(context)
+            })?;
         Ok((
             info.runlist,
             info.group_id,

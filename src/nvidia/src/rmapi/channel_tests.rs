@@ -49,6 +49,7 @@ fn test_runlist(engine: u32) -> Option<u32> {
 pub(super) struct RecordingEngine {
     pub present: bool,
     pub gp107: bool,
+    gp107_has_gr_main: bool,
     pub kernel: KernelIds,
     pub policy: RamfcPolicy,
     pub time: u64,
@@ -70,6 +71,7 @@ impl Default for RecordingEngine {
         Self {
             present: true,
             gp107: false,
+            gp107_has_gr_main: false,
             kernel: KernelIds {
                 channel_blocks: 0,
                 groups: 0,
@@ -115,6 +117,22 @@ impl Engine for RecordingEngine {
     }
     fn is_gp107(&self, _: u32) -> bool {
         self.gp107
+    }
+    fn gp107_has_gr_main(&self, _: u32, _: u32) -> bool {
+        self.gp107_has_gr_main
+    }
+    fn gp107_write_compute_preemption(
+        &mut self,
+        _: u32,
+        group: u32,
+        quiesce: bool,
+        mode: crate::gpu::cilp_preempt::ComputePreemptMode,
+    ) -> NvStatus {
+        self.log.push(format!(
+            "compute-preemption group={group:x} quiesce={quiesce} mode={}",
+            mode as u32
+        ));
+        self.result("compute-preemption")
     }
     fn kernel_ids(&mut self, _: u32) -> KernelIds {
         self.kernel
@@ -1028,6 +1046,97 @@ fn gp107_fifo_class_is_selected_only_for_gp107() {
             .alloc(TSG, CH0, channel::CLASS_GP107_CHANNEL, &params)
             .0,
         0
+    );
+}
+
+#[test]
+fn gp107_compute_preemption_targets_only_the_client_tsg_image() {
+    use crate::gpu::cilp_preempt::ComputePreemptMode;
+    let mut world = World::new();
+    world.engine.gp107 = true;
+    let gpu = world.node.gpus.facts_mut(GPU).unwrap();
+    gpu.boot0 = 0x1370_00a1;
+    gpu.pci_device_id = 0x1cba_10de;
+    world.compute_group(TSG, SHARE);
+    let channel = ChannelParams::workload(0, NOTIFIER, SHARE);
+    assert_eq!(world.channel(TSG, CH0, &channel).0, 0);
+    assert_eq!(
+        world
+            .alloc(CH0, 0x5c00_0050, channel::CLASS_GP107_COMPUTE, &[0; 16])
+            .0,
+        0
+    );
+    world.engine.take();
+
+    let command = super::gpu::CMD_GR_SET_CTXSW_PREEMPTION_MODE;
+    let mut params = [0; 32];
+    put(&mut params, 0, 1);
+    put(&mut params, 4, TSG);
+    put(&mut params, 12, 1);
+    let (result, reply) = world.control(SUBDEVICE, command, &params);
+    assert_eq!((result, reply.as_slice()), (0, params.as_slice()));
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .channel_info(world.client, CH0)
+            .unwrap()
+            .compute_preemption,
+        ComputePreemptMode::Cta
+    );
+    assert!(world.engine.take().is_empty());
+
+    world.engine.gp107_has_gr_main = true;
+    assert!(world
+        .node
+        .classes
+        .channels
+        .set_context_bound(world.client, CH0, true));
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    world.engine.take();
+    let info = world
+        .node
+        .classes
+        .channels
+        .channel_info(world.client, CH0)
+        .unwrap();
+    put(&mut params, 12, 2);
+    assert_eq!(world.control(SUBDEVICE, command, &params).0, 0);
+    assert_eq!(
+        world.engine.take(),
+        [
+            format!("disable ch={:x}", info.id),
+            format!(
+                "compute-preemption group={:x} quiesce=true mode=2",
+                info.group_id
+            ),
+            format!("enable ch={:x}", info.id),
+        ]
+    );
+
+    put(&mut params, 12, 3);
+    assert_eq!(
+        world.control(SUBDEVICE, command, &params).0,
+        status::INVALID_ARGUMENT.0
+    );
+    assert!(world.engine.take().is_empty());
+    world.engine.fail = Some(("compute-preemption", NvStatus(0x65)));
+    put(&mut params, 12, 0);
+    assert_eq!(world.control(SUBDEVICE, command, &params).0, 0x65);
+    assert_eq!(
+        world.engine.take().last(),
+        Some(&format!("enable ch={:x}", info.id))
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .channel_info(world.client, CH0)
+            .unwrap()
+            .compute_preemption,
+        ComputePreemptMode::Cilp
     );
 }
 
