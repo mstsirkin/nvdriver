@@ -13,7 +13,9 @@ use nv_rs_core::gpu::{
     pmu_level, pmu_ls_start, pmu_unload, pmu_volt,
 };
 use nv_rs_core::gpu::gp107_pmu_init::Framebuffer;
-use nv_rs_core::gpu::gp107_clock_transition::{LogicRail, OperatingPoint, VoltageAction};
+use nv_rs_core::gpu::gp107_clock_transition::{
+    FllClocks, LogicRail, OperatingPoint, VoltageAction, GPC2CLK, SYS2CLK, XBAR2CLK,
+};
 
 use super::{instance_image, reset_falcon, write_image, Aperture, ImageBuffer, PAGE, PMU, SEC2,
     nv_rs_bringup_note, nv_rs_os_schedule_tick};
@@ -33,6 +35,7 @@ const CPU_HALTED: u32 = 0x10;
 
 extern "C" {
     fn nv_rs_gp107_pmu_voltage_transition_probe() -> bool;
+    fn nv_rs_gp107_pmu_clock_transition_probe() -> bool;
 }
 
 const GATING_REGISTERS: [u32; 4] = [
@@ -344,6 +347,9 @@ impl BoardGroups {
             rest = tail;
             Self::upload_group(io, transport, 0x0d, group.class, group.offset,
                 group.scratch, payload, 0x4c47_0190 + u32::from(group.class))?;
+            if group.class == 5 && unsafe { nv_rs_gp107_pmu_clock_transition_probe() } {
+                Self::load_vin(io, transport)?;
+            }
             match group.class {
                 4 => fll = Some(payload),
                 5 => vf_points = Some(payload),
@@ -366,8 +372,10 @@ impl BoardGroups {
         let evaluated = Self::read_clock_curve(io, transport, status.bytes_mut())
             .and_then(|()| Self::note_operating_point(io, rom, fll, status.bytes()))
             .and_then(|point| {
-                if unsafe { nv_rs_gp107_pmu_voltage_transition_probe() } {
-                    self.verify_voltage_transition(io, transport, point.rail)?;
+                let clock_transition = unsafe { nv_rs_gp107_pmu_clock_transition_probe() };
+                if clock_transition || unsafe { nv_rs_gp107_pmu_voltage_transition_probe() } {
+                    self.verify_transition(io, transport, point,
+                        clock_transition.then_some(fll))?;
                 }
                 Ok(())
             });
@@ -389,9 +397,11 @@ impl BoardGroups {
     }
 
     #[inline(never)]
-    fn verify_voltage_transition(
-        &self, io: &mut ProbeIo<'_, '_>, transport: &mut pmu_fbq::Transport, target: LogicRail,
+    fn verify_transition(
+        &self, io: &mut ProbeIo<'_, '_>, transport: &mut pmu_fbq::Transport,
+        point: OperatingPoint, clock_fll: Option<&[u8]>,
     ) -> Result<(), NvStatus> {
+        let target = point.rail;
         let vid = gp107_voltage::ThermalVid::from_groups(self.voltage.bytes())?;
         let (initial_duty, initial_uv) = Self::read_vid(io, &vid)?;
         if initial_uv != Self::read_logic_voltage(io, transport)?
@@ -404,6 +414,13 @@ impl BoardGroups {
             .map_err(|_| NvStatus::INSUFFICIENT_RESOURCES)?;
         let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
             packet.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
+        let initial = clock_fll.map(|fll| Self::read_fll_requests(io, fll)).transpose()?;
+        if initial.is_some_and(|clocks| {
+            clocks.gpc_khz >= point.clocks.gpc_khz || clocks.xbar_khz > point.clocks.xbar_khz
+                || clocks.sys_khz > point.clocks.sys_khz
+        }) {
+            return Err(INVALID_STATE);
+        }
         io.note(0x4c47_01a6, initial_duty);
         let raised = Self::set_logic_voltage(io, transport, target, packet)
             .and_then(|()| Self::wait_for_vid(io, &vid, target_duty, target.target_uv))
@@ -416,6 +433,15 @@ impl BoardGroups {
                 Ok(())
             });
         let restore = LogicRail { target_uv: initial_uv, minimum_uv: initial_uv };
+        let moved = match (raised, initial, clock_fll) {
+            (Ok(()), Some(initial), Some(fll)) => {
+                // Keep the higher duty until every original FLL request has
+                // been restored, including after a partially applied request.
+                Self::exercise_fll_requests(io, transport, fll, point,
+                    initial, restore, packet)?
+            }
+            (result, _, _) => result,
+        };
         let restored = Self::set_logic_voltage(io, transport, restore, packet)
             .and_then(|()| Self::wait_for_vid(io, &vid, initial_duty, initial_uv))
             .and_then(|()| {
@@ -428,7 +454,139 @@ impl BoardGroups {
         if restored.is_ok() {
             io.note(0x4c47_01a8, initial_duty);
         }
-        raised.and(restored)
+        moved.and(restored)
+    }
+
+    fn load_vin(
+        io: &mut ProbeIo<'_, '_>, transport: &mut pmu_fbq::Transport,
+    ) -> Result<(), NvStatus> {
+        // GP107's observed CLK_LOAD subtype 2 turns on its VIN devices
+        // before PERF starts evaluating the voltage-frequency curve.
+        let mut request = [0u8; 0x20];
+        request[1] = 0x0d;
+        request[2] = 0x0a;
+        request[0x10] = 2;
+        request[0x14] = 0x18;
+        let status = transport.execute(io, &mut request)?;
+        io.note(0x4c47_01a9, status.0);
+        if status == NvStatus::OK { Ok(()) } else { Err(status) }
+    }
+
+    #[inline(never)]
+    fn exercise_fll_requests(
+        io: &mut ProbeIo<'_, '_>, transport: &mut pmu_fbq::Transport,
+        fll: &[u8], point: OperatingPoint, initial: FllClocks, rail: LogicRail,
+        packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES],
+    ) -> Result<Result<(), NvStatus>, NvStatus> {
+        let before = Self::sample_gpc_clock(io, transport);
+        io.note(0x4c47_01b1, before.as_ref().err().map_or(0, |status| status.0));
+        io.note(0x4c47_01af, before.unwrap_or(0));
+        io.note(0x4c47_01aa, 1);
+        let raised = Self::set_fll_requests(io, transport, fll, point, true, packet);
+        if raised.is_ok() {
+            io.note(0x4c47_01ab, point.clocks.gpc_khz);
+            io.note(0x4c47_01ac, point.clocks.xbar_khz);
+            io.note(0x4c47_01ad, point.clocks.sys_khz);
+            let during = Self::sample_gpc_clock(io, transport);
+            io.note(0x4c47_01b2, during.as_ref().err().map_or(0, |status| status.0));
+            io.note(0x4c47_01b0, during.unwrap_or(0));
+        }
+        Self::set_fll_requests(io, transport, fll, OperatingPoint { clocks: initial, rail },
+            false, packet)?;
+        io.note(0x4c47_01ae, 1);
+        Ok(raised)
+    }
+
+    #[inline(never)]
+    fn sample_gpc_clock(
+        io: &mut ProbeIo<'_, '_>, transport: &mut pmu_fbq::Transport,
+    ) -> Result<u32, NvStatus> {
+        let mut packet = ImageBuffer::allocate(0x108).map_err(|_| NvStatus::INSUFFICIENT_RESOURCES)?;
+        let (start, cycles) = Self::gpc_clock_snapshot(io, transport, packet.bytes_mut())?;
+        let started = io.clock.monotonic_ns();
+        while io.clock.monotonic_ns().wrapping_sub(started) < 10_000_000 {
+            unsafe { nv_rs_os_schedule_tick() };
+        }
+        let (end, new_cycles) = Self::gpc_clock_snapshot(io, transport, packet.bytes_mut())?;
+        // _nv020607rm derives kHz from two PMU cycle and timestamp samples.
+        let delta_cycles = new_cycles.checked_sub(cycles).filter(|value| *value != 0)
+            .ok_or(INVALID_STATE)?;
+        let elapsed = end.checked_sub(start).ok_or(INVALID_STATE)?;
+        let khz = delta_cycles.checked_mul(1_000_000).and_then(|value| value.checked_div(elapsed))
+            .ok_or(INVALID_STATE)?;
+        u32::try_from(khz).map_err(|_| INVALID_STATE)
+    }
+
+    #[inline(never)]
+    fn gpc_clock_snapshot(
+        io: &mut ProbeIo<'_, '_>, transport: &mut pmu_fbq::Transport, packet: &mut [u8],
+    ) -> Result<(u64, u64), NvStatus> {
+        let zero = core::hint::black_box(0);
+        for byte in packet.iter_mut() {
+            *byte = core::hint::black_box(zero);
+        }
+        packet[1] = 0x0d;
+        packet[2] = 2;
+        packet[0x11] = 0x10; // GPC2CLK mask, 0x1000.
+        packet[0x14] = 1;
+        packet[0x18] = u8::MAX; // The global GPC clock counter.
+        let status = transport.execute(io, packet)?;
+        if status != NvStatus::OK {
+            return Err(status);
+        }
+        let timestamp = u64::from_le_bytes(packet[0x1c..0x24].try_into().map_err(|_| INVALID_STATE)?);
+        let cycles = u64::from_le_bytes(packet[0x24..0x2c].try_into().map_err(|_| INVALID_STATE)?);
+        Ok((timestamp, cycles))
+    }
+
+    #[inline(never)]
+    fn set_fll_requests(
+        io: &mut ProbeIo<'_, '_>, transport: &mut pmu_fbq::Transport,
+        fll: &[u8], point: OperatingPoint, ascending: bool,
+        packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES],
+    ) -> Result<(), NvStatus> {
+        point.clocks.clock_request(point.rail, ascending, packet)?;
+        let status = transport.execute(io, packet)?;
+        if status != NvStatus::OK {
+            return Err(status);
+        }
+        let start = io.clock.monotonic_ns();
+        loop {
+            if Self::read_fll_requests(io, fll) == Ok(point.clocks) {
+                return Ok(());
+            }
+            if io.clock.monotonic_ns().wrapping_sub(start) >= DEADLINE_NS {
+                return Err(pmu_ls_start::TIMEOUT);
+            }
+            unsafe { nv_rs_os_schedule_tick() };
+        }
+    }
+
+    #[inline(never)]
+    fn read_fll_requests(io: &mut ProbeIo<'_, '_>, fll: &[u8]) -> Result<FllClocks, NvStatus> {
+        // Controller IDs 3, 4, 2 and 0 in the signed GP107 firmware's
+        // register table. Match the class-04 descriptors before sampling.
+        let read = |io: &mut ProbeIo<'_, '_>, domain, id, base| {
+            let scale = gp107_clock_fll::frequency_scale(fll, domain, Some(id))?;
+            let control = io.register(base)?;
+            let request = io.register(base + 0x58)?;
+            let coefficient = ((request >> 4) & 0x1ff) as u16;
+            if control & 0x0001_0001 != 0x0001_0001 || coefficient == 0
+                || !matches!((request >> 2) & 3, 1 | 3)
+            {
+                return Err(INVALID_STATE);
+            }
+            scale.coefficient_mhz(coefficient).checked_mul(1000).ok_or(INVALID_STATE)
+        };
+        let gpc_khz = read(io, GPC2CLK, 3, 0x1e0200)?;
+        if gpc_khz != read(io, GPC2CLK, 4, 0x1e0600)? {
+            return Err(INVALID_STATE);
+        }
+        Ok(FllClocks {
+            gpc_khz,
+            xbar_khz: read(io, XBAR2CLK, 2, 0x136400)?,
+            sys_khz: read(io, SYS2CLK, 0, 0x136e00)?,
+        })
     }
 
     #[inline(never)]
