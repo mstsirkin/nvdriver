@@ -1871,8 +1871,9 @@ fn boot_maxwell_pascal_pre_gsp(
         }
         let vram_probe = unsafe { nv_rs_gp107_vram_probe() };
         let acr_probe = unsafe { nv_rs_gp107_acr_probe() };
+        let pmu_init = unsafe { nv_rs_gp107_pmu_init_probe() };
         let pmu_probe = if unsafe { nv_rs_gp107_pmu_firmware_probe() } {
-            if !acr_probe || vram_probe || unsafe { nv_rs_gp107_fecs_probe() || nv_rs_gp107_context_probe() } {
+            if !(acr_probe || pmu_init) || vram_probe || unsafe { nv_rs_gp107_fecs_probe() || nv_rs_gp107_context_probe() } {
                 return Err(-22);
             }
             Some(crate::gp107_firmware::PmuProbeRegisters {
@@ -1883,7 +1884,6 @@ fn boot_maxwell_pascal_pre_gsp(
         } else {
             None
         };
-        let pmu_init = unsafe { nv_rs_gp107_pmu_init_probe() };
         if pmu_init && pmu_probe.is_none() {
             return Err(-22);
         }
@@ -1927,7 +1927,7 @@ fn boot_maxwell_pascal_pre_gsp(
             return Err(-95);
         }
         let graphics = unsafe { crate::gp107_gr::NonContextInit::request(pci, true)? };
-        firmware.run_runtime(lease, shadow, fb_bytes, &graphics, |resources| {
+        firmware.run_runtime(lease, shadow, fb_bytes, &graphics, pmu_init, |resources| {
             unsafe {
                 let _api = ApiGuard::acquire();
                 crate::rmapi_node::activate_legacy_runtime(

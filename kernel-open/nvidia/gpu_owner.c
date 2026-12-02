@@ -703,10 +703,10 @@ bool nv_rs_gp107_context_probe(void) { return gp107_context_probe; }
 
 static bool gp107_pmu_firmware_probe;
 module_param(gp107_pmu_firmware_probe, bool, 0400);
-MODULE_PARM_DESC(gp107_pmu_firmware_probe, "Include the matched GP107 PMU and SEC2 images in the ACR diagnostic cycle");
+MODULE_PARM_DESC(gp107_pmu_firmware_probe, "Include the matched GP107 PMU and SEC2 images in ACR");
 bool nv_rs_gp107_pmu_firmware_probe(void) { return gp107_pmu_firmware_probe; }
 
 static bool gp107_pmu_init_probe;
 module_param(gp107_pmu_init_probe, bool, 0400);
-MODULE_PARM_DESC(gp107_pmu_init_probe, "Wait for GP107 PMU INIT before the signed ACR unload");
+MODULE_PARM_DESC(gp107_pmu_init_probe, "Start the signed GP107 PMU. With gp107_acr_probe, verify INIT and detach. Otherwise keep it active during CUDA runtime.");
 bool nv_rs_gp107_pmu_init_probe(void) { return gp107_pmu_init_probe; }
