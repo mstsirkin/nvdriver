@@ -867,7 +867,13 @@ fn verify_graphics_falcons(guard: &mut LockedGpuRegisters) -> Result<usize, i32>
         return Err(if stage == 3 { -110 } else { -5 });
     }
     note(0x4c47_0045, 2);
+    start_graphics_falcons(guard)
+}
 
+#[inline(never)]
+fn start_graphics_falcons(guard: &mut LockedGpuRegisters) -> Result<usize, i32> {
+    let pci = guard.pci_token();
+    let note = |step, value| unsafe { nv_rs_bringup_note(pci, step, value) };
     let mailbox = FECS + 0x800;
     guard.write(mailbox, 0)?;
     guard.write(GPCCS + 0x10c, 0)?;
@@ -1614,9 +1620,10 @@ impl PreparedFirmware {
     #[inline(never)]
     pub(crate) fn run_runtime(
         &self, lease: &GpuLease, shadow: u64, fb_bytes: u64, graphics: &NonContextInit,
+        pmu_init: bool,
         run: impl FnOnce(&Gp107RuntimeResources) -> Result<(), i32>,
     ) -> Result<(), i32> {
-        self.with_acr_cycle(lease, shadow, fb_bytes, Some(graphics), true, false, |cycle| {
+        self.with_acr_cycle(lease, shadow, fb_bytes, Some(graphics), true, pmu_init, |cycle| {
             let channel = cycle.state.channel.as_ref().ok_or(-5)?;
             if cycle.state.context_bytes == 0 {
                 return Err(-5);
@@ -1650,17 +1657,22 @@ impl PreparedFirmware {
         let code = protected.checked_add(region).ok_or(-22)?;
         let instance = code.checked_add(0x10000).ok_or(-22)?;
         let firmware_end = instance.checked_add(INSTANCE_BYTES as u64).ok_or(-22)?;
-        let end = if pmu_init {
-            if graphics.is_some() || !matches!(self.shadow.size as u32, PMU_REGION_BYTES | FULL_PMU_REGION_BYTES) {
+        let pmu_end = if pmu_init {
+            if !matches!(self.shadow.size as u32, PMU_REGION_BYTES | FULL_PMU_REGION_BYTES)
+                || graphics.is_some() && region != u64::from(FULL_PMU_REGION_BYTES)
+            {
                 return Err(-22);
             }
             Framebuffer::place(firmware_end, fb_bytes).map_err(|_| -28)?.end
-        } else if probe_context && graphics.is_some() {
-            firmware_end.checked_add(SCRATCH_BYTES as u64).ok_or(-22)?
         } else {
             firmware_end
         };
-        let scratch = (probe_context && graphics.is_some()).then_some(firmware_end);
+        let scratch = (probe_context && graphics.is_some()).then_some(pmu_end);
+        let end = if let Some(start) = scratch {
+            start.checked_add(SCRATCH_BYTES as u64).ok_or(-22)?
+        } else {
+            pmu_end
+        };
         if shadow & (WPR_ALIGNMENT - 1) != 0 || end > fb_bytes {
             return Err(-22);
         }
@@ -1684,11 +1696,8 @@ impl PreparedFirmware {
         // of which SEC2 signature was selected for ACR load.
         let pmu_debug = guard.read(PMU + 0xc08)? & (1 << 20) != 0;
         let unload = AcrFirmware::parse(self.unload.bytes(), self.unload_boot.bytes()).map_err(|_| -22)?;
-        let acr = self.load_ucode.parse(&self.load_boot)?;
         let mut unload_image = ImageBuffer::allocate(unload.image_size())?;
         unload.prepare_unload(pmu_debug, unload_image.bytes_mut()).map_err(|_| -22)?;
-        let mut page_tables = ImageBuffer::allocate(INSTANCE_BYTES)?;
-        instance_image(instance, code, CODE_VA, self.load.size, 0, page_tables.bytes_mut())?;
         let mut original = ImageBuffer::allocate((end - shadow) as usize)?;
         let mut aperture = Aperture::open(&mut guard)?;
         let staging = read_snapshot(&mut aperture, shadow, original.bytes_mut()).and_then(|()| {
@@ -1704,24 +1713,29 @@ impl PreparedFirmware {
             state: AcrState::default(),
             flush,
         };
-        let started = start_acr_transaction(
-            &mut aperture, shadow, code, instance, &self.shadow, &self.load,
-            &page_tables, &acr, cycle.unload, sec2_mask, graphics, scratch,
-            &mut cycle.state,
-        ).and_then(|()| {
-            if let Some(channel) = cycle.state.channel.as_ref() {
-                // Retire the boot queue before the caller takes over FIFO.
-                // Its VRAM, BAR1 pool and MMU buffers live until rollback.
-                channel.preempt_and_detach(aperture.guard)?;
-            }
-            Ok(())
-        });
+        let started = self.load_acr(&mut aperture, &mut cycle);
         if let Err(error) = started {
             let restore = cycle.restore(&mut aperture);
             return aperture.close().and(restore).and(Err(error));
         }
         if pmu_init {
-            return cycle.verify_pmu(aperture, firmware_end, end);
+            if let Some(non_context) = graphics {
+                let framebuffer = Framebuffer::place(firmware_end, pmu_end).map_err(|_| -22)?;
+                unsafe { nv_rs_bringup_note(pci, 0x4c47_00cb, 1) };
+                if let Err(error) = aperture.close() {
+                    return cycle.stop(&mut guard).and(Err(error));
+                }
+                drop(guard);
+                return cycle.run_pmu(lease, framebuffer, non_context, scratch, operation);
+            }
+            return cycle.verify_pmu(aperture, firmware_end, pmu_end);
+        }
+        if let Some(non_context) = graphics {
+            let started = start_graphics(&mut aperture, non_context, scratch, &mut cycle.state, None);
+            if let Err(error) = started {
+                let restore = cycle.restore(&mut aperture);
+                return aperture.close().and(restore).and(Err(error));
+            }
         }
         if let Err(error) = aperture.close() {
             return cycle.stop(&mut guard).and(Err(error));
@@ -1730,6 +1744,19 @@ impl PreparedFirmware {
         let result = operation(&mut cycle);
         let mut guard = unsafe { lease.lock_register_io()? };
         cycle.stop(&mut guard).and(result)
+    }
+
+    #[inline(never)]
+    fn load_acr(
+        &self, aperture: &mut Aperture<'_>, cycle: &mut ActiveAcrCycle<'_>,
+    ) -> Result<(), i32> {
+        let acr = self.load_ucode.parse(&self.load_boot)?;
+        let mut page_tables = ImageBuffer::allocate(INSTANCE_BYTES)?;
+        instance_image(cycle.instance, cycle.code, CODE_VA, self.load.size, 0, page_tables.bytes_mut())?;
+        start_acr_transaction(
+            aperture, cycle.shadow, cycle.code, cycle.instance, &self.shadow, &self.load,
+            &page_tables, &acr, cycle.unload, cycle.sec2_mask, &mut cycle.state,
+        )
     }
 }
 
@@ -1749,6 +1776,47 @@ struct ActiveAcrCycle<'firmware> {
 }
 
 impl ActiveAcrCycle<'_> {
+    #[inline(never)]
+    fn run_pmu(
+        &mut self, lease: &GpuLease, framebuffer: Framebuffer, graphics: &NonContextInit,
+        scratch: Option<u64>, operation: impl FnOnce(&mut Self) -> Result<(), i32>,
+    ) -> Result<(), i32> {
+        let mut session = pmu_probe::Session::new(framebuffer);
+        let mut guard = unsafe { lease.lock_register_io()? };
+        let mut aperture = Aperture::open(&mut guard)?;
+        let pci = aperture.guard.pci_token();
+        let started = self.state.enable_controller_engines(aperture.guard)
+            .map_err(pmu_probe::ProbeError::Init)
+            .and_then(|()| session.start(&mut aperture));
+        match started {
+            Ok(()) => {}
+            Err(pmu_probe::ProbeError::Init(error)) => {
+                let restored = self.restore(&mut aperture);
+                aperture.close().and(restored)?;
+                unsafe { nv_rs_bringup_note(pci, 0x4c47_00ca, 1) };
+                return Err(error);
+            }
+            Err(pmu_probe::ProbeError::Stop(error)) => {
+                unsafe { nv_rs_bringup_note(pci, 0x4c47_00c8, error as u32) };
+                return aperture.close().and(Err(error));
+            }
+        }
+        let graphics = start_graphics(&mut aperture, graphics, scratch, &mut self.state, Some(&mut session));
+        let result = graphics.and(aperture.close());
+        drop(guard);
+        let result = result.and_then(|()| operation(self));
+        let mut guard = unsafe { lease.lock_register_io()? };
+        let mut aperture = Aperture::open(&mut guard)?;
+        if let Err(error) = session.stop(&mut aperture) {
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_00c8, error as u32) };
+            return aperture.close().and(Err(error));
+        }
+        let restored = self.restore(&mut aperture);
+        aperture.close().and(restored)?;
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_00ca, 1) };
+        result
+    }
+
     #[inline(never)]
     fn verify_pmu(&mut self, mut aperture: Aperture<'_>, start: u64, end: u64) -> Result<(), i32> {
         let pci = aperture.guard.pci_token();
@@ -1875,8 +1943,7 @@ impl Gp107RuntimeResources {
 fn start_acr_transaction(
     aperture: &mut Aperture<'_>, shadow: u64, code: u64, instance: u64,
     wpr_image: &ImageBuffer, firmware: &ImageBuffer, page_tables: &ImageBuffer,
-    acr: &AcrFirmware<'_>, unload: &AcrFirmware<'_>, sec2_mask: u32,
-    graphics: Option<&NonContextInit>, scratch: Option<u64>, state: &mut AcrState,
+    acr: &AcrFirmware<'_>, unload: &AcrFirmware<'_>, sec2_mask: u32, state: &mut AcrState,
 ) -> Result<(), i32> {
     let pci = aperture.guard.pci_token();
     for (address, image) in [
@@ -1911,61 +1978,76 @@ fn start_acr_transaction(
         return Err(-5);
     }
     unsafe { nv_rs_bringup_note(pci, 0x4c47_0034, (lo >> 16) as u32) };
-    if let Some(non_context) = graphics {
-        let channel = scratch.map(|instance| ScratchChannel::locate(aperture.guard, instance))
-            .transpose()?;
-        let graphics_mask = engine_pmc_mask(aperture.guard, 0)?;
-        // Stock Pascal _nv043609rm pulses GR and FIFO together before using
-        // a runlist. The idle check in locate precedes the FIFO reset.
-        let mask = if channel.is_some() { graphics_mask | PMC_ENABLE_FIFO } else { graphics_mask };
-        state.graphics_state = Some((mask, aperture.guard.read(PMC_ENABLE)?));
-        masked_write(aperture.guard, PMC_ENABLE, mask, 0)?;
-        let _ = aperture.guard.read(PMC_ENABLE)?;
-        unsafe { nv_rs_os_busy_us(2) };
-        masked_write(aperture.guard, PMC_ENABLE, mask, mask)?;
-        let _ = aperture.guard.read(PMC_ENABLE)?;
-        unsafe { nv_rs_os_busy_us(2) };
-        if let Some(prepared) = channel {
-            // Stock GP107 _nv043609rm enables the MC engines after the
-            // FIFO/GR reset, before publishing graphics runlists.
-            state.enable_controller_engines(aperture.guard)?;
-            prepared.stage(aperture)?;
-            state.channel = Some(prepared);
-            let prepared = state.channel.as_ref().ok_or(-5)?;
-            prepared.configure_mmu(aperture.guard)?;
-            prepared.bind_userd_bar(aperture)?;
-            prepared.publish(aperture.guard)?;
-        }
-        state.floorsweeping = Some(non_context.initialize(aperture.guard)?);
-        let main_bytes = verify_graphics_falcons(aperture.guard)?;
-        if let Some(prepared) = state.channel.as_ref() {
-            let result = verify_context_transfer(aperture, prepared, main_bytes, non_context);
-            if let Err(error) = result {
-                unsafe { nv_rs_bringup_note(pci, 0x4c47_005b, error as u32) };
-                for (code, register) in [
-                    (0x4c47_005c, FECS + 0x100),
-                    (0x4c47_005d, FECS + 0xb00),
-                    (0x4c47_005e, 0x40060c),
-                    (0x4c47_00a0, 0x100e60),
-                    (0x4c47_00a1, 0x259c),
-                    (0x4c47_00a2, 0x400100),
-                    (0x4c47_00a3, 0x400108),
-                    (0x4c47_00a4, 0x400138),
-                    (0x4c47_00a5, GPCCS + 0x800),
-                    (0x4c47_00a6, 0x2640),
-                    (0x4c47_00a7, FECS + 0xa04),
-                    (0x4c47_00a8, FECS + 0xa0c),
-                    (0x4c47_00a9, FECS + 0xa10),
-                    (0x4c47_00aa, FECS + 0xa1c),
-                ] {
-                    if let Ok(value) = aperture.guard.read(register) {
-                        unsafe { nv_rs_bringup_note(pci, code, value) };
-                    }
+    Ok(())
+}
+
+#[inline(never)]
+fn start_graphics(
+    aperture: &mut Aperture<'_>, non_context: &NonContextInit, scratch: Option<u64>,
+    state: &mut AcrState, pmu: Option<&mut pmu_probe::Session>,
+) -> Result<(), i32> {
+    let pci = aperture.guard.pci_token();
+    let channel = scratch.map(|instance| ScratchChannel::locate(aperture.guard, instance))
+        .transpose()?;
+    let graphics_mask = engine_pmc_mask(aperture.guard, 0)?;
+    // Stock Pascal _nv043609rm pulses GR and FIFO together before using
+    // a runlist. The idle check in locate precedes the FIFO reset.
+    let mask = if channel.is_some() { graphics_mask | PMC_ENABLE_FIFO } else { graphics_mask };
+    state.graphics_state = Some((mask, aperture.guard.read(PMC_ENABLE)?));
+    masked_write(aperture.guard, PMC_ENABLE, mask, 0)?;
+    let _ = aperture.guard.read(PMC_ENABLE)?;
+    unsafe { nv_rs_os_busy_us(2) };
+    masked_write(aperture.guard, PMC_ENABLE, mask, mask)?;
+    let _ = aperture.guard.read(PMC_ENABLE)?;
+    unsafe { nv_rs_os_busy_us(2) };
+    if let Some(prepared) = channel {
+        // Stock GP107 _nv043609rm enables the MC engines after the
+        // FIFO/GR reset, before publishing graphics runlists.
+        state.enable_controller_engines(aperture.guard)?;
+        prepared.stage(aperture)?;
+        state.channel = Some(prepared);
+        let prepared = state.channel.as_ref().ok_or(-5)?;
+        prepared.configure_mmu(aperture.guard)?;
+        prepared.bind_userd_bar(aperture)?;
+        prepared.publish(aperture.guard)?;
+    }
+    state.floorsweeping = Some(non_context.initialize(aperture.guard)?);
+    let main_bytes = if let Some(pmu) = pmu {
+        pmu.start_graphics(aperture)?;
+        start_graphics_falcons(aperture.guard)?
+    } else {
+        verify_graphics_falcons(aperture.guard)?
+    };
+    if let Some(prepared) = state.channel.as_ref() {
+        let result = verify_context_transfer(aperture, prepared, main_bytes, non_context);
+        if let Err(error) = result {
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_005b, error as u32) };
+            for (code, register) in [
+                (0x4c47_005c, FECS + 0x100),
+                (0x4c47_005d, FECS + 0xb00),
+                (0x4c47_005e, 0x40060c),
+                (0x4c47_00a0, 0x100e60),
+                (0x4c47_00a1, 0x259c),
+                (0x4c47_00a2, 0x400100),
+                (0x4c47_00a3, 0x400108),
+                (0x4c47_00a4, 0x400138),
+                (0x4c47_00a5, GPCCS + 0x800),
+                (0x4c47_00a6, 0x2640),
+                (0x4c47_00a7, FECS + 0xa04),
+                (0x4c47_00a8, FECS + 0xa0c),
+                (0x4c47_00a9, FECS + 0xa10),
+                (0x4c47_00aa, FECS + 0xa1c),
+            ] {
+                if let Ok(value) = aperture.guard.read(register) {
+                    unsafe { nv_rs_bringup_note(pci, code, value) };
                 }
             }
-            result?;
-            state.context_bytes = main_bytes;
         }
+        result?;
+        state.context_bytes = main_bytes;
+        // Retire the boot queue before the caller takes over FIFO. Its VRAM,
+        // BAR1 pool and MMU buffers live until rollback.
+        prepared.preempt_and_detach(aperture.guard)?;
     }
     Ok(())
 }

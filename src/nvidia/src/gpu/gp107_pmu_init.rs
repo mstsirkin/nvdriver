@@ -70,6 +70,43 @@ pub enum Error {
     },
 }
 
+fn valid_inputs(inputs: &pmu_ls_start::Inputs) -> bool {
+    inputs.surface_bytes == SURFACE_BYTES && inputs.instance_address & (PAGE - 1) == 0
+}
+
+/// Start a signed GP107 PMU on the caller's framebuffer and take a real INIT
+/// message. The caller owns the transport and must quiesce the Falcon before
+/// releasing the framebuffer or DMA mapping, including on partial failure.
+pub fn start<S: pmu_ls_start::Io + pmu_fbq::Io>(
+    io: &mut S,
+    inputs: &pmu_ls_start::Inputs,
+    transport: &mut pmu_fbq::Transport,
+    mut poll_delay: impl FnMut(),
+) -> Result<Receipt, NvStatus> {
+    if !valid_inputs(inputs) {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    if transport.is_ready() || transport.has_failed() {
+        return Err(INVALID_STATE);
+    }
+    let load = pmu_ls_start::load(io, inputs)?;
+    if load.status != NvStatus::OK {
+        return Err(load.status);
+    }
+    if load.state != pmu_irq_service::STATE_STARTED {
+        return Err(INVALID_STATE);
+    }
+    wait_init(io, transport, &mut poll_delay)?;
+    transport.interrupt_entry = Some(pmu_irq_service::Gate::running(
+        pmu_irq_service::STATE_INIT_DONE,
+    ));
+    Ok(Receipt {
+        arguments: load.arguments,
+        falcon_value: transport.falcon_value(),
+        build: transport.build,
+    })
+}
+
 /// Exercise the normal direct Load path and require a valid INIT received
 /// through the PMU interrupt service. The consumer supplies the read-only
 /// clock/fuse providers and memory operations through the existing traits.
@@ -77,33 +114,19 @@ pub enum Error {
 pub fn verify<S: pmu_ls_start::Io + pmu_fbq::Io>(
     io: &mut S,
     inputs: &pmu_ls_start::Inputs,
-    mut poll_delay: impl FnMut(),
+    poll_delay: impl FnMut(),
     after_init: impl FnOnce(&mut S, &mut pmu_fbq::Transport) -> Result<(), NvStatus>,
     stop: impl FnOnce(&mut S, &mut pmu_fbq::Transport) -> Result<(), NvStatus>,
 ) -> Result<Receipt, Error> {
-    if inputs.surface_bytes != SURFACE_BYTES || inputs.instance_address & (PAGE - 1) != 0 {
+    if !valid_inputs(inputs) {
         return Err(Error::Init(NvStatus::INVALID_ARGUMENT));
     }
 
     let mut transport = pmu_fbq::Transport::for_gp107();
     let result = (|| {
-        let load = pmu_ls_start::load(io, inputs)?;
-        if load.status != NvStatus::OK {
-            return Err(load.status);
-        }
-        if load.state != pmu_irq_service::STATE_STARTED {
-            return Err(INVALID_STATE);
-        }
-        wait_init(io, &mut transport, &mut poll_delay)?;
-        transport.interrupt_entry = Some(pmu_irq_service::Gate::running(
-            pmu_irq_service::STATE_INIT_DONE,
-        ));
+        let receipt = start(io, inputs, &mut transport, poll_delay)?;
         after_init(io, &mut transport)?;
-        Ok(Receipt {
-            arguments: load.arguments,
-            falcon_value: transport.falcon_value(),
-            build: transport.build,
-        })
+        Ok(receipt)
     })();
     let stopped = stop(io, &mut transport);
     transport.shut_down();

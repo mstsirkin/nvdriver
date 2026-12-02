@@ -1,7 +1,7 @@
-//! One-shot GP107 Falcon INIT on the authenticated PMU image.
+//! GP107 PMU startup and shutdown on the authenticated firmware image.
 //!
 //! The caller owns the saved framebuffer range, the exclusive register lease,
-//! and the ACR rollback. This probe only services the initial firmware message.
+//! and the ACR rollback. The transport lives until the caller closes it.
 
 use core::sync::atomic::{fence, Ordering};
 use nv_rs_abi::NvStatus;
@@ -68,11 +68,11 @@ fn errno(status: NvStatus) -> i32 {
     }
 }
 
-pub(super) fn verify(
+fn prepare(
     aperture: &mut Aperture<'_>,
     framebuffer: Framebuffer,
-    has_complete_wpr: bool,
-) -> Result<(), ProbeError> {
+    saved_gating: &mut [u32; GATING_REGISTERS.len()],
+) -> Result<ImageBuffer, ProbeError> {
     if Framebuffer::place(framebuffer.instance, framebuffer.end) != Ok(framebuffer) {
         return Err(ProbeError::Init(-22));
     }
@@ -97,14 +97,14 @@ pub(super) fn verify(
     for address in (framebuffer.instance..framebuffer.end).step_by(4) {
         aperture.write(address, 0).map_err(ProbeError::Init)?;
     }
-    let mut saved_gating = [0; GATING_REGISTERS.len()];
-    for (register, value) in GATING_REGISTERS.into_iter().zip(&mut saved_gating) {
+    for (register, value) in GATING_REGISTERS.into_iter().zip(saved_gating) {
         *value = aperture.guard.read(register).map_err(ProbeError::Init)?;
     }
-    let mut io = ProbeIo {
-        aperture, framebuffer, tables, saved_gating, clock: LinuxClock, boot_arg: None,
-    };
-    let inputs = pmu_ls_start::Inputs {
+    Ok(tables)
+}
+
+fn inputs(framebuffer: Framebuffer) -> pmu_ls_start::Inputs {
+    pmu_ls_start::Inputs {
         instance_address: framebuffer.instance,
         surface_address: framebuffer.surface,
         surface_bytes: gp107_pmu_init::SURFACE_BYTES,
@@ -121,9 +121,21 @@ pub(super) fn verify(
         // Stock GP107 reapplies both PMU gating tables after the CPU start.
         lpwr_gating: true,
         second_surface: false,
+    }
+}
+
+pub(super) fn verify(
+    aperture: &mut Aperture<'_>,
+    framebuffer: Framebuffer,
+    has_complete_wpr: bool,
+) -> Result<(), ProbeError> {
+    let mut saved_gating = [0; GATING_REGISTERS.len()];
+    let tables = prepare(aperture, framebuffer, &mut saved_gating)?;
+    let mut io = ProbeIo {
+        aperture, framebuffer, tables: tables.bytes(), saved_gating, clock: LinuxClock, boot_arg: None,
     };
     let result = gp107_pmu_init::verify(
-        &mut io, &inputs, || unsafe { nv_rs_os_schedule_tick() },
+        &mut io, &inputs(framebuffer), || unsafe { nv_rs_os_schedule_tick() },
         |io, transport| {
             io.register_acr_region(transport)?;
             if has_complete_wpr {
@@ -135,14 +147,7 @@ pub(super) fn verify(
     );
     match &result {
         Ok(receipt) => {
-            io.note(0x4c47_00d1, u32::from(receipt.falcon_value));
-            for (index, word) in receipt.arguments.chunks_exact(4).enumerate() {
-                io.note(0x4c47_00e0 + index as u32, super::get_word(word));
-            }
-            for (index, word) in receipt.build.iter().flat_map(|field| field.chunks_exact(4)).enumerate() {
-                io.note(0x4c47_00f0 + index as u32, super::get_word(word));
-            }
-            io.note(NOTE_INIT, 1);
+            note_receipt(&io, receipt);
             Ok(())
         }
         Err(gp107_pmu_init::Error::Init(status)) => {
@@ -159,10 +164,103 @@ pub(super) fn verify(
     }
 }
 
+fn note_receipt(io: &ProbeIo<'_, '_>, receipt: &gp107_pmu_init::Receipt) {
+    io.note(0x4c47_00d1, u32::from(receipt.falcon_value));
+    for (index, word) in receipt.arguments.chunks_exact(4).enumerate() {
+        io.note(0x4c47_00e0 + index as u32, super::get_word(word));
+    }
+    for (index, word) in receipt.build.iter().flat_map(|field| field.chunks_exact(4)).enumerate() {
+        io.note(0x4c47_00f0 + index as u32, super::get_word(word));
+    }
+    io.note(NOTE_INIT, 1);
+}
+
+pub(super) struct Session {
+    framebuffer: Framebuffer,
+    transport: pmu_fbq::Transport,
+    gating: [u32; GATING_REGISTERS.len()],
+}
+
+impl Session {
+    pub(super) fn new(framebuffer: Framebuffer) -> Self {
+        Self {
+            framebuffer,
+            transport: pmu_fbq::Transport::for_gp107(),
+            gating: [0; GATING_REGISTERS.len()],
+        }
+    }
+
+    #[inline(never)]
+    pub(super) fn start(&mut self, aperture: &mut Aperture<'_>) -> Result<(), ProbeError> {
+        let tables = prepare(aperture, self.framebuffer, &mut self.gating)?;
+        let mut io = ProbeIo {
+            aperture, framebuffer: self.framebuffer, tables: tables.bytes(),
+            saved_gating: self.gating, clock: LinuxClock, boot_arg: None,
+        };
+        let result = gp107_pmu_init::start(
+            &mut io, &inputs(self.framebuffer), &mut self.transport,
+            || unsafe { nv_rs_os_schedule_tick() },
+        ).and_then(|receipt| {
+            io.register_acr_region(&mut self.transport)?;
+            io.bootstrap_sec2(&mut self.transport)?;
+            Ok(receipt)
+        });
+        match result {
+            Ok(receipt) => {
+                note_receipt(&io, &receipt);
+                Ok(())
+            }
+            Err(error) => {
+                io.note(0x4c47_00d2, error.0);
+                io.stop(&mut self.transport).map_err(|status| {
+                    io.note(0x4c47_00d3, status.0);
+                    ProbeError::Stop(errno(status))
+                })?;
+                self.transport.shut_down();
+                Err(ProbeError::Init(errno(error)))
+            }
+        }
+    }
+
+    #[inline(never)]
+    pub(super) fn start_graphics(&mut self, aperture: &mut Aperture<'_>) -> Result<(), i32> {
+        if !self.transport.region_sent() {
+            return Err(-5);
+        }
+        let mut io = ProbeIo {
+            aperture, framebuffer: self.framebuffer, tables: &[],
+            saved_gating: self.gating, clock: LinuxClock, boot_arg: None,
+        };
+        for (index, falcon) in [pmu_fbq::FALCON_FECS, pmu_fbq::FALCON_GPCCS].into_iter().enumerate() {
+            let mut request = pmu_fbq::bootstrap_request(falcon, true);
+            let status = self.transport.execute(&mut io, &mut request).map_err(errno)?;
+            io.note(0x4c47_0189 + index as u32, status.0);
+            if status != NvStatus::OK {
+                return Err(errno(status));
+            }
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    pub(super) fn stop(&mut self, aperture: &mut Aperture<'_>) -> Result<(), i32> {
+        let mut io = ProbeIo {
+            aperture, framebuffer: self.framebuffer, tables: &[],
+            saved_gating: self.gating, clock: LinuxClock, boot_arg: None,
+        };
+        io.stop(&mut self.transport).map_err(|status| {
+            io.note(0x4c47_00d3, status.0);
+            errno(status)
+        })?;
+        self.transport.shut_down();
+        Ok(())
+    }
+}
+
 struct ProbeIo<'a, 'b> {
     aperture: &'a mut Aperture<'b>,
     framebuffer: Framebuffer,
-    tables: ImageBuffer,
+    tables: &'a [u8],
     saved_gating: [u32; GATING_REGISTERS.len()],
     clock: LinuxClock,
     boot_arg: Option<u32>,
@@ -459,7 +557,7 @@ impl pmu_ls_start::Io for ProbeIo<'_, '_> {
         write_image(
             self.aperture,
             self.framebuffer.instance + PAGE,
-            &self.tables.bytes()[PAGE as usize..(2 * PAGE) as usize],
+            self.tables.get(PAGE as usize..(2 * PAGE) as usize).ok_or(INVALID_STATE)?,
         )
         .map_err(|_| IO_ERROR)?;
         Ok(Ok(gp107_pmu_init::SURFACE_VA))
@@ -467,7 +565,7 @@ impl pmu_ls_start::Io for ProbeIo<'_, '_> {
 
     fn instance_block_init(&mut self) -> Result<NvStatus, NvStatus> {
         write_image(
-            self.aperture, self.framebuffer.instance, &self.tables.bytes()[..PAGE as usize],
+            self.aperture, self.framebuffer.instance, self.tables.get(..PAGE as usize).ok_or(INVALID_STATE)?,
         )
         .map_err(|_| IO_ERROR)?;
         Ok(NvStatus::OK)
@@ -483,7 +581,7 @@ impl pmu_ls_start::Io for ProbeIo<'_, '_> {
         }
         write_image(
             self.aperture, self.framebuffer.instance + 2 * PAGE,
-            &self.tables.bytes()[(2 * PAGE) as usize..],
+            self.tables.get((2 * PAGE) as usize..).filter(|bytes| !bytes.is_empty()).ok_or(INVALID_STATE)?,
         )
         .map_err(|_| IO_ERROR)?;
         // The Falcon was bound before these directories and PTEs were
