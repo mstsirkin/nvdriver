@@ -65,6 +65,7 @@ pub mod firmware_unpack;
 pub mod ga10x_gsp;
 pub mod gmmu_fault_buffer_size;
 pub mod gp107_acr;
+pub mod gp107_pmu_init;
 pub mod gp107_sec2;
 pub mod gp107_wpr;
 pub mod gr_fecs_start;
