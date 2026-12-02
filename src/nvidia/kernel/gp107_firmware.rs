@@ -908,13 +908,21 @@ fn wait_register(
 ) -> Result<(), i32> {
     let mut clock = crate::clock::LinuxClock;
     let start = clock.monotonic_ns();
-    while clock.monotonic_ns().wrapping_sub(start) < 2_000_000_000 {
-        if accept(guard.read(register)?) {
+    loop {
+        let value = guard.read(register)?;
+        if accept(value) {
             return Ok(());
+        }
+        if clock.monotonic_ns().wrapping_sub(start) >= 2_000_000_000 {
+            let pci = guard.pci_token();
+            unsafe {
+                nv_rs_bringup_note(pci, 0x4c47_0150, register);
+                nv_rs_bringup_note(pci, 0x4c47_0151, value);
+            }
+            return Err(-110);
         }
         unsafe { nv_rs_os_schedule_tick() };
     }
-    Err(-110)
 }
 
 // Serialize the Pascal PDB invalidate with the same GPU register lease used
