@@ -7,8 +7,8 @@ use core::{ffi::c_void, sync::atomic::{fence, Ordering}};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::{
     gp107_clock_control, gp107_clock_domains, gp107_clock_fll, gp107_clock_points,
-    gp107_clock_programs, gp107_clock_thermal, gp107_clock_vfe, gp107_clock_vin,
-    gp107_pmu_init, gp107_voltage,
+    gp107_clock_programs, gp107_clock_thermal, gp107_clock_transition, gp107_clock_vfe,
+    gp107_clock_vin, gp107_pmu_init, gp107_voltage,
     gr_level, pmu_bar2, pmu_events, pmu_fbq, pmu_irq_service,
     pmu_level, pmu_ls_start, pmu_unload, pmu_volt,
 };
@@ -183,7 +183,12 @@ pub(super) fn read_vin_fuses(guard: &mut LockedGpuRegisters) -> Result<gp107_clo
 
 pub(super) struct BoardGroups {
     voltage: ImageBuffer,
-    clock: Option<ImageBuffer>,
+    clock: Option<ClockBoard>,
+}
+
+struct ClockBoard {
+    groups: ImageBuffer,
+    rom: ImageBuffer,
 }
 
 struct ClockGroup {
@@ -240,7 +245,11 @@ impl BoardGroups {
         }
         let mut voltage = ImageBuffer::allocate(gp107_voltage::GROUP_BYTES)?;
         gp107_voltage::serialize_groups(image.bytes(), voltage.bytes_mut()).map_err(errno)?;
-        let clock = fuses.map(|fuses| Self::make_clock_groups(image.bytes(), fuses)).transpose()?;
+        let clock = if let Some(fuses) = fuses {
+            Some(ClockBoard { groups: Self::make_clock_groups(image.bytes(), fuses)?, rom: image })
+        } else {
+            None
+        };
         Ok(Self { voltage, clock })
     }
 
@@ -309,7 +318,7 @@ impl BoardGroups {
         let Some(clock) = &self.clock else {
             return self.load_voltage(io, transport);
         };
-        let mut rest = clock.bytes();
+        let mut rest = clock.groups.bytes();
         for (index, group) in VFE_GROUPS.iter().enumerate() {
             let (payload, tail) = rest.split_at(group.bytes);
             rest = tail;
@@ -323,30 +332,49 @@ impl BoardGroups {
             Self::upload_group(io, transport, 0x14, group.class, group.offset,
                 group.scratch, payload, 0x4c47_019f + index as u32)?;
         }
+        let mut fll = None;
         let mut vf_points = None;
         for group in &CLOCK_GROUPS {
             let (payload, tail) = rest.split_at(group.bytes);
             rest = tail;
             Self::upload_group(io, transport, 0x0d, group.class, group.offset,
                 group.scratch, payload, 0x4c47_0190 + u32::from(group.class))?;
-            if group.class == 5 {
-                vf_points = Some(payload);
+            match group.class {
+                4 => fll = Some(payload),
+                5 => vf_points = Some(payload),
+                _ => {}
             }
         }
-        Self::verify_clock_curve(io, transport, vf_points.ok_or(INVALID_STATE)?)
+        Self::verify_clock_curve(io, transport, vf_points.ok_or(INVALID_STATE)?,
+            fll.ok_or(INVALID_STATE)?, clock.rom.bytes())
     }
 
     #[inline(never)]
     fn verify_clock_curve(
         io: &mut ProbeIo<'_, '_>, transport: &mut pmu_fbq::Transport, points: &[u8],
+        fll: &[u8], rom: &[u8],
     ) -> Result<(), NvStatus> {
         let mut status = ImageBuffer::allocate(gp107_clock_points::STATUS_BYTES)
             .map_err(|_| NvStatus::INSUFFICIENT_RESOURCES)?;
         gp107_clock_points::serialize_status(points, status.bytes_mut())?;
         Self::set_vfe_active(io, transport, true)?;
-        let evaluated = Self::read_clock_curve(io, transport, status.bytes_mut());
+        let evaluated = Self::read_clock_curve(io, transport, status.bytes_mut())
+            .and_then(|()| Self::note_operating_point(io, rom, fll, status.bytes()));
         let disabled = Self::set_vfe_active(io, transport, false);
         evaluated.and(disabled)
+    }
+
+    #[inline(never)]
+    fn note_operating_point(
+        io: &ProbeIo<'_, '_>, rom: &[u8], fll: &[u8], status: &[u8],
+    ) -> Result<(), NvStatus> {
+        let point = gp107_clock_transition::boost_operating_point(rom, fll, status)?;
+        io.note(0x4c47_01a1, point.clocks.gpc_khz);
+        io.note(0x4c47_01a2, point.clocks.xbar_khz);
+        io.note(0x4c47_01a3, point.clocks.sys_khz);
+        io.note(0x4c47_01a4, point.rail.target_uv);
+        io.note(0x4c47_01a5, point.rail.minimum_uv);
+        Ok(())
     }
 
     fn set_vfe_active(
