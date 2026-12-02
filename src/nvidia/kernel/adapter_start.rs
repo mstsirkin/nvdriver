@@ -1860,8 +1860,17 @@ fn boot_maxwell_pascal_pre_gsp(
         let debug = guard.read(0x8_7408)? & 0x0010_0000 != 0;
         drop(guard);
         let shadow = fb_bytes.checked_sub(0x0800_0000).ok_or(-19)?;
-        let protected = shadow.checked_add(0x40000).ok_or(-19)?;
-        let firmware = unsafe { crate::gp107_firmware::prepare(pci, shadow, protected, debug)? };
+        let automatic = match crate::gp107_firmware::prepare_runtime_boost(lease, shadow) {
+            Ok(automatic) => automatic,
+            Err(error) => {
+                unsafe { nv_rs_bringup_note(pci, 0x4c47_01b5, error as u32) };
+                None
+            }
+        };
+        let (firmware, automatic_board) = match automatic {
+            Some((firmware, board)) => (firmware, Some(board)),
+            None => (unsafe { crate::gp107_firmware::prepare(pci, shadow, debug, None, false)? }, None),
+        };
         let (wpr_bytes, load_bytes, unload_bytes) = firmware.sizes()?;
         unsafe {
             nv_rs_bringup_note(pci, 0x4c47_0010, wpr_bytes);
@@ -1869,14 +1878,18 @@ fn boot_maxwell_pascal_pre_gsp(
             nv_rs_bringup_note(pci, 0x4c47_0012, unload_bytes);
         }
         let graphics = unsafe { crate::gp107_gr::NonContextInit::request(pci, true)? };
-        firmware.run_runtime(lease, shadow, fb_bytes, &graphics, |resources| {
+        firmware.run_runtime(lease, shadow, fb_bytes, &graphics, automatic_board.as_ref(), |resources, clock| {
             unsafe {
                 let _api = ApiGuard::acquire();
                 crate::rmapi_node::activate_legacy_runtime(
                     pci, profile, resources.template_bytes, fb_bytes, Some(resources),
                 )?;
                 nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
-                nv_rs_runtime_park(pci);
+                if let Some(mut clock) = clock {
+                    clock.park(pci);
+                } else {
+                    nv_rs_runtime_park(pci);
+                }
                 crate::rmapi_node::deactivate_runtime(pci);
             }
             Ok(())
