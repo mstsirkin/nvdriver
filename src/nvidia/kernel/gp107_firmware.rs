@@ -10,7 +10,8 @@ use nv_rs_core::gpu::{
 
 use crate::{dma::LinuxDma, firmware_pack::FirmwareBytes, gp107_gr::{NonContextInit, BUNDLE_BYTES, PAGEPOOL_BYTES, GOLDEN_BUFFER_BYTES}, gpu::{GpuLease, LockedGpuRegisters}};
 
-const REGION_BYTES: u32 = 0x40000;
+const WPR_ALIGNMENT: u64 = 0x40000;
+const GRAPHICS_REGION_BYTES: u32 = WPR_ALIGNMENT as u32;
 
 extern "C" {
     fn nv_rs_bringup_note(pci: *mut c_void, stage: u32, value: u32);
@@ -100,14 +101,13 @@ impl PreparedFirmware {
     }
 }
 
-/// The addresses describe reserved, adjacent framebuffer ranges supplied by the caller.
+/// The shadow and protected regions are adjacent framebuffer ranges.
 /// This stage only writes CPU buffers. The hardware owner must establish GPU residency
 /// and an address space before starting SEC2 and must retain the prepared unload image.
 #[inline(never)]
 pub(crate) unsafe fn prepare(
     pci: *mut c_void,
     shadow_address: u64,
-    protected_address: u64,
     debug_device: bool,
 ) -> Result<PreparedFirmware, i32> {
     let fecs = Graphics::request(pci, [
@@ -122,13 +122,14 @@ pub(crate) unsafe fn prepare(
     let image = FirmwareBytes::request(pci, gp107_file!("sec2/image-1"))?;
     let signature = FirmwareBytes::request(pci, gp107_file!("sec2/sig-1"))?;
 
-    let mut shadow = ImageBuffer::allocate(REGION_BYTES as usize)?;
+    let protected_address = shadow_address.checked_add(u64::from(GRAPHICS_REGION_BYTES)).ok_or(-22)?;
+    let mut shadow = ImageBuffer::allocate(GRAPHICS_REGION_BYTES as usize)?;
     let used = gp107_wpr::compose(
         fecs.borrow(), gpccs.borrow(),
         Sec2Firmware { descriptor: descriptor.bytes(), image: image.bytes(), signature: signature.bytes() },
         protected_address, shadow.bytes_mut(),
     ).map_err(|_| -22)?;
-    if used != REGION_BYTES {
+    if used as usize != shadow.size {
         return Err(-22);
     }
     let boot = FirmwareBytes::request(pci, gp107_file!("acr/bl"))?;
@@ -566,10 +567,10 @@ impl PreparedFirmware {
     pub(crate) fn verify_staging(
         &self, guard: &mut LockedGpuRegisters, shadow: u64, fb_bytes: u64,
     ) -> Result<u32, i32> {
-        let code = shadow.checked_add(2 * u64::from(REGION_BYTES)).ok_or(-22)?;
+        let code = shadow.checked_add(2 * self.shadow.size as u64).ok_or(-22)?;
         let instance = code.checked_add(0x10000).ok_or(-22)?;
         let end = instance.checked_add(INSTANCE_BYTES as u64).ok_or(-22)?;
-        if shadow & u64::from(REGION_BYTES - 1) != 0 || end > fb_bytes {
+        if shadow & (WPR_ALIGNMENT - 1) != 0 || end > fb_bytes {
             return Err(-22);
         }
         avoid_protected(guard, shadow, end)?;
@@ -1454,8 +1455,9 @@ impl PreparedFirmware {
         operation: impl FnOnce(&mut ActiveAcrCycle<'_>) -> Result<(), i32>,
     ) -> Result<(), i32> {
         let mut guard = unsafe { lease.lock_register_io()? };
-        let protected = shadow.checked_add(u64::from(REGION_BYTES)).ok_or(-22)?;
-        let code = protected.checked_add(u64::from(REGION_BYTES)).ok_or(-22)?;
+        let region = self.shadow.size as u64;
+        let protected = shadow.checked_add(region).ok_or(-22)?;
+        let code = protected.checked_add(region).ok_or(-22)?;
         let instance = code.checked_add(0x10000).ok_or(-22)?;
         let firmware_end = instance.checked_add(INSTANCE_BYTES as u64).ok_or(-22)?;
         let scratch = if probe_context && graphics.is_some() {
@@ -1469,7 +1471,7 @@ impl PreparedFirmware {
         } else {
             firmware_end
         };
-        if shadow & u64::from(REGION_BYTES - 1) != 0 || end > fb_bytes {
+        if shadow & (WPR_ALIGNMENT - 1) != 0 || end > fb_bytes {
             return Err(-22);
         }
 
@@ -1662,7 +1664,7 @@ fn start_acr_transaction(
     run_falcon_bootloader(aperture.guard, SEC2, acr.boot_address, 0)?;
 
     let [(lo, hi), _] = wpr_bounds(aperture.guard)?;
-    let expected = shadow + u64::from(REGION_BYTES);
+    let expected = shadow + wpr_image.size as u64;
     if lo != expected || hi + 0x20000 != code {
         return Err(-5);
     }
