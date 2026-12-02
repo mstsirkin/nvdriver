@@ -19,6 +19,7 @@ const BOOT_VECTOR: u32 = 0x5e00;
 const OS_WORD: u32 = 0x0249_8436;
 const BUILD_MAGIC_OFFSET: u64 = 0x1_0610;
 const NOTE_INIT: u32 = 0x4c47_00d0;
+const BUS_FLUSH: u32 = 0x7_0000;
 
 const GATING_REGISTERS: [u32; 4] = [
     pmu_ls_start::GATING_FIRST[0].0,
@@ -221,11 +222,17 @@ impl ProbeIo<'_, '_> {
     }
 
     fn flush_instance(&mut self) -> Result<(), NvStatus> {
-        // The pages are CPU-written through PRAMIN. A subsequent PCI read
-        // drains those posted writes before the Falcon instance is bound.
+        // Drain CPU writes through PRAMIN before asking the GPU to flush its
+        // bus. Stock _nv052304rm also flushes the GPU bus before binding the
+        // PMU instance, so the Falcon sees the published framebuffer words.
         fence(Ordering::SeqCst);
         self.aperture.read(self.framebuffer.instance + 0x200)
             .map_err(|_| IO_ERROR)?;
+        self.write_register(BUS_FLUSH, 1)?;
+        super::wait_register(self.aperture.guard, BUS_FLUSH, |value| value & 3 == 0)
+            .map_err(|error| {
+                if error == -110 { pmu_ls_start::TIMEOUT } else { IO_ERROR }
+            })?;
         Ok(())
     }
 }
