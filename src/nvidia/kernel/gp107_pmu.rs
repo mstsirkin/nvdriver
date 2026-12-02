@@ -69,11 +69,18 @@ fn verify_clock_state(io: &mut ProbeIo<'_, '_>, state: &[u32; 10]) -> Result<(),
 }
 
 unsafe extern "C" {
+    fn nv_rs_gp107_pmu_voltage_transition_probe() -> bool;
+    fn nv_rs_gp107_pmu_clock_transition_probe() -> bool;
+    fn nv_rs_gp107_pmu_runtime_clock_probe() -> bool;
     fn nv_rs_gp107_pmu_runtime_clock_control() -> bool;
 }
 
-pub(super) fn runtime_boost_enabled() -> bool {
-    unsafe { nv_rs_gp107_pmu_runtime_clock_control() }
+pub(super) fn runtime_clock_probe_enabled() -> bool {
+    unsafe { nv_rs_gp107_pmu_runtime_clock_probe() || nv_rs_gp107_pmu_runtime_clock_control() }
+}
+
+pub(super) fn automatic_runtime_boost() -> bool {
+    unsafe { nv_rs_gp107_pmu_runtime_clock_control() && !nv_rs_gp107_pmu_runtime_clock_probe() }
 }
 
 const GATING_REGISTERS: [u32; 4] = [
@@ -173,6 +180,50 @@ fn inputs(framebuffer: Framebuffer) -> pmu_ls_start::Inputs {
     }
 }
 
+pub(super) fn verify(
+    aperture: &mut Aperture<'_>,
+    framebuffer: Framebuffer,
+    has_complete_wpr: bool,
+    board: Option<&BoardGroups>,
+) -> Result<(), ProbeError> {
+    let mut saved_gating = [0; GATING_REGISTERS.len()];
+    let tables = prepare(aperture, framebuffer, &mut saved_gating)?;
+    let mut io = ProbeIo {
+        aperture, framebuffer, tables: tables.bytes(), saved_gating, clock: LinuxClock, boot_arg: None,
+    };
+    let result = gp107_pmu_init::verify(
+        &mut io, &inputs(framebuffer), || unsafe { nv_rs_os_schedule_tick() },
+        |io, transport| {
+            if let Some(groups) = board {
+                groups.load(io, transport)?;
+            }
+            io.register_acr_region(transport)?;
+            if has_complete_wpr {
+                io.bootstrap_sec2(transport)?;
+            }
+            Ok(())
+        },
+        ProbeIo::stop,
+    );
+    match &result {
+        Ok(receipt) => {
+            note_receipt(&io, receipt);
+            Ok(())
+        }
+        Err(gp107_pmu_init::Error::Init(status)) => {
+            io.note(0x4c47_00d2, status.0);
+            Err(ProbeError::Init(errno(*status)))
+        }
+        Err(gp107_pmu_init::Error::Stop { status, init_error }) => {
+            io.note(0x4c47_00d3, status.0);
+            if let Some(status) = init_error {
+                io.note(0x4c47_00d2, status.0);
+            }
+            Err(ProbeError::Stop(errno(*status)))
+        }
+    }
+}
+
 pub(super) fn read_vin_fuses(guard: &mut LockedGpuRegisters) -> Result<gp107_clock_vin::Fuses, i32> {
     Ok(gp107_clock_vin::Fuses {
         revision: guard.read(0x2164c)?,
@@ -205,6 +256,7 @@ pub(super) struct RuntimeClock<'a> {
 }
 
 struct RuntimeClockData<'a> {
+    on_demand: bool,
     hardware: ClockHardware<'a>,
     boost: gp107_boost::State,
     owners: Slab<BoostOwner, 0, KernelAlloc>,
@@ -355,6 +407,15 @@ impl BoardGroups {
     }
 
     #[inline(never)]
+    fn load(&self, io: &mut ProbeIo<'_, '_>, transport: &mut pmu_fbq::Transport) -> Result<(), NvStatus> {
+        let vin = unsafe { nv_rs_gp107_pmu_clock_transition_probe() };
+        if let Some(tables) = self.load_tables(io, transport, vin)? {
+            self.verify_clock_curve(io, transport, &tables)?;
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
     fn load_tables(
         &self, io: &mut ProbeIo<'_, '_>, transport: &mut pmu_fbq::Transport, vin: bool,
     ) -> Result<Option<ClockTables<'_>>, NvStatus> {
@@ -400,6 +461,28 @@ impl BoardGroups {
     }
 
     #[inline(never)]
+    fn verify_clock_curve(
+        &self, io: &mut ProbeIo<'_, '_>, transport: &mut pmu_fbq::Transport, tables: &ClockTables<'_>,
+    ) -> Result<(), NvStatus> {
+        let mut status = ImageBuffer::allocate(gp107_clock_points::STATUS_BYTES)
+            .map_err(|_| NvStatus::INSUFFICIENT_RESOURCES)?;
+        gp107_clock_points::serialize_status(tables.points, status.bytes_mut())?;
+        Self::set_vfe_active(io, transport, true)?;
+        let evaluated = Self::read_clock_curve(io, transport, status.bytes_mut())
+            .and_then(|()| Self::note_operating_point(io, tables.rom, tables.fll, status.bytes()))
+            .and_then(|point| {
+                let clock_transition = unsafe { nv_rs_gp107_pmu_clock_transition_probe() };
+                if clock_transition || unsafe { nv_rs_gp107_pmu_voltage_transition_probe() } {
+                    self.verify_transition(io, transport, point,
+                        clock_transition.then_some(tables.fll))?;
+                }
+                Ok(())
+            });
+        let disabled = Self::set_vfe_active(io, transport, false);
+        evaluated.and(disabled)
+    }
+
+    #[inline(never)]
     fn note_operating_point(
         io: &ProbeIo<'_, '_>, rom: &[u8], fll: &[u8], status: &[u8],
     ) -> Result<OperatingPoint, NvStatus> {
@@ -410,6 +493,48 @@ impl BoardGroups {
         io.note(0x4c47_01a4, point.rail.target_uv);
         io.note(0x4c47_01a5, point.rail.minimum_uv);
         Ok(point)
+    }
+
+    #[inline(never)]
+    fn verify_transition(
+        &self, io: &mut ProbeIo<'_, '_>, transport: &mut pmu_fbq::Transport,
+        point: OperatingPoint, clock_fll: Option<&[u8]>,
+    ) -> Result<(), NvStatus> {
+        let target = point.rail;
+        let vid = gp107_voltage::ThermalVid::from_groups(self.voltage.bytes())?;
+        let (initial_duty, initial_uv) = Self::read_vid(io, &vid)?;
+        if initial_uv != Self::read_logic_voltage(io, transport)?
+            || initial_uv < target.minimum_uv || initial_uv >= target.target_uv
+        {
+            return Err(INVALID_STATE);
+        }
+        let mut packet = ImageBuffer::allocate(gp107_clock_transition::REQUEST_BYTES)
+            .map_err(|_| NvStatus::INSUFFICIENT_RESOURCES)?;
+        let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
+            packet.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
+        let initial = clock_fll.map(|fll| Self::read_fll_requests(io, fll)).transpose()?;
+        if initial.is_some_and(|clocks| {
+            clocks.gpc_khz >= point.clocks.gpc_khz || clocks.xbar_khz > point.clocks.xbar_khz
+                || clocks.sys_khz > point.clocks.sys_khz
+        }) {
+            return Err(INVALID_STATE);
+        }
+        io.note(0x4c47_01a6, initial_duty);
+        let raised = Self::set_verified_voltage(io, transport, &vid, target, packet)
+            .map(|duty| io.note(0x4c47_01a7, duty));
+        let restore = LogicRail { target_uv: initial_uv, minimum_uv: initial_uv };
+        let moved = match (raised, initial, clock_fll) {
+            (Ok(()), Some(initial), Some(fll)) => {
+                // Keep the higher duty until every original FLL request has
+                // been restored, including after a partially applied request.
+                Self::exercise_fll_requests(io, transport, fll, point,
+                    initial, restore, packet)?
+            }
+            (result, _, _) => result,
+        };
+        let restored = Self::set_verified_voltage(io, transport, &vid, restore, packet)
+            .map(|duty| io.note(0x4c47_01a8, duty));
+        moved.and(restored)
     }
 
     fn load_vin(
@@ -425,6 +550,73 @@ impl BoardGroups {
         let status = transport.execute(io, &mut request)?;
         io.note(0x4c47_01a9, status.0);
         if status == NvStatus::OK { Ok(()) } else { Err(status) }
+    }
+
+    #[inline(never)]
+    fn exercise_fll_requests(
+        io: &mut ProbeIo<'_, '_>, transport: &mut pmu_fbq::Transport,
+        fll: &[u8], point: OperatingPoint, initial: FllClocks, rail: LogicRail,
+        packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES],
+    ) -> Result<Result<(), NvStatus>, NvStatus> {
+        let before = Self::sample_gpc_clock(io, transport);
+        io.note(0x4c47_01b1, before.as_ref().err().map_or(0, |status| status.0));
+        io.note(0x4c47_01af, before.unwrap_or(0));
+        io.note(0x4c47_01aa, 1);
+        let raised = Self::set_fll_requests(io, transport, fll, point, true, packet);
+        if raised.is_ok() {
+            io.note(0x4c47_01ab, point.clocks.gpc_khz);
+            io.note(0x4c47_01ac, point.clocks.xbar_khz);
+            io.note(0x4c47_01ad, point.clocks.sys_khz);
+            let during = Self::sample_gpc_clock(io, transport);
+            io.note(0x4c47_01b2, during.as_ref().err().map_or(0, |status| status.0));
+            io.note(0x4c47_01b0, during.unwrap_or(0));
+        }
+        Self::set_fll_requests(io, transport, fll, OperatingPoint { clocks: initial, rail },
+            false, packet)?;
+        io.note(0x4c47_01ae, 1);
+        Ok(raised)
+    }
+
+    #[inline(never)]
+    fn sample_gpc_clock(
+        io: &mut ProbeIo<'_, '_>, transport: &mut pmu_fbq::Transport,
+    ) -> Result<u32, NvStatus> {
+        let mut packet = ImageBuffer::allocate(0x108).map_err(|_| NvStatus::INSUFFICIENT_RESOURCES)?;
+        let (start, cycles) = Self::gpc_clock_snapshot(io, transport, packet.bytes_mut())?;
+        let started = io.clock.monotonic_ns();
+        while io.clock.monotonic_ns().wrapping_sub(started) < 10_000_000 {
+            unsafe { nv_rs_os_schedule_tick() };
+        }
+        let (end, new_cycles) = Self::gpc_clock_snapshot(io, transport, packet.bytes_mut())?;
+        // _nv020607rm derives kHz from two PMU cycle and timestamp samples.
+        let delta_cycles = new_cycles.checked_sub(cycles).filter(|value| *value != 0)
+            .ok_or(INVALID_STATE)?;
+        let elapsed = end.checked_sub(start).ok_or(INVALID_STATE)?;
+        let khz = delta_cycles.checked_mul(1_000_000).and_then(|value| value.checked_div(elapsed))
+            .ok_or(INVALID_STATE)?;
+        u32::try_from(khz).map_err(|_| INVALID_STATE)
+    }
+
+    #[inline(never)]
+    fn gpc_clock_snapshot(
+        io: &mut ProbeIo<'_, '_>, transport: &mut pmu_fbq::Transport, packet: &mut [u8],
+    ) -> Result<(u64, u64), NvStatus> {
+        let zero = core::hint::black_box(0);
+        for byte in packet.iter_mut() {
+            *byte = core::hint::black_box(zero);
+        }
+        packet[1] = 0x0d;
+        packet[2] = 2;
+        packet[0x11] = 0x10; // GPC2CLK mask, 0x1000.
+        packet[0x14] = 1;
+        packet[0x18] = u8::MAX; // The global GPC clock counter.
+        let status = transport.execute(io, packet)?;
+        if status != NvStatus::OK {
+            return Err(status);
+        }
+        let timestamp = u64::from_le_bytes(packet[0x1c..0x24].try_into().map_err(|_| INVALID_STATE)?);
+        let cycles = u64::from_le_bytes(packet[0x24..0x2c].try_into().map_err(|_| INVALID_STATE)?);
+        Ok((timestamp, cycles))
     }
 
     #[inline(never)]
@@ -688,17 +880,17 @@ impl Session {
 
     #[inline(never)]
     pub(super) fn start_runtime_clock<'a>(
-        &mut self, aperture: &mut Aperture<'_>, board: &'a BoardGroups,
+        &mut self, aperture: &mut Aperture<'_>, board: &'a BoardGroups, automatic: bool,
     ) -> Result<Option<RuntimeClock<'a>>, i32> {
         let mut io = ProbeIo {
             aperture, framebuffer: self.framebuffer, tables: &[],
             saved_gating: self.gating, clock: LinuxClock, boot_arg: None,
         };
-        let baseline = read_clock_state(&mut io).map_err(errno)?;
-        let result = Self::configure_runtime_clock(&mut io, &mut self.transport, board);
-        match result {
-            Ok(clock) => Ok(Some(clock)),
-            Err(error) => {
+        let baseline = automatic.then(|| read_clock_state(&mut io)).transpose().map_err(errno)?;
+        let result = Self::configure_runtime_clock(&mut io, &mut self.transport, board, automatic);
+        match (result, baseline) {
+            (Ok(clock), _) => Ok(Some(clock)),
+            (Err(error), Some(baseline)) => {
                 let cleanup = BoardGroups::set_vfe_active(&mut io, &mut self.transport, false)
                     .and_then(|()| verify_clock_state(&mut io, &baseline));
                 if let Err(status) = cleanup {
@@ -708,19 +900,26 @@ impl Session {
                 io.note(0x4c47_01b5, error as u32);
                 Ok(None)
             }
+            (Err(error), None) => Err(error),
         }
     }
 
     #[inline(never)]
     fn configure_runtime_clock<'a>(
         io: &mut ProbeIo<'_, '_>, transport: &mut pmu_fbq::Transport, board: &'a BoardGroups,
+        automatic: bool,
     ) -> Result<RuntimeClock<'a>, i32> {
         let tables = board.load_tables(io, transport, true)
             .and_then(|tables| tables.ok_or(INVALID_STATE)).map_err(errno)?;
         let mut status = ImageBuffer::allocate(gp107_clock_points::STATUS_BYTES)?;
         gp107_clock_points::serialize_status(tables.points, status.bytes_mut()).map_err(errno)?;
         BoardGroups::set_vfe_active(io, transport, true).map_err(errno)?;
-        Self::apply_runtime_clock(io, transport, board, &tables, status.bytes_mut()).map_err(errno)
+        let result = Self::apply_runtime_clock(io, transport, board, &tables,
+            status.bytes_mut());
+        if result.is_err() && !automatic {
+            BoardGroups::set_vfe_active(io, transport, false).map_err(errno)?;
+        }
+        result.map_err(errno)
     }
 
     #[inline(never)]
@@ -747,8 +946,14 @@ impl Session {
         if vid.expected_duty(initial_uv)? != duty {
             return Err(INVALID_STATE);
         }
+        let on_demand = automatic_runtime_boost();
         let levels = gp107_clock_pstate::ClockPstates::from_rom(tables.rom)?;
-        RuntimeClock::allocate(tables.fll, vid, baseline, point, levels.highest_target())
+        let mut clock = RuntimeClock::allocate(tables.fll, vid, baseline, point, on_demand,
+            levels.highest_target())?;
+        if !on_demand {
+            clock.data().hardware.raise(io, transport)?;
+        }
+        Ok(clock)
     }
 
     #[inline(never)]
@@ -851,7 +1056,7 @@ impl<'a> RuntimeClock<'a> {
     #[inline(never)]
     fn allocate(
         fll: &'a [u8], vid: gp107_voltage::ThermalVid, baseline: OperatingPoint, peak: OperatingPoint,
-        highest_target: u32,
+        on_demand: bool, highest_target: u32,
     ) -> Result<Self, NvStatus> {
         let allocation = |bytes| ImageBuffer::allocate(bytes)
             .map_err(|_| NvStatus::INSUFFICIENT_RESOURCES);
@@ -871,6 +1076,7 @@ impl<'a> RuntimeClock<'a> {
             core::ptr::addr_of_mut!((*hardware).clock_changed).write(false);
             core::ptr::addr_of_mut!((*hardware).raised).write(false);
             core::ptr::addr_of_mut!((*hardware).packet).write(packet);
+            core::ptr::addr_of_mut!((*data).on_demand).write(on_demand);
             core::ptr::addr_of_mut!((*data).boost).write(gp107_boost::State::default());
             core::ptr::addr_of_mut!((*data).owners).write(Slab::new());
         }
@@ -881,6 +1087,9 @@ impl<'a> RuntimeClock<'a> {
         unsafe { &mut *self.storage.ptr.as_ptr().cast::<RuntimeClockData<'a>>() }
     }
 
+    pub(super) fn on_demand(&self) -> bool {
+        unsafe { (*self.storage.ptr.as_ptr().cast::<RuntimeClockData<'a>>()).on_demand }
+    }
 }
 
 impl Drop for RuntimeClock<'_> {

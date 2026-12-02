@@ -905,6 +905,61 @@ void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
     nv_rs_gpu_release_driver(owner->gpu);
 }
 
+// Explicitly enabled only by the GP107 firmware staging test.
+static bool gp107_vram_probe;
+module_param(gp107_vram_probe, bool, 0400);
+bool nv_rs_gp107_vram_probe(void) { return gp107_vram_probe; }
+
+static bool gp107_acr_probe;
+module_param(gp107_acr_probe, bool, 0400);
+MODULE_PARM_DESC(gp107_acr_probe, "Run the signed GP107 ACR load/unload diagnostic cycle");
+bool nv_rs_gp107_acr_probe(void) { return gp107_acr_probe; }
+
+static bool gp107_fecs_probe;
+module_param(gp107_fecs_probe, bool, 0400);
+MODULE_PARM_DESC(gp107_fecs_probe, "Also test GP107 SEC2 graphics bootstrap during the ACR cycle");
+bool nv_rs_gp107_fecs_probe(void) { return gp107_fecs_probe; }
+
+static bool gp107_context_probe;
+module_param(gp107_context_probe, bool, 0400);
+MODULE_PARM_DESC(gp107_context_probe, "Test FECS transfers using an isolated GP107 context");
+bool nv_rs_gp107_context_probe(void) { return gp107_context_probe; }
+
+static bool gp107_pmu_firmware_probe;
+module_param(gp107_pmu_firmware_probe, bool, 0400);
+MODULE_PARM_DESC(gp107_pmu_firmware_probe, "Include the matched GP107 PMU and SEC2 images in ACR");
+bool nv_rs_gp107_pmu_firmware_probe(void) { return gp107_pmu_firmware_probe; }
+
+static bool gp107_pmu_init_probe;
+module_param(gp107_pmu_init_probe, bool, 0400);
+MODULE_PARM_DESC(gp107_pmu_init_probe, "Start the signed GP107 PMU. With gp107_acr_probe, verify INIT and detach. Otherwise keep it active during CUDA runtime.");
+bool nv_rs_gp107_pmu_init_probe(void) { return gp107_pmu_init_probe; }
+
+static bool gp107_pmu_voltage_probe;
+module_param(gp107_pmu_voltage_probe, bool, 0400);
+MODULE_PARM_DESC(gp107_pmu_voltage_probe, "During the GP107 PMU INIT diagnostic, load the board voltage groups and read the logic rail");
+bool nv_rs_gp107_pmu_voltage_probe(void) { return gp107_pmu_voltage_probe; }
+
+static bool gp107_pmu_clock_probe;
+module_param(gp107_pmu_clock_probe, bool, 0400);
+MODULE_PARM_DESC(gp107_pmu_clock_probe, "Also validate GP107 PMU clock board-object uploads");
+bool nv_rs_gp107_pmu_clock_probe(void) { return gp107_pmu_clock_probe; }
+
+static bool gp107_pmu_voltage_transition_probe;
+module_param(gp107_pmu_voltage_transition_probe, bool, 0400);
+MODULE_PARM_DESC(gp107_pmu_voltage_transition_probe, "Verify GP107 PMU voltage actuation and restore the initial PWM duty during the clock diagnostic");
+bool nv_rs_gp107_pmu_voltage_transition_probe(void) { return gp107_pmu_voltage_transition_probe; }
+
+static bool gp107_pmu_clock_transition_probe;
+module_param(gp107_pmu_clock_transition_probe, bool, 0400);
+MODULE_PARM_DESC(gp107_pmu_clock_transition_probe, "Verify and restore the GP107 PMU FLL requests during the clock diagnostic");
+bool nv_rs_gp107_pmu_clock_transition_probe(void) { return gp107_pmu_clock_transition_probe; }
+
+static bool gp107_pmu_runtime_clock_probe;
+module_param(gp107_pmu_runtime_clock_probe, bool, 0400);
+MODULE_PARM_DESC(gp107_pmu_runtime_clock_probe, "Test the GP107 PMU operating point during CUDA runtime and restore it on teardown");
+bool nv_rs_gp107_pmu_runtime_clock_probe(void) { return gp107_pmu_runtime_clock_probe; }
+
 static bool gp107_pmu_runtime_clock_control = true;
 module_param(gp107_pmu_runtime_clock_control, bool, 0400);
 MODULE_PARM_DESC(gp107_pmu_runtime_clock_control, "Enable GP107 PMU clock changes on CUDA boost acquire and release");

@@ -28,6 +28,22 @@ unsafe extern "C" {
     fn nv_rs_rm_api_unlock();
     fn nv_rs_hardware_inventory() -> bool;
     #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_gp107_vram_probe() -> bool;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_gp107_acr_probe() -> bool;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_gp107_fecs_probe() -> bool;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_gp107_context_probe() -> bool;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_gp107_pmu_firmware_probe() -> bool;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_gp107_pmu_init_probe() -> bool;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_gp107_pmu_voltage_probe() -> bool;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_gp107_pmu_clock_probe() -> bool;
+    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_runtime_park(pci: *mut core::ffi::c_void);
     fn nv_rs_bringup_level() -> u32;
     fn nv_rs_bringup_bar1() -> bool;
@@ -1857,19 +1873,53 @@ fn boot_maxwell_pascal_pre_gsp(
         if fb_bytes <= 512 << 20 {
             return Err(-19);
         }
-        let debug = guard.read(0x8_7408)? & 0x0010_0000 != 0;
+        let vram_probe = unsafe { nv_rs_gp107_vram_probe() };
+        let acr_probe = unsafe { nv_rs_gp107_acr_probe() };
+        let pmu_firmware = unsafe { nv_rs_gp107_pmu_firmware_probe() };
+        let pmu_init = unsafe { nv_rs_gp107_pmu_init_probe() };
+        let pmu_voltage = unsafe { nv_rs_gp107_pmu_voltage_probe() };
+        let pmu_clock = unsafe { nv_rs_gp107_pmu_clock_probe() };
+        let board_mode = acr_probe || crate::gp107_firmware::runtime_clock_enabled();
+        if (pmu_voltage && !(board_mode && pmu_init)) || (pmu_clock && !pmu_voltage) {
+            return Err(-22);
+        }
+        let pmu_probe = if pmu_firmware {
+            if !(acr_probe || pmu_init) || vram_probe || unsafe { nv_rs_gp107_fecs_probe() || nv_rs_gp107_context_probe() } {
+                return Err(-22);
+            }
+            Some(crate::gp107_firmware::PmuProbeRegisters {
+                pmu_hwcfg: guard.read(0x10_a108)?,
+                sec2_hwcfg: guard.read(0x8_7108)?,
+                dpu_hwcfg: guard.read(0x62_7108)?,
+            })
+        } else {
+            None
+        };
+        if pmu_init && pmu_probe.is_none() {
+            return Err(-22);
+        }
+        // NVIDIA's Pascal driver selects the signature through the PMU fuse
+        // (_nv016965rm -> _nv052308rm). The legacy loader uses SEC2.
+        let debug_register = if pmu_init { 0x10_ac08 } else { 0x8_7408 };
+        let debug = guard.read(debug_register)? & 0x0010_0000 != 0;
         drop(guard);
         let shadow = fb_bytes.checked_sub(0x0800_0000).ok_or(-19)?;
-        let automatic = match crate::gp107_firmware::prepare_runtime_boost(lease, shadow) {
-            Ok(automatic) => automatic,
-            Err(error) => {
-                unsafe { nv_rs_bringup_note(pci, 0x4c47_01b5, error as u32) };
-                None
+        let automatic = if !(vram_probe || acr_probe || pmu_firmware || pmu_init || pmu_voltage || pmu_clock)
+            && !unsafe { nv_rs_gp107_fecs_probe() || nv_rs_gp107_context_probe() }
+        {
+            match crate::gp107_firmware::prepare_runtime_boost(lease, shadow) {
+                Ok(automatic) => automatic,
+                Err(error) => {
+                    unsafe { nv_rs_bringup_note(pci, 0x4c47_01b5, error as u32) };
+                    None
+                }
             }
+        } else {
+            None
         };
         let (firmware, automatic_board) = match automatic {
             Some((firmware, board)) => (firmware, Some(board)),
-            None => (unsafe { crate::gp107_firmware::prepare(pci, shadow, debug, None, false)? }, None),
+            None => (unsafe { crate::gp107_firmware::prepare(pci, shadow, debug, pmu_probe, pmu_init)? }, None),
         };
         let (wpr_bytes, load_bytes, unload_bytes) = firmware.sizes()?;
         unsafe {
@@ -1877,8 +1927,37 @@ fn boot_maxwell_pascal_pre_gsp(
             nv_rs_bringup_note(pci, 0x4c47_0011, load_bytes);
             nv_rs_bringup_note(pci, 0x4c47_0012, unload_bytes);
         }
+        if vram_probe {
+            let mut guard = unsafe { lease.lock_register_io()? };
+            let staged = firmware.verify_staging(&mut guard, shadow, fb_bytes)?;
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_0013, staged) };
+        }
+        if acr_probe {
+            let probe_context = unsafe { nv_rs_gp107_context_probe() };
+            let graphics = if unsafe { nv_rs_gp107_fecs_probe() } {
+                Some(unsafe { crate::gp107_gr::NonContextInit::request(pci, probe_context)? })
+            } else {
+                None
+            };
+            firmware.verify_acr_cycle(
+                lease,
+                shadow,
+                fb_bytes,
+                graphics.as_ref(),
+                probe_context,
+                pmu_init,
+                pmu_voltage,
+                pmu_clock,
+            )?;
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_0035, 1) };
+            return Err(-95);
+        }
+        if vram_probe {
+            return Err(-95);
+        }
         let graphics = unsafe { crate::gp107_gr::NonContextInit::request(pci, true)? };
-        firmware.run_runtime(lease, shadow, fb_bytes, &graphics, automatic_board.as_ref(), |resources, clock| {
+        firmware.run_runtime(lease, shadow, fb_bytes, &graphics, pmu_init || automatic_board.is_some(),
+            pmu_voltage && pmu_clock, automatic_board.as_ref(), |resources, clock| {
             unsafe {
                 let _api = ApiGuard::acquire();
                 crate::rmapi_node::activate_legacy_runtime(
