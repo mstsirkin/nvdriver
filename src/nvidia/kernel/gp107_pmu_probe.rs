@@ -5,7 +5,10 @@
 
 use core::sync::atomic::{fence, Ordering};
 use nv_rs_abi::NvStatus;
-use nv_rs_core::gpu::{gp107_pmu_init, gr_level, pmu_bar2, pmu_fbq, pmu_irq_service, pmu_level, pmu_ls_start};
+use nv_rs_core::gpu::{
+    gp107_pmu_init, gr_level, pmu_bar2, pmu_events, pmu_fbq, pmu_irq_service,
+    pmu_level, pmu_ls_start, pmu_unload,
+};
 use nv_rs_core::gpu::gp107_pmu_init::Framebuffer;
 
 use super::{instance_image, reset_falcon, write_image, Aperture, ImageBuffer, PAGE, PMU,
@@ -211,7 +214,7 @@ impl ProbeIo<'_, '_> {
         captured.and(self.write_register(TRACE_INDEX, selector & 0xff))
     }
 
-    fn stop(&mut self) -> Result<(), NvStatus> {
+    fn stop(&mut self, transport: &mut pmu_fbq::Transport) -> Result<(), NvStatus> {
         // Keep the sampled status diagnostic even if INIT failed. None of the
         // sampled words can by itself count as the firmware INIT receipt.
         for (stage, offset) in [
@@ -230,6 +233,52 @@ impl ProbeIo<'_, '_> {
             self.note(0x4c47_0181, status.0);
         }
 
+        if transport.is_ready() {
+            self.detach(transport)?;
+        } else {
+            self.stop_partial_start()?;
+        }
+        for (register, value) in GATING_REGISTERS.into_iter().zip(self.saved_gating) {
+            self.write_register(register, value)?;
+            if self.register(register)? != value {
+                return Err(IO_ERROR);
+            }
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn detach(&mut self, transport: &mut pmu_fbq::Transport) -> Result<(), NvStatus> {
+        // The diagnostic is the sole owner of the framebuffer range. Leave
+        // the firmware transport available until it acknowledges detach.
+        self.flush_instance()?;
+        transport.interrupt_entry = Some(pmu_irq_service::Gate::running(
+            pmu_irq_service::STATE_INIT_DONE,
+        ));
+        if !pmu_unload::detach(self, transport)? {
+            return Err(INVALID_STATE);
+        }
+        self.note(0x4c47_0182, 1);
+        self.write_register(pmu_ls_start::IRQMCLR, pmu_unload::MESSAGE_INTERRUPT)?;
+        if self.register(pmu_irq_service::IRQMASK)? & pmu_unload::MESSAGE_INTERRUPT != 0
+            || self.register(pmu_ls_start::IDLESTATE)? & 0xffff != 0
+        {
+            return Err(INVALID_STATE);
+        }
+        let status = pmu_ls_start::unbind(self, &pmu_ls_start::UnbindInputs {
+            gpu_917: false, gpu_918: 0, gpu_926: false, falcon_3af: false, mode: 1,
+        })?;
+        if status != NvStatus::OK {
+            return Err(status);
+        }
+        if self.register(pmu_ls_start::REG_10A050)? != 0 {
+            return Err(INVALID_STATE);
+        }
+        self.note(0x4c47_0183, 1);
+        Ok(())
+    }
+
+    fn stop_partial_start(&mut self) -> Result<(), NvStatus> {
         // The diagnostic owns the Falcon. Mask host delivery and reset while
         // every address the Falcon could reach remains reserved.
         let masked = self.write_register(pmu_ls_start::IRQMCLR, pmu_ls_start::IRQMCLR_ALL);
@@ -242,12 +291,6 @@ impl ProbeIo<'_, '_> {
             || self.register(pmu_ls_start::IDLESTATE)? & 0xffff != 0
         {
             return Err(INVALID_STATE);
-        }
-        for (register, value) in GATING_REGISTERS.into_iter().zip(self.saved_gating) {
-            self.write_register(register, value)?;
-            if self.register(register)? != value {
-                return Err(IO_ERROR);
-            }
         }
         Ok(())
     }
@@ -458,12 +501,41 @@ impl pmu_fbq::Io for ProbeIo<'_, '_> {
             .map_err(|_| IO_ERROR)
     }
 
-    fn surface_write(&mut self, _offset: u32, _bytes: &[u8]) -> Result<(), NvStatus> {
-        Err(NvStatus::NOT_SUPPORTED)
+    fn surface_write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), NvStatus> {
+        if offset % 4 != 0 || bytes.len() % 4 != 0
+            || u64::from(offset) + bytes.len() as u64 > u64::from(gp107_pmu_init::SURFACE_BYTES)
+        {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        write_image(self.aperture, self.framebuffer.surface + u64::from(offset), bytes)
+            .map_err(|_| IO_ERROR)
+    }
+
+    fn surface_write_command(
+        &mut self,
+        offset: u32,
+        header: &[u8; pmu_fbq::REQUEST_OFFSET as usize],
+        request: &[u8],
+    ) -> Result<(), NvStatus> {
+        let length = header.len() + request.len();
+        if length > pmu_fbq::COMMAND_ELEMENT as usize
+            || request.len() % 4 != 0
+            || u64::from(offset) + u64::from(pmu_fbq::COMMAND_ELEMENT)
+                > u64::from(gp107_pmu_init::SURFACE_BYTES)
+        {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        self.surface_write(offset, header)?;
+        self.surface_write(offset + header.len() as u32, request)?;
+        for remaining in (length as u32..pmu_fbq::COMMAND_ELEMENT).step_by(4) {
+            let address = self.framebuffer.surface + u64::from(offset + remaining);
+            self.aperture.write(address, 0).map_err(|_| IO_ERROR)?;
+        }
+        Ok(())
     }
 
     fn bus_flush(&mut self) -> Result<(), NvStatus> {
-        Err(NvStatus::NOT_SUPPORTED)
+        self.flush_instance()
     }
 
     fn timeout_start(&mut self) -> Result<Self::Timeout, NvStatus> {
@@ -494,6 +566,21 @@ impl pmu_fbq::Io for ProbeIo<'_, '_> {
 
     fn falcon_lookup(&mut self, _falcon: u32) -> Result<Option<bool>, NvStatus> {
         Err(NvStatus::NOT_SUPPORTED)
+    }
+
+    fn event_time(&mut self) -> Result<u32, NvStatus> {
+        Ok(self.clock.monotonic_ns() as u32)
+    }
+
+    fn event(
+        &mut self,
+        _handler: Option<&'static pmu_events::Handler>,
+        message: &[u8; pmu_fbq::MESSAGE_ELEMENT as usize],
+    ) -> Result<NvStatus, NvStatus> {
+        // The transport handles the detach completion. The probe owns no
+        // other PMU clients and records their events without acting on them.
+        self.note(0x4c47_0184, u32::from(message[5]) << 8 | u32::from(message[6]));
+        Ok(NvStatus::OK)
     }
 
     fn state_dump(&mut self, _kind: u32) -> Result<(), NvStatus> {

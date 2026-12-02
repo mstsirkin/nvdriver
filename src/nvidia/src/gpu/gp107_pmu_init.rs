@@ -78,7 +78,7 @@ pub fn verify<S: pmu_ls_start::Io + pmu_fbq::Io>(
     io: &mut S,
     inputs: &pmu_ls_start::Inputs,
     mut poll_delay: impl FnMut(),
-    stop: impl FnOnce(&mut S) -> Result<(), NvStatus>,
+    stop: impl FnOnce(&mut S, &mut pmu_fbq::Transport) -> Result<(), NvStatus>,
 ) -> Result<Receipt, Error> {
     if inputs.surface_bytes != SURFACE_BYTES || inputs.instance_address & (PAGE - 1) != 0 {
         return Err(Error::Init(NvStatus::INVALID_ARGUMENT));
@@ -100,8 +100,9 @@ pub fn verify<S: pmu_ls_start::Io + pmu_fbq::Io>(
             build: transport.build,
         })
     })();
+    let stopped = stop(io, &mut transport);
     transport.shut_down();
-    stop(io).map_err(|status| Error::Stop {
+    stopped.map_err(|status| Error::Stop {
         status,
         init_error: result.as_ref().err().copied(),
     })?;
