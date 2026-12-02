@@ -1708,9 +1708,15 @@ impl ActiveAcrCycle<'_> {
     fn verify_pmu(&mut self, mut aperture: Aperture<'_>, start: u64, end: u64) -> Result<(), i32> {
         let pci = aperture.guard.pci_token();
         unsafe { nv_rs_bringup_note(pci, 0x4c47_00cb, 1) };
-        let result = Framebuffer::place(start, end)
-            .map_err(|_| pmu_probe::ProbeError::Init(-28))
-            .and_then(|framebuffer| pmu_probe::verify(&mut aperture, framebuffer));
+        let result = (|| {
+            let framebuffer = Framebuffer::place(start, end)
+                .map_err(|_| pmu_probe::ProbeError::Init(-28))?;
+            // Stock GP107 starts the PMU with the same MC engine enables as
+            // graphics startup. A cold device only has a subset enabled.
+            self.state.enable_controller_engines(aperture.guard)
+                .map_err(pmu_probe::ProbeError::Init)?;
+            pmu_probe::verify(&mut aperture, framebuffer)
+        })();
         match result {
             Ok(()) => {
                 let restored = self.restore(&mut aperture);
@@ -1760,6 +1766,16 @@ struct AcrState {
     channel: Option<ScratchChannel>,
     context_bytes: usize,
     floorsweeping: Option<nv_rs_core::rmapi::gpu::GrFloorsweeping>,
+}
+
+impl AcrState {
+    fn enable_controller_engines(&mut self, guard: &mut LockedGpuRegisters) -> Result<(), i32> {
+        self.enabled_controller_engines = true;
+        guard.write(PMC_ENABLE, u32::MAX)?;
+        let enabled = guard.read(PMC_ENABLE)?;
+        unsafe { nv_rs_bringup_note(guard.pci_token(), 0x4c47_0152, enabled) };
+        Ok(())
+    }
 }
 
 /// GPU allocations borrowed from the active firmware transaction. The RM
@@ -1863,10 +1879,7 @@ fn start_acr_transaction(
         if let Some(prepared) = channel {
             // Stock GP107 _nv043609rm enables the MC engines after the
             // FIFO/GR reset, before publishing graphics runlists.
-            state.enabled_controller_engines = true;
-            aperture.guard.write(PMC_ENABLE, u32::MAX)?;
-            let enabled = aperture.guard.read(PMC_ENABLE)?;
-            unsafe { nv_rs_bringup_note(pci, 0x4c47_0152, enabled) };
+            state.enable_controller_engines(aperture.guard)?;
             prepared.stage(aperture)?;
             state.channel = Some(prepared);
             let prepared = state.channel.as_ref().ok_or(-5)?;
@@ -1966,7 +1979,7 @@ fn restore_acr_transaction(
         }
         Ok(())
     })();
-    let graphics_clocks = if state.enabled_controller_engines {
+    let controller_clocks = if state.enabled_controller_engines {
         aperture.guard.write(PMC_ENABLE, sec2_pmc).and_then(|()| {
             let restored = aperture.guard.read(PMC_ENABLE)?;
             unsafe { nv_rs_bringup_note(pci, 0x4c47_0153, restored) };
@@ -1977,5 +1990,5 @@ fn restore_acr_transaction(
     } else {
         Ok(())
     };
-    restored.and(graphics_clocks)
+    restored.and(controller_clocks)
 }
