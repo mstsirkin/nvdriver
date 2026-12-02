@@ -12,7 +12,7 @@ struct nv_rs_gpu_key { u32 index,reserved; u64 generation; };
  * base remains owned until retire has unpublished it before final release. */
 int nv_rs_gpu_registry_publish(void *storage,struct nv_rs_pci *,struct nv_rs_gpu_key *);
 int nv_rs_gpu_registry_retire(void *storage,const struct nv_rs_gpu_key *);
-int nv_rs_gpu_first_open(const struct nv_rs_gpu_key *);
+int nv_rs_gpu_first_open(const struct nv_rs_gpu_key *, bool runtime_worker);
 bool nv_rs_hardware_inventory(void);
 u32 nv_rs_bringup_level(void);
 bool nv_rs_bringup_bar1(void);

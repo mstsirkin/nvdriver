@@ -205,6 +205,8 @@ mod kernel_alloc {
     }
 }
 
+pub(crate) use kernel_alloc::KernelAlloc;
+
 static EMPTY: Node = Node::new();
 #[cfg(not(nv_rs_edu_guest))]
 static mut LIVE_ENGINES: LiveEnginePool = LiveEnginePool::new();
@@ -349,6 +351,24 @@ pub(crate) fn bar1_identity_base(gpu_id: u32) -> u64 {
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn bar1_video_offset(gpu_id: u32, offset: u64) -> Option<u64> {
+    use nv_rs_core::rmapi::channel::Engine;
+    let pool = unsafe { &*ptr::addr_of!(LIVE_ENGINES) };
+    // GP107 begins with a BAR1 mapping for the preallocated USERD only.
+    // A framebuffer allocation must be mapped before CPU access is granted.
+    if pool.is_gp107(gpu_id) {
+        return None;
+    }
+    Some(offset.wrapping_add(bar1_identity_base(gpu_id)))
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn gp107_userd_bar1(gpu_id: u32, chid: u32) -> Option<u64> {
+    let pool = unsafe { &*ptr::addr_of!(LIVE_ENGINES) };
+    pool.by_gpu(gpu_id)?.gp107_userd_bar1(chid)
+}
+
 /// Returns the PCIe bus physical base of `gpu_id`'s BAR1 identity window
 /// (`bar1_phys + bar1_identity_base`) for direct hardware PCIe BAR1 P2P mappings.
 #[cfg(not(nv_rs_edu_guest))]
@@ -475,7 +495,7 @@ pub(crate) unsafe fn teardown_p2p_mailbox_pair(gpu_a: u32, gpu_b: u32) {
 #[cfg(nv_rs_edu_guest)]
 pub(crate) unsafe fn teardown_p2p_mailbox_pair(_gpu_a: u32, _gpu_b: u32) {}
 
-/// Cross-node lookup of a GPU by its 16-byte UUID, returning `(minor, gpu_id)`.
+/// Cross-node lookup of a GPU by its UUID, returning its device minor and GPU ID.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn lookup_gpu_by_uuid(uuid: &[u8; 16]) -> Option<(u8, u32)> {
     unsafe {
@@ -488,6 +508,24 @@ pub(crate) unsafe fn lookup_gpu_by_uuid(uuid: &[u8; 16]) -> Option<(u8, u32)> {
             .find_by_uuid(uuid)
             .map(|(minor, gpu_id)| (minor as u8, gpu_id))
     }
+}
+
+/// Cross-node lookup of the UVM properties of a GPU identified by its UUID.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_gpu_properties(
+    uuid: &[u8; 16],
+) -> Option<nv_rs_core::uvm::va_space::GpuProperties> {
+    use nv_rs_core::rmapi::channel::Engine;
+    use nv_rs_core::uvm::va_space::GpuProperties;
+
+    let (minor, gpu_id) = unsafe { lookup_gpu_by_uuid(uuid) }?;
+    let engines = unsafe { &*ptr::addr_of!(LIVE_ENGINES) };
+    let gp107 = engines.by_gpu(gpu_id).is_some_and(|engine| engine.is_gp107(gpu_id));
+    Some(if gp107 {
+        GpuProperties::pascal(minor, *uuid)
+    } else {
+        GpuProperties::volta(minor, *uuid)
+    })
 }
 
 /// Cross-node lookup of `gpu_id` by device-node `minor` number.
@@ -695,7 +733,7 @@ pub(crate) unsafe fn set_vaspace_page_directory_full(
     nv_rs_core::rmapi::status::OK
 }
 
-/// Cross-node lookup of a `0xc36f` channel object for `/dev/nvidia-rs-uvm`.
+/// Cross-node lookup of a FIFO channel for `/dev/nvidia-rs-uvm`.
 /// Returns `Ok((runlist_id, group_id, chid, inst_addr, gr_ctx_vram, gr_ctx_size))` or an
 /// RM error status (e.g. `INVALID_CHANNEL`, `NV_ERR_TIMEOUT` on pending CE retirement).
 #[cfg(not(nv_rs_edu_guest))]
@@ -712,16 +750,23 @@ pub(crate) unsafe fn lookup_channel(
         let Some(info) = node.classes.channels.channel_info(client, handle) else {
             return Err(nv_rs_core::rmapi::status::INVALID_CHANNEL);
         };
-        let (ctx_vram, ctx_size) = if info.runlist == 0 {
-            match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(info.gpu) {
-                Some(eng) => {
-                    eng.gr_context_buffer_for_group(info.group_id, &node.classes.channels)?
+        use nv_rs_core::rmapi::channel::Engine;
+        let (ctx_vram, ctx_size) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
+            .by_gpu_mut(info.gpu)
+            .map_or(Ok((0, 0)), |eng| {
+                let gp107 = eng.is_gp107(info.gpu);
+                let needs_context = if gp107 { info.has_graphics_object } else { info.runlist == 0 };
+                if !needs_context {
+                    return Ok((0, 0));
                 }
-                None => (0, 0),
-            }
-        } else {
-            (0, 0)
-        };
+                let context = eng.gr_context_buffer_for_group(
+                    info.group_id, info.compute_preemption, &node.classes.channels,
+                )?;
+                if gp107 && context == (0, 0) {
+                    return Err(nv_rs_core::rmapi::status::NO_MEMORY);
+                }
+                Ok(context)
+            })?;
         Ok((
             info.runlist,
             info.group_id,
@@ -834,7 +879,12 @@ pub(crate) unsafe fn stop_channel_context(client: u32, handle: u32) {
             if let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(info.gpu) {
                 if eng.active {
                     use nv_rs_core::rmapi::channel::Engine;
-                    let _ = eng.evict_ctx(info.gpu, info.group_id, info.id, info.instance);
+                    if eng.is_gp107(info.gpu) && !info.has_graphics_object {
+                        let _ = eng.disable(info.gpu, info.id);
+                        eng.bus_flush(info.gpu);
+                    } else {
+                        let _ = eng.evict_ctx(info.gpu, info.group_id, info.id, info.instance);
+                    }
                 }
             }
         }
@@ -1096,29 +1146,47 @@ pub(crate) unsafe fn activate_legacy_runtime(
     pci: *mut core::ffi::c_void,
     profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
     main_ctx_size: u64,
-    vram_bytes: u64,
-) {
+    fb_size: u64,
+    gp107: Option<&crate::gp107_firmware::Gp107RuntimeResources>,
+) -> Result<(), i32> {
     unsafe {
         unsafe extern "C" {
+            fn nv_rs_pci_link_capabilities(
+                pci: *mut core::ffi::c_void,
+                endpoint: *mut u32,
+                upstream: *mut u32,
+            );
             fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
             fn nv_rs_pci_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
         }
         let node_ptr = RMAPI_NODE_PTR;
         if node_ptr.is_null() {
-            return;
+            return Err(-19);
         }
         let node = &mut *node_ptr;
         let gpu_id = nv_rs_pci_gpu_id(pci);
         if gpu_id == u32::MAX {
-            return;
+            return Err(-19);
         }
-        let total_vram = if vram_bytes >= 256 * 1024 * 1024 {
-            vram_bytes
+        let try_read = |offset| {
+            let mut word = 0;
+            (nv_rs_pci_read32(pci, offset, &mut word) == 0).then_some(word)
+        };
+        let uuid = nv_rs_core::rmapi::gpu::try_compute_gpu_uuid_from_fuses(try_read);
+        if gp107.is_some() && uuid.is_none() {
+            return Err(-19);
+        }
+        let total_vram = if fb_size >= 256 * 1024 * 1024 {
+            fb_size
         } else {
             16 * 1024 * 1024 * 1024
         };
         let reserved = (total_vram / 8).min(512 * 1024 * 1024);
         let user_top = total_vram.saturating_sub(reserved);
+        let engine = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+        if !engine.activate_legacy(gpu_id, pci, profile, main_ctx_size, total_vram, gp107) {
+            return Err(-28);
+        }
         let mut legacy_uuid = [0u8; 16];
         let mut legacy_pci_dev_id = 0u32;
         if let Some(facts) = node.gpus.facts_mut(gpu_id) {
@@ -1127,21 +1195,23 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 let _ = nv_rs_pci_read32(pci, off, &mut v);
                 v
             };
-            let try_rd = |off: u64| -> Option<u32> {
-                let mut v = 0u32;
-                if nv_rs_pci_read32(pci, off, &mut v) != 0 {
-                    return None;
-                }
-                Some(v)
-            };
             facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion {
                 base: 0,
                 last: user_top.saturating_sub(1),
             });
-            facts.uuid = nv_rs_core::rmapi::gpu::try_compute_gpu_uuid_from_fuses(try_rd)
-                .unwrap_or([core::hint::black_box(0u8); 16]);
-            if let Some((bver, oem)) = nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(&rd) {
-                facts.bios_version = bver;
+            facts.uuid = uuid.unwrap_or([core::hint::black_box(0u8); 16]);
+            facts.gp107_framebuffer_bytes = gp107.map(|_| fb_size);
+            if let Some(resources) = gp107 {
+                facts.gr_fs = Some(resources.floorsweeping);
+                let (mut endpoint, mut upstream) = (0, 0);
+                nv_rs_pci_link_capabilities(pci, &mut endpoint, &mut upstream);
+                facts.gp107_pcie_link_caps = Some([endpoint, upstream]);
+                // _nv057845rm indexes the initialized feature byte table.
+                facts.props.byte_table[0x25] = 1;
+            } else if let Some((version, oem)) =
+                nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(&rd)
+            {
+                facts.bios_version = version;
                 facts.bios_oem_version = oem;
             }
             if profile.id.is_pascal() {
@@ -1153,24 +1223,13 @@ pub(crate) unsafe fn activate_legacy_runtime(
             legacy_uuid = facts.uuid;
             legacy_pci_dev_id = facts.pci_device_id;
         }
-        (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).activate_legacy(
-            gpu_id,
-            pci,
-            profile,
-            main_ctx_size,
-            total_vram,
-        );
-        crate::uvm_interface_ffi::register_live_gv100(
-            gpu_id,
-            legacy_uuid,
-            legacy_pci_dev_id,
-            total_vram,
-            0,
-            0,
-            0,
-            0,
-        );
+        if gp107.is_none() {
+            crate::uvm_interface_ffi::register_live_gv100(
+                gpu_id, legacy_uuid, legacy_pci_dev_id, total_vram, 0, 0, 0, 0,
+            );
+        }
         crate::modeset_ffi::register_live_gpu(gpu_id);
+        Ok(())
     }
 }
 
@@ -1192,6 +1251,12 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) {
                 let node = &mut *node_ptr;
                 if let Some(facts) = node.gpus.facts_mut(gpu_id) {
                     facts.video = None;
+                    if facts.gp107_framebuffer_bytes.is_some() {
+                        facts.gr_fs = None;
+                        facts.gp107_pcie_link_caps = None;
+                        facts.props.byte_table[0x25] = 0;
+                    }
+                    facts.gp107_framebuffer_bytes = None;
                 }
             }
         }

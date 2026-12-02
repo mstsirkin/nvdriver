@@ -668,8 +668,9 @@ impl Backend for KernelUvmBackend {
         uuid: &[u8; 16],
         _rm: &RmUserObject,
     ) -> Result<Result<GpuProperties, NvStatus>, Unavailable> {
-        let minor = unsafe { rmapi_node::lookup_gpu_by_uuid(uuid) }.map_or(0, |(m, _)| m);
-        Ok(Ok(GpuProperties::volta(minor, *uuid)))
+        let properties = unsafe { rmapi_node::uvm_gpu_properties(uuid) }
+            .unwrap_or_else(|| GpuProperties::volta(0, *uuid));
+        Ok(Ok(properties))
     }
 
     fn release_gpu(&mut self, _gpu: u8) -> Result<(), Unavailable> {
