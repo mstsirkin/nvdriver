@@ -13,6 +13,7 @@ use nv_rs_core::gpu::{
     pmu_level, pmu_ls_start, pmu_unload, pmu_volt,
 };
 use nv_rs_core::gpu::gp107_pmu_init::Framebuffer;
+use nv_rs_core::gpu::gp107_clock_transition::{LogicRail, OperatingPoint, VoltageAction};
 
 use super::{instance_image, reset_falcon, write_image, Aperture, ImageBuffer, PAGE, PMU, SEC2,
     nv_rs_bringup_note, nv_rs_os_schedule_tick};
@@ -29,6 +30,10 @@ const BUS_FLUSH: u32 = 0x7_0000;
 const TRACE_INDEX: u32 = PMU + 0x148;
 const TRACE_PC: u32 = PMU + 0x14c;
 const CPU_HALTED: u32 = 0x10;
+
+extern "C" {
+    fn nv_rs_gp107_pmu_voltage_transition_probe() -> bool;
+}
 
 const GATING_REGISTERS: [u32; 4] = [
     pmu_ls_start::GATING_FIRST[0].0,
@@ -345,13 +350,13 @@ impl BoardGroups {
                 _ => {}
             }
         }
-        Self::verify_clock_curve(io, transport, vf_points.ok_or(INVALID_STATE)?,
+        self.verify_clock_curve(io, transport, vf_points.ok_or(INVALID_STATE)?,
             fll.ok_or(INVALID_STATE)?, clock.rom.bytes())
     }
 
     #[inline(never)]
     fn verify_clock_curve(
-        io: &mut ProbeIo<'_, '_>, transport: &mut pmu_fbq::Transport, points: &[u8],
+        &self, io: &mut ProbeIo<'_, '_>, transport: &mut pmu_fbq::Transport, points: &[u8],
         fll: &[u8], rom: &[u8],
     ) -> Result<(), NvStatus> {
         let mut status = ImageBuffer::allocate(gp107_clock_points::STATUS_BYTES)
@@ -359,7 +364,13 @@ impl BoardGroups {
         gp107_clock_points::serialize_status(points, status.bytes_mut())?;
         Self::set_vfe_active(io, transport, true)?;
         let evaluated = Self::read_clock_curve(io, transport, status.bytes_mut())
-            .and_then(|()| Self::note_operating_point(io, rom, fll, status.bytes()));
+            .and_then(|()| Self::note_operating_point(io, rom, fll, status.bytes()))
+            .and_then(|point| {
+                if unsafe { nv_rs_gp107_pmu_voltage_transition_probe() } {
+                    self.verify_voltage_transition(io, transport, point.rail)?;
+                }
+                Ok(())
+            });
         let disabled = Self::set_vfe_active(io, transport, false);
         evaluated.and(disabled)
     }
@@ -367,14 +378,106 @@ impl BoardGroups {
     #[inline(never)]
     fn note_operating_point(
         io: &ProbeIo<'_, '_>, rom: &[u8], fll: &[u8], status: &[u8],
-    ) -> Result<(), NvStatus> {
+    ) -> Result<OperatingPoint, NvStatus> {
         let point = gp107_clock_transition::boost_operating_point(rom, fll, status)?;
         io.note(0x4c47_01a1, point.clocks.gpc_khz);
         io.note(0x4c47_01a2, point.clocks.xbar_khz);
         io.note(0x4c47_01a3, point.clocks.sys_khz);
         io.note(0x4c47_01a4, point.rail.target_uv);
         io.note(0x4c47_01a5, point.rail.minimum_uv);
+        Ok(point)
+    }
+
+    #[inline(never)]
+    fn verify_voltage_transition(
+        &self, io: &mut ProbeIo<'_, '_>, transport: &mut pmu_fbq::Transport, target: LogicRail,
+    ) -> Result<(), NvStatus> {
+        let vid = gp107_voltage::ThermalVid::from_groups(self.voltage.bytes())?;
+        let (initial_duty, initial_uv) = Self::read_vid(io, &vid)?;
+        if initial_uv != Self::read_logic_voltage(io, transport)?
+            || initial_uv < target.minimum_uv || initial_uv >= target.target_uv
+        {
+            return Err(INVALID_STATE);
+        }
+        let target_duty = vid.expected_duty(target.target_uv)?;
+        let mut packet = ImageBuffer::allocate(gp107_clock_transition::REQUEST_BYTES)
+            .map_err(|_| NvStatus::INSUFFICIENT_RESOURCES)?;
+        let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
+            packet.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
+        io.note(0x4c47_01a6, initial_duty);
+        let raised = Self::set_logic_voltage(io, transport, target, packet)
+            .and_then(|()| Self::wait_for_vid(io, &vid, target_duty, target.target_uv))
+            .and_then(|()| {
+                let acknowledged = Self::read_logic_voltage(io, transport)?;
+                if acknowledged != target.target_uv {
+                    return Err(INVALID_STATE);
+                }
+                io.note(0x4c47_01a7, target_duty);
+                Ok(())
+            });
+        let restore = LogicRail { target_uv: initial_uv, minimum_uv: initial_uv };
+        let restored = Self::set_logic_voltage(io, transport, restore, packet)
+            .and_then(|()| Self::wait_for_vid(io, &vid, initial_duty, initial_uv))
+            .and_then(|()| {
+                if Self::read_logic_voltage(io, transport)? == initial_uv {
+                    Ok(())
+                } else {
+                    Err(INVALID_STATE)
+                }
+            });
+        if restored.is_ok() {
+            io.note(0x4c47_01a8, initial_duty);
+        }
+        raised.and(restored)
+    }
+
+    #[inline(never)]
+    fn set_logic_voltage(
+        io: &mut ProbeIo<'_, '_>, transport: &mut pmu_fbq::Transport, rail: LogicRail,
+        packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES],
+    ) -> Result<(), NvStatus> {
+        for action in [VoltageAction::Validate, VoltageAction::Set] {
+            rail.voltage_request(action, packet)?;
+            let status = transport.execute(io, packet)?;
+            if status != NvStatus::OK {
+                return Err(status);
+            }
+        }
         Ok(())
+    }
+
+    fn read_logic_voltage(
+        io: &mut ProbeIo<'_, '_>, transport: &mut pmu_fbq::Transport,
+    ) -> Result<u32, NvStatus> {
+        let mut request = pmu_volt::build_volt_rail_get_voltage_rpc(0);
+        let status = transport.execute(io, &mut request)?;
+        if status != NvStatus::OK {
+            return Err(status);
+        }
+        Ok(pmu_volt::parse_volt_rail_get_voltage_reply(&request))
+    }
+
+    fn read_vid(
+        io: &mut ProbeIo<'_, '_>, vid: &gp107_voltage::ThermalVid,
+    ) -> Result<(u32, u32), NvStatus> {
+        let period = io.register(gp107_voltage::VID_PERIOD_REGISTER)?;
+        let duty = io.register(gp107_voltage::VID_DUTY_REGISTER)?;
+        vid.readback(period, duty)
+    }
+
+    fn wait_for_vid(
+        io: &mut ProbeIo<'_, '_>, vid: &gp107_voltage::ThermalVid, duty: u32, uv: u32,
+    ) -> Result<(), NvStatus> {
+        let start = io.clock.monotonic_ns();
+        loop {
+            if Self::read_vid(io, vid) == Ok((duty, uv)) {
+                return Ok(());
+            }
+            if io.clock.monotonic_ns().wrapping_sub(start) >= DEADLINE_NS {
+                return Err(pmu_ls_start::TIMEOUT);
+            }
+            unsafe { nv_rs_os_schedule_tick() };
+        }
     }
 
     fn set_vfe_active(
@@ -458,13 +561,9 @@ impl BoardGroups {
         if status != NvStatus::OK {
             return Err(status);
         }
-        let mut read = pmu_volt::build_volt_rail_get_voltage_rpc(0);
-        let status = transport.execute(io, &mut read)?;
-        io.note(0x4c47_018f, status.0);
-        if status != NvStatus::OK {
-            return Err(status);
-        }
-        let uv = pmu_volt::parse_volt_rail_get_voltage_reply(&read);
+        let read = Self::read_logic_voltage(io, transport);
+        io.note(0x4c47_018f, read.as_ref().err().map_or(0, |status| status.0));
+        let uv = read?;
         io.note(0x4c47_0190, uv);
         if uv == 0 { Err(INVALID_STATE) } else { Ok(()) }
     }
