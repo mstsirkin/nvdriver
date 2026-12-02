@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Extract the packed GV100 firmware payloads from the user's 580.178.04 driver.
+"""Extract packed firmware payloads from the user's NVIDIA 580.178.04 driver.
 
 The original driver carries its signed GPU firmware as packed descriptors in the
 kernel object's read-only data. This tool copies the selected descriptors'
@@ -75,16 +75,33 @@ MSENC_DIRECT = (0x114acd0, 0x114ae08)
 #   0x114f3f8  tag 0x18: MINION 11-word layout header (44 B decoded / 29 B stored)
 MINION_BUNDLES = (0x1143968,)
 
+# GP107 chip selector 0x21 binds _nv052098rm to the PMU image getter.
+# _nv028614rm assigns the tagged layout and image and the direct LSF signature
+# to the Falcon's +0x498, +0x488 and +0x4b0 slots, respectively.
+GP107_PMU_BUNDLE = 0x1143768
+GP107_PMU_RECORDS = (
+    (0x12, 0x114f680, 0x3ac, 0x2a7, 0xb),
+    (0x23, 0x114f698, 0x49500, 0x1ec50, 0xb),
+    (0, 0x114b120, 0xc0, 0xc0, 2),
+)
+PACK_DIRECTORY = Path("nvidia-rs/580.178.04")
+
 parser = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawTextHelpFormatter)
 parser.add_argument("--rm-object", type=Path, default=DEFAULT_OBJECT)
-parser.add_argument("--out", type=Path,
-                    default=ROOT / "target/firmware/nvidia-rs/580.178.04/gv100.fw")
-parser.add_argument("--manifest", type=Path,
-                    default=ROOT / "reports/gv100-firmware-pack.json")
+parser.add_argument("--gp107-pmu", action="store_true",
+                    help="select the GP107 light-secure PMU assets instead of the GV100 pack")
+parser.add_argument("--out", type=Path)
+parser.add_argument("--manifest", type=Path)
 parser.add_argument("--check", action="store_true",
                     help="fail if the existing container or manifest would change")
 arguments = parser.parse_args()
+pack_path = PACK_DIRECTORY / ("gp107-pmu.fw" if arguments.gp107_pmu else "gv100.fw")
+if arguments.out is None:
+    arguments.out = ROOT / "target/firmware" / pack_path
+if arguments.manifest is None:
+    arguments.manifest = (ROOT / "target/firmware" / pack_path.with_suffix(".json")
+                          if arguments.gp107_pmu else ROOT / "reports/gv100-firmware-pack.json")
 
 source = arguments.rm_object.read_bytes()
 if hashlib.sha256(source).hexdigest() != DIGEST:
@@ -149,52 +166,75 @@ def descriptor(offset, bundle=0, tag=0):
             "decoded_sha256": hashlib.sha256(decoded).hexdigest()}
 
 
-records = []
-seen = {}
-for bundle in BUNDLES:
-    for index in range(word(bundle)):
-        entry = bundle + 8 + 16 * index
-        record = descriptor(pointers[entry + 8], bundle, word(entry))
-        records.append(record)
-        seen[record["descriptor"]] = record
-for offset in DIRECT:
-    if offset not in seen:
+def gv100_records():
+    records = []
+    seen = {}
+    for bundle in BUNDLES:
+        for index in range(word(bundle)):
+            entry = bundle + 8 + 16 * index
+            record = descriptor(pointers[entry + 8], bundle, word(entry))
+            records.append(record)
+            seen[record["descriptor"]] = record
+    for offset in DIRECT:
+        if offset not in seen:
+            records.append(descriptor(offset))
+            seen[offset] = records[-1]
+    for bundle in LATER_BUNDLES:
+        for index in range(word(bundle)):
+            entry = bundle + 8 + 16 * index
+            if pointers[entry + 8] in seen:
+                raise SystemExit(f"bundle {bundle:#x} repeats descriptor {pointers[entry + 8]:#x}")
+            records.append(descriptor(pointers[entry + 8], bundle, word(entry)))
+            seen[records[-1]["descriptor"]] = records[-1]
+    for offset in LATER_DIRECT:
+        if offset in seen:
+            raise SystemExit(f"descriptor {offset:#x} is already selected")
         records.append(descriptor(offset))
         seen[offset] = records[-1]
-for bundle in LATER_BUNDLES:
-    for index in range(word(bundle)):
-        entry = bundle + 8 + 16 * index
-        if pointers[entry + 8] in seen:
-            raise SystemExit(f"bundle {bundle:#x} repeats descriptor {pointers[entry + 8]:#x}")
-        records.append(descriptor(pointers[entry + 8], bundle, word(entry)))
-        seen[records[-1]["descriptor"]] = records[-1]
-for offset in LATER_DIRECT:
-    if offset in seen:
-        raise SystemExit(f"descriptor {offset:#x} is already selected")
-    records.append(descriptor(offset))
-    seen[offset] = records[-1]
 
-for offset in UNLOAD_DIRECT:
-    if offset in seen:
-        raise SystemExit(f"descriptor {offset:#x} is already selected")
-    records.append(descriptor(offset))
-    seen[offset] = records[-1]
-for offset in MSENC_DIRECT:
-    if offset in seen:
-        raise SystemExit(f"descriptor {offset:#x} is already selected")
-    records.append(descriptor(offset))
-    seen[offset] = records[-1]
-for bundle in MINION_BUNDLES:
-    for index in range(word(bundle)):
+    for offset in UNLOAD_DIRECT:
+        if offset in seen:
+            raise SystemExit(f"descriptor {offset:#x} is already selected")
+        records.append(descriptor(offset))
+        seen[offset] = records[-1]
+    for offset in MSENC_DIRECT:
+        if offset in seen:
+            raise SystemExit(f"descriptor {offset:#x} is already selected")
+        records.append(descriptor(offset))
+        seen[offset] = records[-1]
+    for bundle in MINION_BUNDLES:
+        for index in range(word(bundle)):
+            entry = bundle + 8 + 16 * index
+            if pointers[entry + 8] in seen:
+                raise SystemExit(f"bundle {bundle:#x} repeats descriptor {pointers[entry + 8]:#x}")
+            records.append(descriptor(pointers[entry + 8], bundle, word(entry)))
+            seen[records[-1]["descriptor"]] = records[-1]
+    if [pointers[0x11432e0 + 8 + 16 * index + 8] for index in range(word(0x11432e0))] != [
+            0x114fb00, 0x114fb18] or [word(0x11432e0 + 8 + 16 * index) for index in range(2)] != [
+                0x12, 0x23]:
+        raise SystemExit("bundle 0x11432e0 is not the PMU boot loader pair")
+    return records
+
+
+def gp107_pmu_records():
+    bundle = GP107_PMU_BUNDLE
+    if word(bundle) != 2:
+        raise SystemExit("GP107 PMU bundle has an unexpected number of tags")
+    records = []
+    for index in range(2):
         entry = bundle + 8 + 16 * index
-        if pointers[entry + 8] in seen:
-            raise SystemExit(f"bundle {bundle:#x} repeats descriptor {pointers[entry + 8]:#x}")
         records.append(descriptor(pointers[entry + 8], bundle, word(entry)))
-        seen[records[-1]["descriptor"]] = records[-1]
-if [pointers[0x11432e0 + 8 + 16 * index + 8] for index in range(word(0x11432e0))] != [
-        0x114fb00, 0x114fb18] or [word(0x11432e0 + 8 + 16 * index) for index in range(2)] != [
-            0x12, 0x23]:
-    raise SystemExit("bundle 0x11432e0 is not the PMU boot loader pair")
+    records.append(descriptor(GP107_PMU_RECORDS[-1][1]))
+    fields = ("tag", "descriptor", "decoded_size", "stored_bytes", "flags")
+    actual = tuple(tuple(record[field] for field in fields) for record in records)
+    if actual != GP107_PMU_RECORDS:
+        raise SystemExit("GP107 PMU firmware records differ from the selected Falcon descriptors")
+    if any(record["produced"] != record["decoded_size"] for record in records):
+        raise SystemExit("GP107 PMU firmware has an unexpected decoded size")
+    return records
+
+
+records = gp107_pmu_records() if arguments.gp107_pmu else gv100_records()
 
 header = 48 + 64 * len(records)
 payload = bytearray()
@@ -212,7 +252,7 @@ container = (MAGIC + struct.pack("<II", 1, len(records)) + bytes.fromhex(DIGEST)
              + bytes(payload))
 manifest = {
     "source_sha256": DIGEST,
-    "container": "nvidia-rs/580.178.04/gv100.fw",
+    "container": pack_path.as_posix(),
     "container_bytes": len(container),
     "container_sha256": hashlib.sha256(container).hexdigest(),
     "previous_container": {
@@ -245,6 +285,9 @@ manifest = {
                 | {"stored_sha256": hashlib.sha256(record["stored"]).hexdigest()}
                 for record in records],
 }
+if arguments.gp107_pmu:
+    for history in ("previous_container", "container_of_77_records", "container_of_80_records"):
+        del manifest[history]
 manifest_text = json.dumps(manifest, indent=1) + "\n"
 if arguments.check:
     if (not arguments.out.exists() or arguments.out.read_bytes() != container
