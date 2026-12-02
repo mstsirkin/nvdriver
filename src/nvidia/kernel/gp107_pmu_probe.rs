@@ -252,8 +252,7 @@ impl ProbeIo<'_, '_> {
     fn register_acr_region(&mut self, transport: &mut pmu_fbq::Transport) -> Result<(), NvStatus> {
         // _nv016743rm registers the WPR header at region 1, offset 0
         // before its first Falcon bootstrap request.
-        let mut request = pmu_fbq::region_request(1, 0);
-        let status = transport.execute(self, &mut request)?;
+        let status = transport.register_region(self, (1, 0))?;
         self.note(0x4c47_0185, status.0);
         if status == NvStatus::OK { Ok(()) } else { Err(status) }
     }

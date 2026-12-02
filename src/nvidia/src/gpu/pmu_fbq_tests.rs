@@ -322,6 +322,30 @@ fn ready() -> (Model, Transport) {
 }
 
 #[test]
+fn acr_region_registration_reuses_an_acknowledged_region() {
+    let (mut model, mut transport) = ready();
+    model.replies.push((1, 1, 1, 0, 0, 0, 4));
+    assert_eq!(
+        transport.register_region(&mut model, (1, 0)),
+        Ok(NvStatus::OK)
+    );
+    assert!(transport.region_sent());
+    model.trace.clear();
+    assert_eq!(
+        transport.register_region(&mut model, (1, 0)),
+        Ok(NvStatus::OK)
+    );
+    assert!(model.trace.is_empty());
+
+    transport.shut_down();
+    assert!(!transport.region_sent());
+    assert_eq!(
+        transport.register_region(&mut model, (1, 0)),
+        Err(NOT_READY)
+    );
+}
+
+#[test]
 #[ignore = "requires the original-instruction oracle (tools/check_gpu_pmu_fbq_binary.py)"]
 fn transport_matches_the_original_instruction_oracle() {
     let path = std::env::var_os("NV_RS_PMU_FBQ_ORACLE").expect("run the oracle harness first");
