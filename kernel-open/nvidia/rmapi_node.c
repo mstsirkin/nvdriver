@@ -1163,12 +1163,13 @@ u32 nv_rs_rmapi_os_map_userd(u64 owner, u32 gpu, u64 offset, u64 length,
                             s32 descriptor, u32 protection, u64 *address)
 {
     struct nv_rs_userd_control_lookup lookup = { .owner = owner };
-    struct nv_rs_rmapi_gpu_node *node;
+    struct nv_rs_file_map_record mapping;
     struct nv_rs_rmapi_file *context;
     struct nv_rs_rmapi_file *control;
     struct file *target;
     u64 page = offset & PAGE_MASK;
-    u32 device_id;
+    u64 io_phys, user_addr;
+    bool mapped;
     u32 status = NV_RS_STATUS_INVALID_ARGUMENT;
 
     if (!address || !length || length > PAGE_SIZE - (offset & ~PAGE_MASK))
@@ -1180,41 +1181,44 @@ u32 nv_rs_rmapi_os_map_userd(u64 owner, u32 gpu, u64 offset, u64 length,
     if (target->f_op != &nv_rs_rmapi_gpu_operations || !context || context->gpu < 0 ||
         context->gpu >= NV_RS_RMAPI_MAX_GPUS)
         goto done;
-    node = &nv_rs_rmapi_gpu_nodes[context->gpu];
-    if (!node->live || node->generation != context->generation || !node->bar1 ||
-        !node->pdev || page > node->bar1_size || PAGE_SIZE > node->bar1_size - page)
-        goto done;
-    device_id = ((u32)pci_domain_nr(node->pdev->bus) & 0xffffu) << 16 |
-                (u32)node->pdev->bus->number << 8 | PCI_SLOT(node->pdev->devfn);
-    if (device_id != gpu)
+    if (nv_rs_rmapi_gpu_nodes[context->gpu].gpu_id != gpu ||
+        !nv_rs_gpu_slot_validate_bar1((u32)context->gpu, context->generation,
+                                     page, PAGE_SIZE, offset, &io_phys, &user_addr))
         goto done;
     if (context->control) {
         control = context->control->private_data;
         if (control->owner != owner)
             goto done;
     }
-    if (context->mapping.valid) {
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    mapped = nv_rs_file_map_get(context->owner, &mapping);
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    if (mapped) {
         /* Eight channel objects refer to slots in this same CPU page. */
         status = NV_RS_STATUS_STATE_IN_USE;
-        if (!context->userd_control || context->mapping.io_phys != node->bar1 + page ||
-            context->mapping.protection != protection)
+        if (!context->userd_control || !mapping.is_io || mapping.io_phys != io_phys ||
+            mapping.io_bytes != PAGE_SIZE || mapping.protection != protection)
             goto done;
         control = context->userd_control->private_data;
         if (control->owner != owner)
             goto done;
     } else {
+        int rc;
+
         iterate_fd(current->files, 0, nv_rs_find_userd_control, &lookup);
         if (!lookup.file)
             goto done;
+        mutex_lock(&nv_rs_rmapi_alloc_lock);
+        rc = nv_rs_file_map_insert_io(context->owner, io_phys, PAGE_SIZE, protection, 6);
+        mutex_unlock(&nv_rs_rmapi_alloc_lock);
+        if (rc != 0) {
+            status = rc == 1 ? NV_RS_STATUS_STATE_IN_USE : NV_RS_STATUS_NO_MEMORY;
+            fput(lookup.file);
+            goto done;
+        }
         context->userd_control = lookup.file;
-        context->mapping.is_io = true;
-        context->mapping.io_phys = node->bar1 + page;
-        context->mapping.io_bytes = PAGE_SIZE;
-        context->mapping.protection = protection;
-        context->mapping.caching = 6;
-        smp_store_release(&context->mapping.valid, 1);
     }
-    *address = node->bar1 + offset;
+    *address = user_addr;
     status = 0;
 done:
     fput(target);
