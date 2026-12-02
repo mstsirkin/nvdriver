@@ -46,6 +46,10 @@ pub(super) fn runtime_clock_probe_enabled() -> bool {
     unsafe { nv_rs_gp107_pmu_runtime_clock_probe() || nv_rs_gp107_pmu_runtime_clock_control() }
 }
 
+pub(super) fn automatic_runtime_boost() -> bool {
+    unsafe { nv_rs_gp107_pmu_runtime_clock_control() && !nv_rs_gp107_pmu_runtime_clock_probe() }
+}
+
 const GATING_REGISTERS: [u32; 4] = [
     pmu_ls_start::GATING_FIRST[0].0,
     pmu_ls_start::GATING_FIRST[1].0,
@@ -883,7 +887,7 @@ impl Session {
         if vid.expected_duty(initial_uv)? != duty {
             return Err(INVALID_STATE);
         }
-        let on_demand = unsafe { nv_rs_gp107_pmu_runtime_clock_control() };
+        let on_demand = automatic_runtime_boost();
         let levels = gp107_clock_pstate::ClockPstates::from_rom(tables.rom)?;
         let mut clock = RuntimeClock::allocate(tables.fll, vid, baseline, point, on_demand,
             levels.highest_target())?;
