@@ -1,11 +1,17 @@
 extern crate std;
 
-use super::{write_pmu_entry, Error, PmuFirmware};
-use crate::gpu::firmware_pack::Pack;
+use super::{
+    compose_with_pmu, write_pmu_entry, Error, GraphicsFirmware, PmuFirmware, PmuWprClients,
+    Sec2Firmware,
+};
+use crate::gpu::firmware_pack::{Pack, Record};
 use crate::gpu::firmware_unpack::{unpack, Limits, Workspace};
 use std::env;
 use std::fs;
+use std::path::Path;
+use std::process::Command;
 use std::vec;
+use std::vec::Vec;
 
 const PMU_CURSOR: u32 = 0x56e00;
 const PMU_INDEX: usize = 4;
@@ -25,31 +31,31 @@ fn words(slice: &[u8], count: usize) -> impl Iterator<Item = u32> + '_ {
     (0..count).map(|index| word(slice, index * 4))
 }
 
+fn decode(record: Record<'_>, workspace: &mut Workspace) -> Vec<u8> {
+    let mut result = vec![0; record.header.decoded_size as usize];
+    let limits = Limits {
+        max_output: 0x49500,
+        max_blocks: 2048,
+        max_symbols: 1_000_000,
+    };
+    let decoded = unpack(record.header, record.stored, &mut result, workspace, limits)
+        .expect("unpack signed firmware");
+    assert_eq!(decoded.bytes(), result.len());
+    result
+}
+
+fn stock_pack_bytes() -> Vec<u8> {
+    let path = env::var_os("GP107_PMU_FIRMWARE_PACK").expect("set GP107_PMU_FIRMWARE_PACK");
+    fs::read(path).expect("read GP107 stock firmware pack")
+}
+
 #[test]
 #[ignore = "requires the GP107 PMU pack from a local NVIDIA installation"]
 fn pmu_entry_installed_stock_pack() {
-    let path = env::var_os("GP107_PMU_FIRMWARE_PACK").expect("set GP107_PMU_FIRMWARE_PACK");
-    let bytes = fs::read(path).expect("read GP107 stock PMU pack");
+    let bytes = stock_pack_bytes();
     let pack = Pack::parse(&bytes).expect("parse GP107 stock PMU pack");
     let mut workspace = Workspace::new();
-    let mut decode = |record: crate::gpu::firmware_pack::Record<'_>| {
-        let mut result = vec![0; record.header.decoded_size as usize];
-        let limits = Limits {
-            max_output: 0x49500,
-            max_blocks: 2048,
-            max_symbols: 1_000_000,
-        };
-        let decoded = unpack(
-            record.header,
-            record.stored,
-            &mut result,
-            &mut workspace,
-            limits,
-        )
-        .expect("unpack signed PMU asset");
-        assert_eq!(decoded.bytes(), result.len());
-        result
-    };
+    let mut decode = |record| decode(record, &mut workspace);
     let layout = decode(pack.tagged(0x1143768, 0x12).unwrap());
     let image = decode(pack.tagged(0x1143768, 0x23).unwrap());
     let signature = decode(pack.descriptor(0x114b120).unwrap());
@@ -113,6 +119,94 @@ fn pmu_entry_installed_stock_pack() {
             &mut output
         ),
         Err(Error::Placement)
+    );
+}
+
+fn graphics_assets(falcon: &str) -> [Vec<u8>; 4] {
+    ["bl", "inst", "data", "sig"].map(|part| {
+        let firmware = Path::new("/lib/firmware/nvidia/gp107/gr")
+            .join(std::format!("{falcon}_{part}.bin.zst"));
+        let result = Command::new("zstd")
+            .arg("-dc")
+            .arg(firmware)
+            .output()
+            .expect("read installed GP107 graphics firmware");
+        assert!(result.status.success());
+        result.stdout
+    })
+}
+
+fn graphics(assets: &[Vec<u8>; 4]) -> GraphicsFirmware<'_> {
+    GraphicsFirmware {
+        bootloader: &assets[0],
+        instructions: &assets[1],
+        data: &assets[2],
+        signature: &assets[3],
+    }
+}
+
+#[test]
+#[ignore = "requires the GP107 stock PMU/SEC2 pack and installed GPU firmware"]
+fn pmu_entry_composes_with_matching_sec2() {
+    let bytes = stock_pack_bytes();
+    let pack = Pack::parse(&bytes).expect("parse GP107 stock firmware pack");
+    let mut workspace = Workspace::new();
+    let mut decode = |record| decode(record, &mut workspace);
+    let pmu = [0x114f680, 0x114f698, 0x114b120].map(|id| decode(pack.descriptor(id).unwrap()));
+    let sec2 = [0x1153b08, 0x1153af0, 0x1153b20].map(|id| decode(pack.descriptor(id).unwrap()));
+    let input = PmuWprClients {
+        pmu: PmuFirmware {
+            layout: &pmu[0],
+            image: &pmu[1],
+            signature: &pmu[2],
+        },
+        sec2: Sec2Firmware {
+            descriptor: &sec2[0],
+            image: &sec2[1],
+            signature: &sec2[2],
+        },
+        pmu_hwcfg: HWCFG,
+        sec2_hwcfg: 0x2042_0100,
+    };
+    let fecs = graphics_assets("fecs");
+    let gpccs = graphics_assets("gpccs");
+    let mut shadow = vec![0xcc; 0xc0000];
+    assert_eq!(
+        compose_with_pmu(
+            graphics(&fecs),
+            graphics(&gpccs),
+            input,
+            WPR_BASE,
+            &mut shadow
+        ),
+        Ok(0xc0000)
+    );
+    assert_eq!(
+        [0, 24, 48, 72, 96].map(|off| word(&shadow, off)),
+        [3, 2, 0, 7, u32::MAX]
+    );
+    assert_eq!([36, 60, 84].map(|off| word(&shadow, off)), [1, 0, 1]);
+    // Stock DMA contexts and DMEM argument offsets differ for the two Falcons.
+    for (header, payload, dma, args) in [(48, &pmu[1], 0, 0xffd0), (72, &sec2[1], 6, 0xff88)] {
+        let lsb = word(&shadow, header + 4) as usize;
+        let image = word(&shadow, lsb + 0xc0) as usize;
+        let descriptor = word(&shadow, lsb + 0xd4) as usize;
+        assert_eq!(&shadow[image..image + payload.len()], payload);
+        assert_eq!(word(&shadow, descriptor + 0x20), dma);
+        assert_eq!(word(&shadow, descriptor + 0x4c), 1);
+        assert_eq!(word(&shadow, descriptor + 0x50), args);
+    }
+    let mut mismatched = input;
+    mismatched.sec2.signature = &[];
+    assert_eq!(
+        compose_with_pmu(
+            graphics(&fecs),
+            graphics(&gpccs),
+            mismatched,
+            WPR_BASE,
+            &mut shadow
+        ),
+        Err(Error::Firmware)
     );
 }
 
