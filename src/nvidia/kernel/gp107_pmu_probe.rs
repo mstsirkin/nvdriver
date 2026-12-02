@@ -20,6 +20,19 @@ const OS_WORD: u32 = 0x0249_8436;
 const BUILD_MAGIC_OFFSET: u64 = 0x1_0610;
 const NOTE_INIT: u32 = 0x4c47_00d0;
 
+const BOOT_REGISTERS: [(u32, u32); 10] = [
+    (0x4c47_0110, pmu_ls_start::CPUCTL),
+    (0x4c47_0111, pmu_ls_start::CPUCTL_ALIAS),
+    (0x4c47_0112, pmu_irq_service::IRQSTAT),
+    (0x4c47_0113, pmu_ls_start::MAILBOX0),
+    (0x4c47_0114, PMU + 0x044),
+    (0x4c47_0115, pmu_irq_service::EXTERNAL_ERROR),
+    (0x4c47_0116, pmu_ls_start::DMACTL),
+    (0x4c47_0117, PMU + 0x240),
+    (0x4c47_0118, pmu_ls_start::BOOTVEC),
+    (0x4c47_0119, pmu_ls_start::OS),
+];
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ProbeError {
     Init(i32),
@@ -61,7 +74,7 @@ pub(super) fn verify(
     for address in (framebuffer.instance..framebuffer.end).step_by(4) {
         aperture.write(address, 0).map_err(ProbeError::Init)?;
     }
-    let mut io = ProbeIo { aperture, framebuffer, tables, clock: LinuxClock };
+    let mut io = ProbeIo { aperture, framebuffer, tables, clock: LinuxClock, boot_arg: None };
     let inputs = pmu_ls_start::Inputs {
         instance_address: framebuffer.instance,
         surface_address: framebuffer.surface,
@@ -113,6 +126,7 @@ struct ProbeIo<'a, 'b> {
     framebuffer: Framebuffer,
     tables: ImageBuffer,
     clock: LinuxClock,
+    boot_arg: Option<u32>,
 }
 
 impl ProbeIo<'_, '_> {
@@ -140,6 +154,15 @@ impl ProbeIo<'_, '_> {
         }
     }
 
+    #[inline(never)]
+    fn note_boot_registers(&mut self, phase: u32) {
+        for (stage, offset) in BOOT_REGISTERS {
+            if let Ok(value) = self.register(offset) {
+                self.note(stage + phase, value);
+            }
+        }
+    }
+
     fn stop(&mut self) -> Result<(), NvStatus> {
         // Keep the sampled status diagnostic even if INIT failed. None of the
         // sampled words can by itself count as the firmware INIT receipt.
@@ -154,6 +177,7 @@ impl ProbeIo<'_, '_> {
                 self.note(stage, value);
             }
         }
+        self.note_boot_registers(0x20);
 
         // The diagnostic owns the Falcon. Mask host delivery and reset while
         // every address the Falcon could reach remains reserved.
@@ -187,7 +211,25 @@ impl nv_rs_core::gpu::registers::RegisterIo for ProbeIo<'_, '_> {
     }
 
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-        self.write_register(offset, value)
+        if offset == pmu_ls_start::DMEMC {
+            self.boot_arg = Some(0);
+            self.note(0x4c47_0100, value);
+        }
+        if offset == pmu_ls_start::DMEMD {
+            if let Some(word) = self.boot_arg.as_mut() {
+                let stage = 0x4c47_0101 + *word;
+                *word += 1;
+                self.note(stage, value);
+            }
+        }
+        if offset == pmu_ls_start::CPUCTL && value & 2 != 0 {
+            self.note_boot_registers(0);
+        }
+        self.write_register(offset, value)?;
+        if offset == pmu_ls_start::CPUCTL_ALIAS && value & 2 != 0 {
+            self.note_boot_registers(0x10);
+        }
+        Ok(())
     }
 }
 
