@@ -5,7 +5,7 @@
 
 use core::sync::atomic::{fence, Ordering};
 use nv_rs_abi::NvStatus;
-use nv_rs_core::gpu::{gp107_pmu_init, gr_level, pmu_fbq, pmu_irq_service, pmu_level, pmu_ls_start};
+use nv_rs_core::gpu::{gp107_pmu_init, gr_level, pmu_bar2, pmu_fbq, pmu_irq_service, pmu_level, pmu_ls_start};
 use nv_rs_core::gpu::gp107_pmu_init::Framebuffer;
 
 use super::{instance_image, reset_falcon, write_image, Aperture, ImageBuffer, PAGE, PMU,
@@ -83,6 +83,9 @@ pub(super) fn verify(
         tables.bytes_mut(),
     )
     .map_err(ProbeError::Init)?;
+    // GP107 stock _nv052304rm programs an inclusive 0x23ff_ffff limit
+    // for the PMU instance. The shared image builder uses the GR VA limit.
+    tables.bytes_mut()[0x208..0x210].copy_from_slice(&pmu_bar2::VA_LIMIT.to_le_bytes());
 
     // Remove any previous framebuffer contents, including the INIT slot, before
     // a Falcon can use this instance. The caller already saved these pages.
