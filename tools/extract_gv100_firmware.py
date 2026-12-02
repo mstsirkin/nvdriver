@@ -93,24 +93,44 @@ GP107_SEC2_RECORDS = (
     (0x12, 0x1153b08, 0x290, 0x142, 0xb),
     (0x27, 0x1153b20, 0xc0, 0xc0, 2),
 )
+# GP107 OBJACR+0x1f0 selects _nv016888rm. Its production and debug
+# signatures and patch words are part of the exact same tagged bundle.
+GP107_HS_ACR_BUNDLE = 0x1143150
+GP107_HS_ACR_RECORDS = (
+    (0x23, 0x114fcb0, 0x4300, 0x1d94, 0xb),
+    (0x18, 0x114fcc8, 0x24, 0x1b, 0xb),
+    (0x3d, 0x114fce0, 0x10, 0x10, 0xa),
+    (0x39, 0x114fcf8, 0x10, 0x10, 0xa),
+    (0x3b, 0x114fd10, 0x4, 0x4, 0xa),
+    (0x3a, 0x114fd28, 0x4, 0x4, 0xa),
+)
 PACK_DIRECTORY = Path("nvidia-rs/580.178.04")
 
 parser = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawTextHelpFormatter)
 parser.add_argument("--rm-object", type=Path, default=DEFAULT_OBJECT)
-parser.add_argument("--gp107-pmu", action="store_true",
-                    help="select the GP107 light-secure PMU and matching SEC2 assets")
+selection = parser.add_mutually_exclusive_group()
+selection.add_argument("--gp107-pmu", action="store_true",
+                       help="select the GP107 light-secure PMU and matching SEC2 assets")
+selection.add_argument("--gp107-acr", action="store_true",
+                       help="select the GP107 stock high-secure ACR load bundle")
 parser.add_argument("--out", type=Path)
 parser.add_argument("--manifest", type=Path)
 parser.add_argument("--check", action="store_true",
                     help="fail if the existing container or manifest would change")
 arguments = parser.parse_args()
-pack_path = PACK_DIRECTORY / ("gp107-pmu.fw" if arguments.gp107_pmu else "gv100.fw")
+gp107 = arguments.gp107_pmu or arguments.gp107_acr
+name = "gv100.fw"
+if arguments.gp107_pmu:
+    name = "gp107-pmu.fw"
+elif arguments.gp107_acr:
+    name = "gp107-acr.fw"
+pack_path = PACK_DIRECTORY / name
 if arguments.out is None:
     arguments.out = ROOT / "target/firmware" / pack_path
 if arguments.manifest is None:
     arguments.manifest = (ROOT / "target/firmware" / pack_path.with_suffix(".json")
-                          if arguments.gp107_pmu else ROOT / "reports/gv100-firmware-pack.json")
+                          if gp107 else ROOT / "reports/gv100-firmware-pack.json")
 
 source = arguments.rm_object.read_bytes()
 if hashlib.sha256(source).hexdigest() != DIGEST:
@@ -235,20 +255,30 @@ def gp107_bundle_records(bundle, tag_count):
     return records
 
 
-def gp107_pmu_records():
-    records = gp107_bundle_records(GP107_PMU_BUNDLE, 2)
-    records.append(descriptor(GP107_PMU_RECORDS[-1][1]))
-    records += gp107_bundle_records(GP107_SEC2_BUNDLE, 3)
+def checked_gp107_records(records, expected):
     fields = ("tag", "descriptor", "decoded_size", "stored_bytes", "flags")
     actual = tuple(tuple(record[field] for field in fields) for record in records)
-    if actual != GP107_PMU_RECORDS + GP107_SEC2_RECORDS:
-        raise SystemExit("GP107 firmware records differ from the selected PMU and SEC2 descriptors")
+    if actual != expected:
+        raise SystemExit("GP107 firmware records differ from the selected descriptors")
     if any(record["produced"] != record["decoded_size"] for record in records):
         raise SystemExit("GP107 firmware has an unexpected decoded size")
     return records
 
 
-records = gp107_pmu_records() if arguments.gp107_pmu else gv100_records()
+def gp107_pmu_records():
+    records = gp107_bundle_records(GP107_PMU_BUNDLE, 2)
+    records.append(descriptor(GP107_PMU_RECORDS[-1][1]))
+    records += gp107_bundle_records(GP107_SEC2_BUNDLE, 3)
+    return checked_gp107_records(records, GP107_PMU_RECORDS + GP107_SEC2_RECORDS)
+
+
+if arguments.gp107_pmu:
+    records = gp107_pmu_records()
+elif arguments.gp107_acr:
+    records = checked_gp107_records(gp107_bundle_records(GP107_HS_ACR_BUNDLE, 6),
+                                   GP107_HS_ACR_RECORDS)
+else:
+    records = gv100_records()
 
 header = 48 + 64 * len(records)
 payload = bytearray()
@@ -299,7 +329,7 @@ manifest = {
                 | {"stored_sha256": hashlib.sha256(record["stored"]).hexdigest()}
                 for record in records],
 }
-if arguments.gp107_pmu:
+if gp107:
     for history in ("previous_container", "container_of_77_records", "container_of_80_records"):
         del manifest[history]
 manifest_text = json.dumps(manifest, indent=1) + "\n"
