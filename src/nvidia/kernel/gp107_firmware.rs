@@ -1755,6 +1755,7 @@ impl ActiveAcrCycle<'_> {
 struct AcrState {
     started: bool,
     touched_sec2: bool,
+    enabled_controller_engines: bool,
     graphics_state: Option<(u32, u32)>,
     channel: Option<ScratchChannel>,
     context_bytes: usize,
@@ -1860,6 +1861,12 @@ fn start_acr_transaction(
         let _ = aperture.guard.read(PMC_ENABLE)?;
         unsafe { nv_rs_os_busy_us(2) };
         if let Some(prepared) = channel {
+            // Stock GP107 _nv043609rm enables the MC engines after the
+            // FIFO/GR reset, before publishing graphics runlists.
+            state.enabled_controller_engines = true;
+            aperture.guard.write(PMC_ENABLE, u32::MAX)?;
+            let enabled = aperture.guard.read(PMC_ENABLE)?;
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_0152, enabled) };
             prepared.stage(aperture)?;
             state.channel = Some(prepared);
             let prepared = state.channel.as_ref().ok_or(-5)?;
@@ -1959,7 +1966,13 @@ fn restore_acr_transaction(
         }
         Ok(())
     })();
-    let graphics_clocks = if let Some((mask, saved)) = state.graphics_state {
+    let graphics_clocks = if state.enabled_controller_engines {
+        aperture.guard.write(PMC_ENABLE, sec2_pmc).and_then(|()| {
+            let restored = aperture.guard.read(PMC_ENABLE)?;
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_0153, restored) };
+            if restored == sec2_pmc { Ok(()) } else { Err(-5) }
+        })
+    } else if let Some((mask, saved)) = state.graphics_state {
         masked_write(aperture.guard, PMC_ENABLE, mask, saved)
     } else {
         Ok(())
