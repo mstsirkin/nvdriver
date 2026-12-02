@@ -211,6 +211,25 @@ impl nv_rs_core::gpu::registers::RegisterIo for ProbeIo<'_, '_> {
     }
 
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        self.write_register(offset, value)
+    }
+}
+
+impl gr_level::FuseDiagnostics for ProbeIo<'_, '_> {
+    fn jtag_asserted(&mut self) -> Result<(), NvStatus> {
+        self.note(0x4c47_00d9, 1);
+        Ok(())
+    }
+}
+
+impl pmu_ls_start::Io for ProbeIo<'_, '_> {
+    type Timeout = u64;
+
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        self.register(offset)
+    }
+
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
         if offset == pmu_ls_start::DMEMC {
             self.boot_arg = Some(0);
             self.note(0x4c47_0100, value);
@@ -230,25 +249,6 @@ impl nv_rs_core::gpu::registers::RegisterIo for ProbeIo<'_, '_> {
             self.note_boot_registers(0x10);
         }
         Ok(())
-    }
-}
-
-impl gr_level::FuseDiagnostics for ProbeIo<'_, '_> {
-    fn jtag_asserted(&mut self) -> Result<(), NvStatus> {
-        self.note(0x4c47_00d9, 1);
-        Ok(())
-    }
-}
-
-impl pmu_ls_start::Io for ProbeIo<'_, '_> {
-    type Timeout = u64;
-
-    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-        self.register(offset)
-    }
-
-    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-        self.write_register(offset, value)
     }
 
     fn timeout_start(&mut self) -> Result<Self::Timeout, NvStatus> {
