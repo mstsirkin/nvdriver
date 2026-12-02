@@ -19,6 +19,36 @@ CONTROLS = {
 
 TRACE = r"""
 tracepoint:syscalls:sys_enter_ioctl
+/comm == COMM &&
+ (args->cmd == 0xc030462b || args->cmd == 0xc020462b || args->cmd == 0xc0104629)/
+{
+    $top = args->arg;
+    if (args->cmd == 0xc0104629 || *(uint32 *)uptr($top + 12) == 0xa06c) {
+        @group_ioctl[tid] = $top;
+        @group_command[tid] = args->cmd;
+    }
+}
+
+tracepoint:syscalls:sys_exit_ioctl
+/@group_ioctl[tid]/
+{
+    $top = @group_ioctl[tid];
+    $command = @group_command[tid];
+    $client = *(uint32 *)uptr($top);
+    $handle = *(uint32 *)uptr($top + 8);
+    $offset = $command == 0xc030462b ? 40 : $command == 0xc020462b ? 28 : 12;
+    if (args->ret == 0 && *(uint32 *)uptr($top + $offset) == 0) {
+        if ($command == 0xc0104629) {
+            delete(@groups[pid, $client, $handle]);
+        } else {
+            @groups[pid, $client, $handle] = 1;
+        }
+    }
+    delete(@group_ioctl[tid]);
+    delete(@group_command[tid]);
+}
+
+tracepoint:syscalls:sys_enter_ioctl
 /comm == COMM && args->cmd == 0xc020462a/
 {
     $top = args->arg;
@@ -29,7 +59,14 @@ tracepoint:syscalls:sys_enter_ioctl
         ($method == 0x20801210 && $size == 32)) {
         @requests[tid] = $top;
         $params = *(uint64 *)uptr($top + 16);
-        printf("gp107-control request %u 0x%x %rx\n", tid, $method, buf(uptr($params), $size));
+        $group = 0;
+        if ($method == 0x20801210) {
+            $client = *(uint32 *)uptr($top);
+            $handle = *(uint32 *)uptr($params + 4);
+            $group = @groups[pid, $client, $handle];
+        }
+        printf("gp107-control request %u 0x%x group=%u %rx\n",
+               tid, $method, $group, buf(uptr($params), $size));
     }
 }
 
@@ -54,6 +91,11 @@ tracepoint:syscalls:sys_enter_ioctl
            *(uint32 *)uptr($top), *(uint32 *)uptr($top + 4),
            *(uint32 *)uptr($top + 8), buf(uptr($params), 12));
 }
+
+END
+{
+    clear(@groups);
+}
 """
 
 
@@ -68,20 +110,25 @@ def parse_capture(output):
         if direction == "request":
             if thread in pending:
                 raise ValueError(f"overlapping calls on thread {thread}")
-            pending[thread] = (method, decode(payload))
+            group = None
+            if payload.startswith("group="):
+                tag, payload = payload.split(maxsplit=1)
+                group = tag == "group=1"
+            pending[thread] = (method, decode(payload), group)
         else:
             result, status, reply = payload.split(maxsplit=2)
             call = pending.pop(thread, None)
             if call is None or call[0] != method:
                 raise ValueError(f"mismatched reply for ioctl {method:#x}")
-            records.setdefault(f"{method:#x}", []).append(
-                {
-                    "request": call[1],
-                    "reply": decode(reply),
-                    "result": int(result),
-                    "status": int(status, 16),
-                }
-            )
+            row = {
+                "request": call[1],
+                "reply": decode(reply),
+                "result": int(result),
+                "status": int(status, 16),
+            }
+            if method == CONTROLS["preemption"][0] and call[2] is not None:
+                row["target_is_group"] = call[2]
+            records.setdefault(f"{method:#x}", []).append(row)
     if pending:
         raise ValueError("capture stopped with pending requests")
     return records
@@ -115,6 +162,24 @@ def capture(args):
     args.output.write_text(json.dumps(parse_capture(run.stdout), indent=2) + "\n")
 
 
+def comparable_preemption(expected, actual):
+    if not any("target_is_group" in row for row in expected + actual):
+        return expected, actual
+
+    def remove_handle(row):
+        request, reply = row["request"], row["reply"]
+        handle = request[8:16]
+        if not row.get("target_is_group") or handle == "00000000" or handle != reply[8:16]:
+            raise ValueError("preemption target was not verified as a live channel group")
+        return {
+            **row,
+            "request": request[:8] + "00000000" + request[16:],
+            "reply": reply[:8] + "00000000" + reply[16:],
+        }
+
+    return [remove_handle(row) for row in expected], [remove_handle(row) for row in actual]
+
+
 def compare(args):
     stock = json.loads(args.stock.read_text())
     candidate = json.loads(args.candidate.read_text())
@@ -123,12 +188,13 @@ def compare(args):
         expected = stock.get(f"{method:#x}", [])
         actual = candidate.get(f"{method:#x}", [])
         if len(expected) != count or any(row["result"] or row["status"] for row in expected):
-            raise ValueError(f"stock driver failed the {name} baseline")
+            raise ValueError(f"NVIDIA's driver failed the {name} baseline")
         for row in expected + actual:
             if len(row["request"]) != size * 2 or len(row["reply"]) != size * 2:
                 raise ValueError(f"incomplete bytes for {name}")
-        if actual != expected:
-            raise ValueError(f"{name} differs from stock: expected {expected!r}, got {actual!r}")
+        left, right = comparable_preemption(expected, actual) if name == "preemption" else (expected, actual)
+        if left != right:
+            raise ValueError(f"{name} differs from NVIDIA's driver: expected {expected!r}, got {actual!r}")
         print(f"PASS {name} ({count} calls)")
 
 
