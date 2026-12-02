@@ -35,6 +35,8 @@ extern "C" {
     fn nv_rs_gp107_fecs_probe() -> bool;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_gp107_context_probe() -> bool;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_gp107_pmu_firmware_probe() -> bool;
     fn nv_rs_bringup_level() -> u32;
     fn nv_rs_bringup_bar1() -> bool;
     fn nv_rs_runtime_engines() -> bool;
@@ -1662,22 +1664,34 @@ fn boot_maxwell_pascal_pre_gsp(
             return Err(-19);
         }
         let debug = guard.read(0x8_7408)? & 0x0010_0000 != 0;
+        let vram_probe = unsafe { nv_rs_gp107_vram_probe() };
+        let acr_probe = unsafe { nv_rs_gp107_acr_probe() };
+        let pmu_probe = if unsafe { nv_rs_gp107_pmu_firmware_probe() } {
+            if !acr_probe || vram_probe || unsafe { nv_rs_gp107_fecs_probe() || nv_rs_gp107_context_probe() } {
+                return Err(-22);
+            }
+            Some(crate::gp107_firmware::PmuProbeRegisters {
+                pmu_hwcfg: guard.read(0x10_a108)?,
+                sec2_hwcfg: guard.read(0x8_7108)?,
+            })
+        } else {
+            None
+        };
         drop(guard);
         let shadow = fb_bytes.checked_sub(0x0800_0000).ok_or(-19)?;
-        let firmware = unsafe { crate::gp107_firmware::prepare(pci, shadow, debug)? };
+        let firmware = unsafe { crate::gp107_firmware::prepare(pci, shadow, debug, pmu_probe)? };
         let (wpr_bytes, load_bytes, unload_bytes) = firmware.sizes()?;
         unsafe {
             nv_rs_bringup_note(pci, 0x4c47_0010, wpr_bytes);
             nv_rs_bringup_note(pci, 0x4c47_0011, load_bytes);
             nv_rs_bringup_note(pci, 0x4c47_0012, unload_bytes);
         }
-        let vram_probe = unsafe { nv_rs_gp107_vram_probe() };
         if vram_probe {
             let mut guard = unsafe { lease.lock_register_io()? };
             let staged = firmware.verify_staging(&mut guard, shadow, fb_bytes)?;
             unsafe { nv_rs_bringup_note(pci, 0x4c47_0013, staged) };
         }
-        if unsafe { nv_rs_gp107_acr_probe() } {
+        if acr_probe {
             let probe_context = unsafe { nv_rs_gp107_context_probe() };
             let graphics = if unsafe { nv_rs_gp107_fecs_probe() } {
                 Some(unsafe { crate::gp107_gr::NonContextInit::request(pci, probe_context)? })

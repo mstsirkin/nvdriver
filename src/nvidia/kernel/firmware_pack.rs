@@ -8,6 +8,7 @@ use nv_rs_core::gpu::firmware_pack::{self, Pack};
 
 /// Path below the firmware search directories, NUL terminated.
 const GV100: &[u8] = b"nvidia-rs/580.178.04/gv100.fw\0";
+const GP107_PMU: &[u8] = b"nvidia-rs/580.178.04/gp107-pmu.fw\0";
 
 extern "C" {
     fn nv_rs_firmware_request(
@@ -78,7 +79,15 @@ pub struct LoadedPack(FirmwareBytes);
 impl LoadedPack {
     /// Load and validate the GV100 container through the owning PCI function.
     pub unsafe fn request_gv100(pci: *mut c_void) -> Result<Self, Error> {
-        let loaded = Self(FirmwareBytes::request(pci, GV100).map_err(Error::Request)?);
+        Self::request(pci, GV100)
+    }
+
+    pub unsafe fn request_gp107_pmu(pci: *mut c_void) -> Result<Self, Error> {
+        Self::request(pci, GP107_PMU)
+    }
+
+    unsafe fn request(pci: *mut c_void, name: &[u8]) -> Result<Self, Error> {
+        let loaded = Self(FirmwareBytes::request(pci, name).map_err(Error::Request)?);
         loaded.pack()?;
         Ok(loaded)
     }

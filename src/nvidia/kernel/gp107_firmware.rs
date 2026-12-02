@@ -1,17 +1,22 @@
 //! Linux firmware ownership and image preparation for the GP107 ACR loader.
-use core::{ffi::c_void, ptr::NonNull};
+use core::{ffi::c_void, num::NonZeroUsize, ptr::NonNull};
 use nv_rs_core::dma::{Backend, Backing, DeviceMapping};
 use nv_rs_core::gpu::{
     acr_inputs::{FLUSH_ADDRESS_REGISTER, FLUSH_ADDRESS_SHIFT, FLUSH_BYTES},
     gp107_acr::{self, AcrFirmware},
     gp107_sec2::{self, GP107_SEC2 as SEC2},
-    gp107_wpr::{self, GraphicsFirmware, Sec2Firmware},
+    firmware_pack::Pack,
+    firmware_unpack::{Limits, Role},
+    gp107_wpr::{self, GraphicsFirmware, PmuFirmware, PmuWprClients, Sec2Firmware},
 };
 
+use crate::firmware::Firmware;
+use crate::firmware_pack::{self, LoadedPack};
 use crate::{dma::LinuxDma, firmware_pack::FirmwareBytes, gp107_gr::{NonContextInit, BUNDLE_BYTES, PAGEPOOL_BYTES, GOLDEN_BUFFER_BYTES}, gpu::{GpuLease, LockedGpuRegisters}};
 
 const WPR_ALIGNMENT: u64 = 0x40000;
 const GRAPHICS_REGION_BYTES: u32 = WPR_ALIGNMENT as u32;
+const PMU_REGION_BYTES: u32 = 0xc0000;
 
 extern "C" {
     fn nv_rs_bringup_note(pci: *mut c_void, stage: u32, value: u32);
@@ -93,6 +98,12 @@ pub(crate) struct PreparedFirmware {
     unload_boot: FirmwareBytes,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct PmuProbeRegisters {
+    pub pmu_hwcfg: u32,
+    pub sec2_hwcfg: u32,
+}
+
 impl PreparedFirmware {
     pub(crate) fn sizes(&self) -> Result<(u32, u32, u32), i32> {
         let unload =
@@ -109,6 +120,7 @@ pub(crate) unsafe fn prepare(
     pci: *mut c_void,
     shadow_address: u64,
     debug_device: bool,
+    pmu_probe: Option<PmuProbeRegisters>,
 ) -> Result<PreparedFirmware, i32> {
     let fecs = Graphics::request(pci, [
         gp107_file!("gr/fecs_bl"), gp107_file!("gr/fecs_inst"),
@@ -118,17 +130,21 @@ pub(crate) unsafe fn prepare(
         gp107_file!("gr/gpccs_bl"), gp107_file!("gr/gpccs_inst"),
         gp107_file!("gr/gpccs_data"), gp107_file!("gr/gpccs_sig"),
     ])?;
-    let descriptor = FirmwareBytes::request(pci, gp107_file!("sec2/desc-1"))?;
-    let image = FirmwareBytes::request(pci, gp107_file!("sec2/image-1"))?;
-    let signature = FirmwareBytes::request(pci, gp107_file!("sec2/sig-1"))?;
-
-    let protected_address = shadow_address.checked_add(u64::from(GRAPHICS_REGION_BYTES)).ok_or(-22)?;
-    let mut shadow = ImageBuffer::allocate(GRAPHICS_REGION_BYTES as usize)?;
-    let used = gp107_wpr::compose(
-        fecs.borrow(), gpccs.borrow(),
-        Sec2Firmware { descriptor: descriptor.bytes(), image: image.bytes(), signature: signature.bytes() },
-        protected_address, shadow.bytes_mut(),
-    ).map_err(|_| -22)?;
+    let region = if pmu_probe.is_some() { PMU_REGION_BYTES } else { GRAPHICS_REGION_BYTES };
+    let protected_address = shadow_address.checked_add(u64::from(region)).ok_or(-22)?;
+    let mut shadow = ImageBuffer::allocate(region as usize)?;
+    let used = if let Some(registers) = pmu_probe {
+        compose_pmu_probe(pci, fecs.borrow(), gpccs.borrow(), registers, protected_address, shadow.bytes_mut())?
+    } else {
+        let descriptor = FirmwareBytes::request(pci, gp107_file!("sec2/desc-1"))?;
+        let image = FirmwareBytes::request(pci, gp107_file!("sec2/image-1"))?;
+        let signature = FirmwareBytes::request(pci, gp107_file!("sec2/sig-1"))?;
+        gp107_wpr::compose(
+            fecs.borrow(), gpccs.borrow(),
+            Sec2Firmware { descriptor: descriptor.bytes(), image: image.bytes(), signature: signature.bytes() },
+            protected_address, shadow.bytes_mut(),
+        ).map_err(|_| -22)?
+    };
     if used as usize != shadow.size {
         return Err(-22);
     }
@@ -143,6 +159,58 @@ pub(crate) unsafe fn prepare(
     let unload_boot = FirmwareBytes::request(pci, gp107_file!("acr/unload_bl"))?;
     AcrFirmware::parse(unload.bytes(), unload_boot.bytes()).map_err(|_| -22)?;
     Ok(PreparedFirmware { load_ucode: ucode, load_boot: boot, shadow, load, unload, unload_boot })
+}
+
+#[inline(never)]
+fn decode_probe_asset(pack: &Pack<'_>, descriptor: u32) -> Result<Firmware, i32> {
+    let record = pack.descriptor(descriptor).ok_or(-22)?;
+    Firmware::unpack(
+        record.header,
+        Role::Primary,
+        record.stored,
+        Limits { max_output: 0x49500, max_blocks: 2048, max_symbols: 1_000_000 },
+        NonZeroUsize::new(0x49500).unwrap(),
+    ).map_err(|failure| match failure.error {
+        crate::firmware::Error::Allocation => -12,
+        _ => -22,
+    })
+}
+
+#[inline(never)]
+unsafe fn compose_pmu_probe(
+    pci: *mut c_void,
+    fecs: GraphicsFirmware<'_>,
+    gpccs: GraphicsFirmware<'_>,
+    registers: PmuProbeRegisters,
+    protected: u64,
+    shadow: &mut [u8],
+) -> Result<u32, i32> {
+    let loaded = LoadedPack::request_gp107_pmu(pci).map_err(|error| match error {
+        firmware_pack::Error::Request(errno) => errno,
+        firmware_pack::Error::Format(_) => -22,
+    })?;
+    let pack = loaded.pack().map_err(|_| -22)?;
+    let pmu_layout = decode_probe_asset(&pack, 0x114f680)?;
+    let pmu_image = decode_probe_asset(&pack, 0x114f698)?;
+    let pmu_signature = decode_probe_asset(&pack, 0x114b120)?;
+    let sec2_layout = decode_probe_asset(&pack, 0x1153b08)?;
+    let sec2_image = decode_probe_asset(&pack, 0x1153af0)?;
+    let sec2_signature = decode_probe_asset(&pack, 0x1153b20)?;
+    let controllers = PmuWprClients {
+        pmu: PmuFirmware {
+            layout: pmu_layout.bytes().ok_or(-22)?,
+            image: pmu_image.bytes().ok_or(-22)?,
+            signature: pmu_signature.bytes().ok_or(-22)?,
+        },
+        sec2: Sec2Firmware {
+            descriptor: sec2_layout.bytes().ok_or(-22)?,
+            image: sec2_image.bytes().ok_or(-22)?,
+            signature: sec2_signature.bytes().ok_or(-22)?,
+        },
+        pmu_hwcfg: registers.pmu_hwcfg,
+        sec2_hwcfg: registers.sec2_hwcfg,
+    };
+    gp107_wpr::compose_with_pmu(fecs, gpccs, controllers, protected, shadow).map_err(|_| -22)
 }
 
 const PRAMIN_WINDOW: u32 = 0x1700;

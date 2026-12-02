@@ -629,3 +629,8 @@ static bool gp107_context_probe;
 module_param(gp107_context_probe, bool, 0400);
 MODULE_PARM_DESC(gp107_context_probe, "Test FECS transfers using an isolated GP107 context");
 bool nv_rs_gp107_context_probe(void) { return gp107_context_probe; }
+
+static bool gp107_pmu_firmware_probe;
+module_param(gp107_pmu_firmware_probe, bool, 0400);
+MODULE_PARM_DESC(gp107_pmu_firmware_probe, "Include the matched GP107 PMU and SEC2 images in the ACR diagnostic cycle");
+bool nv_rs_gp107_pmu_firmware_probe(void) { return gp107_pmu_firmware_probe; }
