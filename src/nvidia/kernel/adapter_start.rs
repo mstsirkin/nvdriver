@@ -1734,7 +1734,7 @@ fn boot_maxwell_pascal_pre_gsp(
             return Err(-95);
         }
         let graphics = unsafe { crate::gp107_gr::NonContextInit::request(pci, true)? };
-        firmware.run_runtime(lease, shadow, fb_bytes, &graphics, pmu_init, |resources| {
+        firmware.run_runtime(lease, shadow, fb_bytes, &graphics, pmu_init, pmu_voltage && pmu_clock, |resources| {
             unsafe {
                 let _api = ApiGuard::acquire();
                 crate::rmapi_node::activate_legacy_runtime(

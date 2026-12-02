@@ -659,3 +659,8 @@ static bool gp107_pmu_clock_transition_probe;
 module_param(gp107_pmu_clock_transition_probe, bool, 0400);
 MODULE_PARM_DESC(gp107_pmu_clock_transition_probe, "Verify and restore the GP107 PMU FLL requests during the clock diagnostic");
 bool nv_rs_gp107_pmu_clock_transition_probe(void) { return gp107_pmu_clock_transition_probe; }
+
+static bool gp107_pmu_runtime_clock_probe;
+module_param(gp107_pmu_runtime_clock_probe, bool, 0400);
+MODULE_PARM_DESC(gp107_pmu_runtime_clock_probe, "Test the GP107 PMU operating point during CUDA runtime and restore it on teardown");
+bool nv_rs_gp107_pmu_runtime_clock_probe(void) { return gp107_pmu_runtime_clock_probe; }

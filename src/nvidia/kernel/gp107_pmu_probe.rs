@@ -36,6 +36,11 @@ const CPU_HALTED: u32 = 0x10;
 extern "C" {
     fn nv_rs_gp107_pmu_voltage_transition_probe() -> bool;
     fn nv_rs_gp107_pmu_clock_transition_probe() -> bool;
+    fn nv_rs_gp107_pmu_runtime_clock_probe() -> bool;
+}
+
+pub(super) fn runtime_clock_probe_enabled() -> bool {
+    unsafe { nv_rs_gp107_pmu_runtime_clock_probe() }
 }
 
 const GATING_REGISTERS: [u32; 4] = [
@@ -199,6 +204,19 @@ struct ClockBoard {
     rom: ImageBuffer,
 }
 
+struct ClockTables<'a> {
+    fll: &'a [u8],
+    points: &'a [u8],
+    rom: &'a [u8],
+}
+
+pub(super) struct RuntimeClock<'a> {
+    fll: &'a [u8],
+    vid: gp107_voltage::ThermalVid,
+    baseline: OperatingPoint,
+    packet: ImageBuffer,
+}
+
 struct ClockGroup {
     class: u8,
     offset: u32,
@@ -323,8 +341,20 @@ impl BoardGroups {
 
     #[inline(never)]
     fn load(&self, io: &mut ProbeIo<'_, '_>, transport: &mut pmu_fbq::Transport) -> Result<(), NvStatus> {
+        let vin = unsafe { nv_rs_gp107_pmu_clock_transition_probe() };
+        if let Some(tables) = self.load_tables(io, transport, vin)? {
+            self.verify_clock_curve(io, transport, &tables)?;
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn load_tables(
+        &self, io: &mut ProbeIo<'_, '_>, transport: &mut pmu_fbq::Transport, vin: bool,
+    ) -> Result<Option<ClockTables<'_>>, NvStatus> {
         let Some(clock) = &self.clock else {
-            return self.load_voltage(io, transport);
+            self.load_voltage(io, transport)?;
+            return Ok(None);
         };
         let mut rest = clock.groups.bytes();
         for (index, group) in VFE_GROUPS.iter().enumerate() {
@@ -347,7 +377,7 @@ impl BoardGroups {
             rest = tail;
             Self::upload_group(io, transport, 0x0d, group.class, group.offset,
                 group.scratch, payload, 0x4c47_0190 + u32::from(group.class))?;
-            if group.class == 5 && unsafe { nv_rs_gp107_pmu_clock_transition_probe() } {
+            if group.class == 5 && vin {
                 Self::load_vin(io, transport)?;
             }
             match group.class {
@@ -356,26 +386,28 @@ impl BoardGroups {
                 _ => {}
             }
         }
-        self.verify_clock_curve(io, transport, vf_points.ok_or(INVALID_STATE)?,
-            fll.ok_or(INVALID_STATE)?, clock.rom.bytes())
+        Ok(Some(ClockTables {
+            fll: fll.ok_or(INVALID_STATE)?,
+            points: vf_points.ok_or(INVALID_STATE)?,
+            rom: clock.rom.bytes(),
+        }))
     }
 
     #[inline(never)]
     fn verify_clock_curve(
-        &self, io: &mut ProbeIo<'_, '_>, transport: &mut pmu_fbq::Transport, points: &[u8],
-        fll: &[u8], rom: &[u8],
+        &self, io: &mut ProbeIo<'_, '_>, transport: &mut pmu_fbq::Transport, tables: &ClockTables<'_>,
     ) -> Result<(), NvStatus> {
         let mut status = ImageBuffer::allocate(gp107_clock_points::STATUS_BYTES)
             .map_err(|_| NvStatus::INSUFFICIENT_RESOURCES)?;
-        gp107_clock_points::serialize_status(points, status.bytes_mut())?;
+        gp107_clock_points::serialize_status(tables.points, status.bytes_mut())?;
         Self::set_vfe_active(io, transport, true)?;
         let evaluated = Self::read_clock_curve(io, transport, status.bytes_mut())
-            .and_then(|()| Self::note_operating_point(io, rom, fll, status.bytes()))
+            .and_then(|()| Self::note_operating_point(io, tables.rom, tables.fll, status.bytes()))
             .and_then(|point| {
                 let clock_transition = unsafe { nv_rs_gp107_pmu_clock_transition_probe() };
                 if clock_transition || unsafe { nv_rs_gp107_pmu_voltage_transition_probe() } {
                     self.verify_transition(io, transport, point,
-                        clock_transition.then_some(fll))?;
+                        clock_transition.then_some(tables.fll))?;
                 }
                 Ok(())
             });
@@ -409,7 +441,6 @@ impl BoardGroups {
         {
             return Err(INVALID_STATE);
         }
-        let target_duty = vid.expected_duty(target.target_uv)?;
         let mut packet = ImageBuffer::allocate(gp107_clock_transition::REQUEST_BYTES)
             .map_err(|_| NvStatus::INSUFFICIENT_RESOURCES)?;
         let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
@@ -422,16 +453,8 @@ impl BoardGroups {
             return Err(INVALID_STATE);
         }
         io.note(0x4c47_01a6, initial_duty);
-        let raised = Self::set_logic_voltage(io, transport, target, packet)
-            .and_then(|()| Self::wait_for_vid(io, &vid, target_duty, target.target_uv))
-            .and_then(|()| {
-                let acknowledged = Self::read_logic_voltage(io, transport)?;
-                if acknowledged != target.target_uv {
-                    return Err(INVALID_STATE);
-                }
-                io.note(0x4c47_01a7, target_duty);
-                Ok(())
-            });
+        let raised = Self::set_verified_voltage(io, transport, &vid, target, packet)
+            .map(|duty| io.note(0x4c47_01a7, duty));
         let restore = LogicRail { target_uv: initial_uv, minimum_uv: initial_uv };
         let moved = match (raised, initial, clock_fll) {
             (Ok(()), Some(initial), Some(fll)) => {
@@ -442,18 +465,8 @@ impl BoardGroups {
             }
             (result, _, _) => result,
         };
-        let restored = Self::set_logic_voltage(io, transport, restore, packet)
-            .and_then(|()| Self::wait_for_vid(io, &vid, initial_duty, initial_uv))
-            .and_then(|()| {
-                if Self::read_logic_voltage(io, transport)? == initial_uv {
-                    Ok(())
-                } else {
-                    Err(INVALID_STATE)
-                }
-            });
-        if restored.is_ok() {
-            io.note(0x4c47_01a8, initial_duty);
-        }
+        let restored = Self::set_verified_voltage(io, transport, &vid, restore, packet)
+            .map(|duty| io.note(0x4c47_01a8, duty));
         moved.and(restored)
     }
 
@@ -587,6 +600,20 @@ impl BoardGroups {
             xbar_khz: read(io, XBAR2CLK, 2, 0x136400)?,
             sys_khz: read(io, SYS2CLK, 0, 0x136e00)?,
         })
+    }
+
+    #[inline(never)]
+    fn set_verified_voltage(
+        io: &mut ProbeIo<'_, '_>, transport: &mut pmu_fbq::Transport, vid: &gp107_voltage::ThermalVid,
+        rail: LogicRail, packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES],
+    ) -> Result<u32, NvStatus> {
+        let duty = vid.expected_duty(rail.target_uv)?;
+        Self::set_logic_voltage(io, transport, rail, packet)?;
+        Self::wait_for_vid(io, vid, duty, rail.target_uv)?;
+        if Self::read_logic_voltage(io, transport)? != rail.target_uv {
+            return Err(INVALID_STATE);
+        }
+        Ok(duty)
     }
 
     #[inline(never)]
@@ -786,6 +813,87 @@ impl Session {
     }
 
     #[inline(never)]
+    pub(super) fn start_runtime_clock<'a>(
+        &mut self, aperture: &mut Aperture<'_>, board: &'a BoardGroups,
+    ) -> Result<RuntimeClock<'a>, i32> {
+        let mut io = ProbeIo {
+            aperture, framebuffer: self.framebuffer, tables: &[],
+            saved_gating: self.gating, clock: LinuxClock, boot_arg: None,
+        };
+        let tables = board.load_tables(&mut io, &mut self.transport, true)
+            .and_then(|tables| tables.ok_or(INVALID_STATE)).map_err(errno)?;
+        let mut status = ImageBuffer::allocate(gp107_clock_points::STATUS_BYTES)?;
+        gp107_clock_points::serialize_status(tables.points, status.bytes_mut()).map_err(errno)?;
+        BoardGroups::set_vfe_active(&mut io, &mut self.transport, true).map_err(errno)?;
+        let result = Self::apply_runtime_clock(&mut io, &mut self.transport, board, &tables,
+            status.bytes_mut());
+        if result.is_err() {
+            BoardGroups::set_vfe_active(&mut io, &mut self.transport, false).map_err(errno)?;
+        }
+        result.map_err(errno)
+    }
+
+    #[inline(never)]
+    fn apply_runtime_clock<'a>(
+        io: &mut ProbeIo<'_, '_>, transport: &mut pmu_fbq::Transport, board: &BoardGroups,
+        tables: &ClockTables<'a>, status: &mut [u8],
+    ) -> Result<RuntimeClock<'a>, NvStatus> {
+        BoardGroups::read_clock_curve(io, transport, status)?;
+        let point = BoardGroups::note_operating_point(io, tables.rom, tables.fll, status)?;
+        let vid = gp107_voltage::ThermalVid::from_groups(board.voltage.bytes())?;
+        let (duty, initial_uv) = BoardGroups::read_vid(io, &vid)?;
+        let initial = BoardGroups::read_fll_requests(io, tables.fll)?;
+        if initial_uv != BoardGroups::read_logic_voltage(io, transport)?
+            || initial_uv < point.rail.minimum_uv || initial_uv >= point.rail.target_uv
+            || initial.gpc_khz >= point.clocks.gpc_khz || initial.xbar_khz > point.clocks.xbar_khz
+            || initial.sys_khz > point.clocks.sys_khz
+        {
+            return Err(INVALID_STATE);
+        }
+        let baseline = OperatingPoint {
+            clocks: initial,
+            rail: LogicRail { target_uv: initial_uv, minimum_uv: initial_uv },
+        };
+        let mut clock = RuntimeClock {
+            fll: tables.fll, vid, baseline,
+            packet: ImageBuffer::allocate(gp107_clock_transition::REQUEST_BYTES)
+                .map_err(|_| NvStatus::INSUFFICIENT_RESOURCES)?,
+        };
+        let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
+            clock.packet.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
+        io.note(0x4c47_01a6, duty);
+        match BoardGroups::set_verified_voltage(io, transport, &clock.vid, point.rail, packet) {
+            Ok(raised) => io.note(0x4c47_01a7, raised),
+            Err(error) => {
+                let restored = BoardGroups::set_verified_voltage(io, transport, &clock.vid,
+                    baseline.rail, packet)?;
+                io.note(0x4c47_01a8, restored);
+                return Err(error);
+            }
+        }
+        io.note(0x4c47_01aa, 1);
+        if let Err(error) = BoardGroups::set_fll_requests(io, transport, tables.fll, point, true, packet) {
+            clock.restore(io, transport)?;
+            return Err(error);
+        }
+        io.note(0x4c47_01b3, point.clocks.gpc_khz);
+        Ok(clock)
+    }
+
+    #[inline(never)]
+    pub(super) fn stop_runtime_clock(
+        &mut self, aperture: &mut Aperture<'_>, clock: &mut RuntimeClock<'_>,
+    ) -> Result<(), i32> {
+        let mut io = ProbeIo {
+            aperture, framebuffer: self.framebuffer, tables: &[],
+            saved_gating: self.gating, clock: LinuxClock, boot_arg: None,
+        };
+        let restored = clock.restore(&mut io, &mut self.transport);
+        let disabled = BoardGroups::set_vfe_active(&mut io, &mut self.transport, false);
+        restored.and(disabled).map_err(errno)
+    }
+
+    #[inline(never)]
     pub(super) fn start_graphics(&mut self, aperture: &mut Aperture<'_>) -> Result<(), i32> {
         if !self.transport.region_sent() {
             return Err(-5);
@@ -816,6 +924,18 @@ impl Session {
             errno(status)
         })?;
         self.transport.shut_down();
+        Ok(())
+    }
+}
+
+impl RuntimeClock<'_> {
+    fn restore(&mut self, io: &mut ProbeIo<'_, '_>, transport: &mut pmu_fbq::Transport) -> Result<(), NvStatus> {
+        let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
+            self.packet.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
+        BoardGroups::set_fll_requests(io, transport, self.fll, self.baseline, false, packet)?;
+        io.note(0x4c47_01ae, 1);
+        let duty = BoardGroups::set_verified_voltage(io, transport, &self.vid, self.baseline.rail, packet)?;
+        io.note(0x4c47_01a8, duty);
         Ok(())
     }
 }
