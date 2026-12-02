@@ -4,7 +4,9 @@
 import argparse
 import json
 from pathlib import Path
+import re
 import shlex
+from statistics import median
 import subprocess
 import tempfile
 
@@ -130,6 +132,36 @@ def compare(args):
         print(f"PASS {name} ({count} calls)")
 
 
+def measured_clock(path):
+    output = path.read_text()
+    samples = re.findall(
+        r"^GPU clock sample (\d+) cycles=(\d+) ns=(\d+) MHz=\d+\.\d+$",
+        output,
+        re.MULTILINE,
+    )
+    if (
+        "GPU returned 42 (expected 42)" not in output.splitlines()
+        or [int(index) for index, _, _ in samples] != list(range(1, 6))
+    ):
+        raise ValueError(f"incomplete CUDA clock benchmark in {path}")
+    rates = []
+    for _, cycles, nanoseconds in samples:
+        if int(cycles) == 0 or int(nanoseconds) < 4_000_000:
+            raise ValueError(f"invalid clock sample in {path}")
+        rates.append(int(cycles) * 1000 / int(nanoseconds))
+    return median(rates)
+
+
+def compare_clocks(args):
+    stock = measured_clock(args.stock)
+    candidate = measured_clock(args.candidate)
+    difference = abs(candidate - stock) / stock
+    results = f"stock={stock:.3f} MHz candidate={candidate:.3f} MHz"
+    if difference > 0.05:
+        raise ValueError(f"SM clock differs by {difference:.1%} ({results})")
+    print(f"PASS measured SM clock ({results})")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(required=True)
@@ -145,6 +177,10 @@ def main():
     diff.add_argument("candidate", type=Path)
     diff.add_argument("--control", choices=CONTROLS, action="append")
     diff.set_defaults(run=compare)
+    clocks = commands.add_parser("compare-clocks")
+    clocks.add_argument("stock", type=Path)
+    clocks.add_argument("candidate", type=Path)
+    clocks.set_defaults(run=compare_clocks)
     args = parser.parse_args()
     try:
         args.run(args)
