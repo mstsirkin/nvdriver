@@ -140,6 +140,15 @@ impl<'a> ClockPstates<'a> {
         self.initial_id
     }
 
+    /// The performance engine indexes the enabled states in ROM order.
+    pub fn highest_target(&self) -> u32 {
+        self.records
+            .iter()
+            .filter(|record| record[0] != u8::MAX)
+            .count() as u32
+            - 1
+    }
+
     pub fn state_by_id(&self, id: u8) -> Option<Pstate> {
         let level = 0xfu8.checked_sub(id)?;
         let index = self.records.iter().position(|record| record[0] == level)?;
@@ -195,6 +204,7 @@ mod tests {
             std::fs::read_to_string(std::env::var_os("GP107_STOCK_CLOCK_DESCRIPTORS").unwrap())
                 .unwrap();
         let pstates = ClockPstates::from_rom(&rom).unwrap();
+        assert_eq!(pstates.highest_target(), 3);
         let mut phases = capture.split("clock apply target=").skip(1);
         let mut next_phase = || {
             let phase = phases.next().unwrap();

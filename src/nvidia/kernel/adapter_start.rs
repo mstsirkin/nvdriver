@@ -1939,14 +1939,18 @@ fn boot_maxwell_pascal_pre_gsp(
             return Err(-95);
         }
         let graphics = unsafe { crate::gp107_gr::NonContextInit::request(pci, true)? };
-        firmware.run_runtime(lease, shadow, fb_bytes, &graphics, pmu_init, pmu_voltage && pmu_clock, |resources| {
+        firmware.run_runtime(lease, shadow, fb_bytes, &graphics, pmu_init, pmu_voltage && pmu_clock, |resources, clock| {
             unsafe {
                 let _api = ApiGuard::acquire();
                 crate::rmapi_node::activate_legacy_runtime(
                     pci, profile, resources.template_bytes, fb_bytes, Some(resources),
                 )?;
                 nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
-                nv_rs_runtime_park(pci);
+                if let Some(mut clock) = clock {
+                    clock.park(pci);
+                } else {
+                    nv_rs_runtime_park(pci);
+                }
                 crate::rmapi_node::deactivate_runtime(pci);
             }
             Ok(())

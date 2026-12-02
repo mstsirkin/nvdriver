@@ -61,6 +61,9 @@ unsafe extern "C" {
     fn nv_rs_uvm_fault_poll_start();
     fn nv_rs_uvm_fault_poll_stop();
     fn nv_rs_runtime_request_gr_reset(pci: *mut c_void) -> i32;
+    fn nv_rs_runtime_request_clock(
+        pci: *mut c_void, client: u32, handle: u32, flags: u32, duration: u32, destroy: bool,
+    ) -> u32;
     fn nv_rs_runtime_request_hshub_update(
         pci: *mut c_void,
         cfg0: u32,
@@ -3269,6 +3272,17 @@ impl Engine for LiveEngine {
             && matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp107))
     }
 
+    fn gp107_cuda_boost(
+        &mut self, gpu: u32, client: u32, handle: u32, flags: u32, duration: u32, destroy: bool,
+    ) -> NvStatus {
+        if !self.is_gp107(gpu) {
+            return NvStatus::NOT_SUPPORTED;
+        }
+        NvStatus(unsafe {
+            nv_rs_runtime_request_clock(self.pci, client, handle, flags, duration, destroy)
+        })
+    }
+
     fn kernel_ids(&mut self, _gpu: u32) -> KernelIds {
         KernelIds {
             channel_blocks: u64::from(self.gp107.is_some()),
@@ -4923,6 +4937,14 @@ impl Engine for LiveEnginePool {
 
     fn is_gp107(&self, gpu: u32) -> bool {
         self.by_gpu(gpu).is_some_and(|engine| engine.is_gp107(gpu))
+    }
+
+    fn gp107_cuda_boost(
+        &mut self, gpu: u32, client: u32, handle: u32, flags: u32, duration: u32, destroy: bool,
+    ) -> NvStatus {
+        self.by_gpu_mut(gpu).map_or(NvStatus::NOT_SUPPORTED, |engine| {
+            engine.gp107_cuda_boost(gpu, client, handle, flags, duration, destroy)
+        })
     }
 
     fn kernel_ids(&mut self, gpu: u32) -> KernelIds {
