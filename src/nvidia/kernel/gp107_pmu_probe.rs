@@ -267,10 +267,14 @@ impl ProbeIo<'_, '_> {
         }
         self.note(0x4c47_0182, 1);
         self.write_register(pmu_ls_start::IRQMCLR, pmu_unload::MESSAGE_INTERRUPT)?;
-        if self.register(pmu_irq_service::IRQMASK)? & pmu_unload::MESSAGE_INTERRUPT != 0
-            || self.register(pmu_ls_start::IDLESTATE)? & 0xffff != 0
-        {
-            return Err(INVALID_STATE);
+        // The firmware can still be retiring its last access after sending
+        // the detach event. Keep its mapping until both checks settle.
+        for (register, mask) in [
+            (pmu_irq_service::IRQMASK, pmu_unload::MESSAGE_INTERRUPT),
+            (pmu_ls_start::IDLESTATE, 0xffff),
+        ] {
+            super::wait_register(self.aperture.guard, register, |value| value & mask == 0)
+                .map_err(|error| if error == -110 { pmu_ls_start::TIMEOUT } else { IO_ERROR })?;
         }
         let status = pmu_ls_start::unbind(self, &pmu_ls_start::UnbindInputs {
             gpu_917: false, gpu_918: 0, gpu_926: false, falcon_3af: false, mode: 1,
