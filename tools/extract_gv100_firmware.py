@@ -113,6 +113,20 @@ GP107_SEC2_RECORDS = (
     (0x12, 0x1153b08, 0x290, 0x142, 0xb),
     (0x27, 0x1153b20, 0xc0, 0xc0, 2),
 )
+# The GP107 WPR manager also registers NVDEC (Falcon 4) and DPU (Falcon 1).
+# The DPU image and loader share a bundle, whereas both signatures are
+# separate records. The signature selection comes from the stock WPR nodes.
+GP107_DPU_BUNDLE = 0x1146300
+GP107_DPU_RECORDS = (
+    (0x23, 0x114c278, 0x11d00, 0x8e7a, 0xb),
+    (0x12, 0x114c290, 0x294, 0x159, 0xb),
+    (0, 0x1147a60, 0xc0, 0xc0, 2),
+)
+GP107_NVDEC_RECORDS = (
+    (0, 0x11471c0, 0x38300, 0x19a7a, 0xb),
+    (0, 0x1147190, 0x16c, 0xac, 0xb),
+    (0, 0x11475f8, 0xc0, 0xc0, 2),
+)
 # GP107 OBJACR+0x1f0 selects _nv016888rm. Its production and debug
 # signatures and patch words are part of the exact same tagged bundle.
 GP107_HS_ACR_BUNDLE = 0x1143150
@@ -134,7 +148,7 @@ selection.add_argument("--family", choices=("gv100", "gm20x", "gp100", "gp10x", 
                     default="gv100",
                     help="target firmware family to extract (default: gv100; 'all' extracts gv100+gm20x+gp100+gp10x)")
 selection.add_argument("--gp107-pmu", action="store_true",
-                       help="select the GP107 light-secure PMU and matching SEC2 assets")
+                       help="select the GP107 light-secure controller assets")
 selection.add_argument("--gp107-acr", action="store_true",
                        help="select the GP107 stock high-secure ACR load bundle")
 parser.add_argument("--out", type=Path)
@@ -292,7 +306,12 @@ def gp107_pmu_records():
     records = gp107_bundle_records(GP107_PMU_BUNDLE, 2)
     records.append(descriptor(GP107_PMU_RECORDS[-1][1]))
     records += gp107_bundle_records(GP107_SEC2_BUNDLE, 3)
-    return checked_gp107_records(records, GP107_PMU_RECORDS + GP107_SEC2_RECORDS)
+    records += gp107_bundle_records(GP107_DPU_BUNDLE, 2)
+    records.append(descriptor(GP107_DPU_RECORDS[-1][1]))
+    records.extend(descriptor(offset) for _, offset, *_ in GP107_NVDEC_RECORDS)
+    return checked_gp107_records(
+        records, GP107_PMU_RECORDS + GP107_SEC2_RECORDS + GP107_DPU_RECORDS + GP107_NVDEC_RECORDS,
+    )
 
 
 if arguments.gp107_pmu:
