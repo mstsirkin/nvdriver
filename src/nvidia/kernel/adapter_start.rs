@@ -1674,6 +1674,7 @@ fn boot_maxwell_pascal_pre_gsp(
             Some(crate::gp107_firmware::PmuProbeRegisters {
                 pmu_hwcfg: guard.read(0x10_a108)?,
                 sec2_hwcfg: guard.read(0x8_7108)?,
+                dpu_hwcfg: guard.read(0x62_7108)?,
             })
         } else {
             None
