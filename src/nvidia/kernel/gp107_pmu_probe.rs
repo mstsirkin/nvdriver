@@ -11,7 +11,7 @@ use nv_rs_core::gpu::{
 };
 use nv_rs_core::gpu::gp107_pmu_init::Framebuffer;
 
-use super::{instance_image, reset_falcon, write_image, Aperture, ImageBuffer, PAGE, PMU,
+use super::{instance_image, reset_falcon, write_image, Aperture, ImageBuffer, PAGE, PMU, SEC2,
     nv_rs_bringup_note, nv_rs_os_schedule_tick};
 use crate::clock::LinuxClock;
 
@@ -71,6 +71,7 @@ fn errno(status: NvStatus) -> i32 {
 pub(super) fn verify(
     aperture: &mut Aperture<'_>,
     framebuffer: Framebuffer,
+    has_complete_wpr: bool,
 ) -> Result<(), ProbeError> {
     if Framebuffer::place(framebuffer.instance, framebuffer.end) != Ok(framebuffer) {
         return Err(ProbeError::Init(-22));
@@ -123,7 +124,14 @@ pub(super) fn verify(
     };
     let result = gp107_pmu_init::verify(
         &mut io, &inputs, || unsafe { nv_rs_os_schedule_tick() },
-        ProbeIo::register_acr_region, ProbeIo::stop,
+        |io, transport| {
+            io.register_acr_region(transport)?;
+            if has_complete_wpr {
+                io.bootstrap_sec2(transport)?;
+            }
+            Ok(())
+        },
+        ProbeIo::stop,
     );
     match &result {
         Ok(receipt) => {
@@ -255,6 +263,26 @@ impl ProbeIo<'_, '_> {
         let status = transport.register_region(self, (1, 0))?;
         self.note(0x4c47_0185, status.0);
         if status == NvStatus::OK { Ok(()) } else { Err(status) }
+    }
+
+    #[inline(never)]
+    fn bootstrap_sec2(&mut self, transport: &mut pmu_fbq::Transport) -> Result<(), NvStatus> {
+        // _nv016743rm uses function 2 with reset set after registering the
+        // signed WPR. The diagnostic owner already resets SEC2 on rollback.
+        let mut request = pmu_fbq::bootstrap_request(pmu_fbq::FALCON_SEC2, true);
+        let status = transport.execute(self, &mut request)?;
+        self.note(0x4c47_0186, status.0);
+        if status != NvStatus::OK {
+            return Err(status);
+        }
+        let cpuctl = self.register(SEC2 + 0x100)?;
+        let sctl = self.register(SEC2 + 0x240)?;
+        self.note(0x4c47_0187, cpuctl);
+        self.note(0x4c47_0188, sctl);
+        if sctl & 3 != 1 {
+            return Err(INVALID_STATE);
+        }
+        Ok(())
     }
 
     #[inline(never)]
