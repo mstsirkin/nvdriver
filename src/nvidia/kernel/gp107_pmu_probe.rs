@@ -6,14 +6,16 @@
 use core::{ffi::c_void, sync::atomic::{fence, Ordering}};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::{
-    gp107_pmu_init, gp107_voltage, gr_level, pmu_bar2, pmu_events, pmu_fbq, pmu_irq_service,
+    gp107_clock_control, gp107_clock_domains, gp107_clock_fll, gp107_clock_points,
+    gp107_clock_programs, gp107_clock_vin, gp107_pmu_init, gp107_voltage,
+    gr_level, pmu_bar2, pmu_events, pmu_fbq, pmu_irq_service,
     pmu_level, pmu_ls_start, pmu_unload, pmu_volt,
 };
 use nv_rs_core::gpu::gp107_pmu_init::Framebuffer;
 
 use super::{instance_image, reset_falcon, write_image, Aperture, ImageBuffer, PAGE, PMU, SEC2,
     nv_rs_bringup_note, nv_rs_os_schedule_tick};
-use crate::clock::LinuxClock;
+use crate::{clock::LinuxClock, gpu::LockedGpuRegisters};
 
 const DEADLINE_NS: u64 = 2_000_000_000;
 const INVALID_STATE: NvStatus = NvStatus(0x40);
@@ -128,7 +130,7 @@ pub(super) fn verify(
     aperture: &mut Aperture<'_>,
     framebuffer: Framebuffer,
     has_complete_wpr: bool,
-    voltage: Option<&VoltageGroups>,
+    board: Option<&BoardGroups>,
 ) -> Result<(), ProbeError> {
     let mut saved_gating = [0; GATING_REGISTERS.len()];
     let tables = prepare(aperture, framebuffer, &mut saved_gating)?;
@@ -138,7 +140,7 @@ pub(super) fn verify(
     let result = gp107_pmu_init::verify(
         &mut io, &inputs(framebuffer), || unsafe { nv_rs_os_schedule_tick() },
         |io, transport| {
-            if let Some(groups) = voltage {
+            if let Some(groups) = board {
                 groups.load(io, transport)?;
             }
             io.register_acr_region(transport)?;
@@ -168,12 +170,43 @@ pub(super) fn verify(
     }
 }
 
-pub(super) struct VoltageGroups(ImageBuffer);
+pub(super) fn read_vin_fuses(guard: &mut LockedGpuRegisters) -> Result<gp107_clock_vin::Fuses, i32> {
+    Ok(gp107_clock_vin::Fuses {
+        revision: guard.read(0x2164c)?,
+        gpc0: guard.read(0x21650)?,
+        gpc1: guard.read(0x21654)?,
+        shared: guard.read(0x21668)?,
+        sram: guard.read(0x2166c)?,
+    })
+}
 
-impl VoltageGroups {
+pub(super) struct BoardGroups {
+    voltage: ImageBuffer,
+    clock: Option<ImageBuffer>,
+}
+
+struct ClockGroup {
+    class: u8,
+    offset: u32,
+    bytes: usize,
+    scratch: usize,
+}
+
+const CLOCK_GROUPS: [ClockGroup; 6] = [
+    ClockGroup { class: 1, offset: 0x079d30, bytes: gp107_clock_domains::GROUP_BYTES, scratch: 0x190 },
+    ClockGroup { class: 2, offset: 0x07f3f0, bytes: gp107_clock_programs::GROUP_BYTES, scratch: 0xb0 },
+    ClockGroup { class: 3, offset: 0x079500, bytes: gp107_clock_vin::GROUP_BYTES, scratch: 0x40 },
+    ClockGroup { class: 4, offset: 0x07ebc0, bytes: gp107_clock_fll::GROUP_BYTES, scratch: 0x40 },
+    ClockGroup { class: 5, offset: 0x08a370, bytes: gp107_clock_points::GROUP_BYTES, scratch: 0x110 },
+    ClockGroup { class: 6, offset: 0x07cfa0, bytes: gp107_clock_control::GROUP_BYTES, scratch: 0xe0 },
+];
+
+impl BoardGroups {
     /// Read the board's own legacy image from ACPI before locking its BAR.
     #[inline(never)]
-    pub(super) unsafe fn from_acpi(pci: *mut c_void) -> Result<Self, i32> {
+    pub(super) unsafe fn from_acpi(
+        pci: *mut c_void, fuses: Option<&gp107_clock_vin::Fuses>,
+    ) -> Result<Self, i32> {
         let mut header = ImageBuffer::allocate(PAGE as usize)?;
         Self::read_rom(pci, 0, header.bytes_mut())?;
         let header = header.bytes();
@@ -194,9 +227,32 @@ impl VoltageGroups {
         for (index, page) in image.bytes_mut().chunks_mut(PAGE as usize).enumerate() {
             Self::read_rom(pci, index as u32 * PAGE as u32, page)?;
         }
-        let mut groups = ImageBuffer::allocate(gp107_voltage::GROUP_BYTES)?;
-        gp107_voltage::serialize_groups(image.bytes(), groups.bytes_mut()).map_err(errno)?;
-        Ok(Self(groups))
+        let mut voltage = ImageBuffer::allocate(gp107_voltage::GROUP_BYTES)?;
+        gp107_voltage::serialize_groups(image.bytes(), voltage.bytes_mut()).map_err(errno)?;
+        let clock = fuses.map(|fuses| Self::make_clock_groups(image.bytes(), fuses)).transpose()?;
+        Ok(Self { voltage, clock })
+    }
+
+    #[inline(never)]
+    fn make_clock_groups(rom: &[u8], fuses: &gp107_clock_vin::Fuses) -> Result<ImageBuffer, i32> {
+        let domains = gp107_clock_domains::ClockDomains::from_rom(rom).map_err(errno)?;
+        let programs = gp107_clock_programs::ClockPrograms::from_rom(rom).map_err(errno)?;
+        let mut groups = ImageBuffer::allocate(CLOCK_GROUPS.iter().map(|group| group.bytes).sum())?;
+        let mut rest = groups.bytes_mut();
+        for group in &CLOCK_GROUPS {
+            let (payload, tail) = rest.split_at_mut(group.bytes);
+            rest = tail;
+            match group.class {
+                1 => domains.serialize_group(payload),
+                2 => programs.serialize_group(&domains, gp107_clock_fll::LUT_POINTS, payload),
+                3 => gp107_clock_vin::serialize_group(rom, fuses, payload),
+                4 => gp107_clock_fll::serialize_group(rom, &domains, payload),
+                5 => gp107_clock_points::serialize_group(&programs, &domains, payload),
+                6 => gp107_clock_control::serialize_group(rom, &domains, payload),
+                _ => Err(INVALID_STATE),
+            }.map_err(errno)?;
+        }
+        Ok(groups)
     }
 
     unsafe fn read_rom(pci: *mut c_void, offset: u32, bytes: &mut [u8]) -> Result<(), i32> {
@@ -217,8 +273,37 @@ impl VoltageGroups {
 
     #[inline(never)]
     fn load(&self, io: &mut ProbeIo<'_, '_>, transport: &mut pmu_fbq::Transport) -> Result<(), NvStatus> {
+        self.load_voltage(io, transport)?;
+        if let Some(clock) = &self.clock {
+            let mut rest = clock.bytes();
+            for group in &CLOCK_GROUPS {
+                let (payload, tail) = rest.split_at(group.bytes);
+                rest = tail;
+                Self::upload_group(io, transport, 0x0d, group.class, group.offset,
+                    group.scratch, payload, 0x4c47_0190 + u32::from(group.class))?;
+            }
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn upload_group(
+        io: &mut ProbeIo<'_, '_>, transport: &mut pmu_fbq::Transport, unit: u8, class: u8,
+        offset: u32, scratch: usize, group: &[u8], note: u32,
+    ) -> Result<(), NvStatus> {
         use pmu_fbq::{Io, Queue};
-        let mut bytes = self.0.bytes();
+        io.surface_write(offset, group)?;
+        // All Pascal board-object units use the _nv012207rm envelope.
+        let mut request = pmu_volt::build_volt_boardobjgrp_set_rpc(class);
+        request[1] = unit;
+        let status = transport.execute_with_scratch(io, Queue::Low, &mut request, scratch)?;
+        io.note(note, status.0);
+        if status == NvStatus::OK { Ok(()) } else { Err(status) }
+    }
+
+    #[inline(never)]
+    fn load_voltage(&self, io: &mut ProbeIo<'_, '_>, transport: &mut pmu_fbq::Transport) -> Result<(), NvStatus> {
+        let mut bytes = self.voltage.bytes();
         // GP107's _nv060941rm, _nv060968rm and _nv060945rm submit these
         // three group commands and their scratch sizes before VOLT_LOAD.
         for (index, (class, offset, size, scratch)) in [
@@ -228,13 +313,7 @@ impl VoltageGroups {
         ].into_iter().enumerate() {
             let (group, rest) = bytes.split_at(size);
             bytes = rest;
-            io.surface_write(offset, group)?;
-            let mut request = pmu_volt::build_volt_boardobjgrp_set_rpc(class);
-            let status = transport.execute_with_scratch(io, Queue::Low, &mut request, scratch)?;
-            io.note(0x4c47_018b + index as u32, status.0);
-            if status != NvStatus::OK {
-                return Err(status);
-            }
+            Self::upload_group(io, transport, 0x0e, class, offset, scratch, group, 0x4c47_018b + index as u32)?;
         }
         let mut load = pmu_volt::build_volt_load_rpc();
         let status = transport.execute(io, &mut load)?;

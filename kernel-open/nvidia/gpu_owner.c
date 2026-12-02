@@ -644,3 +644,8 @@ static bool gp107_pmu_voltage_probe;
 module_param(gp107_pmu_voltage_probe, bool, 0400);
 MODULE_PARM_DESC(gp107_pmu_voltage_probe, "During the GP107 PMU INIT diagnostic, load the board voltage groups and read the logic rail");
 bool nv_rs_gp107_pmu_voltage_probe(void) { return gp107_pmu_voltage_probe; }
+
+static bool gp107_pmu_clock_probe;
+module_param(gp107_pmu_clock_probe, bool, 0400);
+MODULE_PARM_DESC(gp107_pmu_clock_probe, "Also validate GP107 PMU clock board-object uploads");
+bool nv_rs_gp107_pmu_clock_probe(void) { return gp107_pmu_clock_probe; }
