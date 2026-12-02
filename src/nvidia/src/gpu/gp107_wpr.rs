@@ -25,9 +25,13 @@
 // ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
 // OTHER DEALINGS IN THE SOFTWARE.
 
-use super::lsf_entry::{BootstrapOwner, Entry, Loader, Policy};
+use super::lsf_entry::{BootstrapOwner, Entry, Loader, Placement, Policy};
 use super::lsf_image::Signature;
-use super::wpr_blob::{FALCON_FECS, FALCON_GPCCS, FALCON_SEC2};
+use super::pmu_ls_start::ARGUMENT_BYTES;
+use super::wpr_blob::{
+    dmem_bytes, BOOT_DESCRIPTOR_BYTES, FALCON_FECS, FALCON_GPCCS, FALCON_PMU, FALCON_SEC2,
+    LSB_HEADER_BYTES, WPR_HEADER_BYTES,
+};
 
 const FIRST_LSB: u32 = 0x300;
 const WPR_ALIGNMENT: u32 = 0x4_0000;
@@ -52,6 +56,14 @@ pub struct GraphicsFirmware<'a> {
 #[derive(Clone, Copy)]
 pub struct Sec2Firmware<'a> {
     pub descriptor: &'a [u8],
+    pub image: &'a [u8],
+    pub signature: &'a [u8],
+}
+
+/// The Falcon 0 records selected from the GP107 PMU firmware pack.
+#[derive(Clone, Copy)]
+pub struct PmuFirmware<'a> {
+    pub layout: &'a [u8],
     pub image: &'a [u8],
     pub signature: &'a [u8],
 }
@@ -302,3 +314,108 @@ pub fn compose(
     output[3 * 24..3 * 24 + 4].copy_from_slice(&u32::MAX.to_le_bytes());
     Ok(region)
 }
+
+/// Serialize a GP107 Falcon 0 record at the caller's WPR table index and
+/// placement cursor. The caller provides the protected GPU base and the
+/// Falcon configuration word read from PMU register 0x10a108. Other records,
+/// the terminator, region allocation and authentication belong to the caller.
+pub fn write_pmu_entry(
+    firmware: PmuFirmware<'_>,
+    cursor: u32,
+    index: usize,
+    protected_base: u64,
+    hwcfg: u32,
+    output: &mut [u8],
+) -> Result<Placement, Error> {
+    // _nv028614rm selects the version-4, single-image layout on GP107.
+    if firmware.layout.len() != 0x3ac || word(firmware.layout, 8)? != 4 {
+        return Err(Error::Firmware);
+    }
+    let signature = signed_for(firmware.signature, FALCON_PMU)?;
+    let loader = Loader::parse(firmware.layout).map_err(|_| Error::Firmware)?;
+    let image_bytes = u32::try_from(firmware.image.len()).map_err(|_| Error::Firmware)?;
+    let app_end = loader
+        .app_start
+        .checked_add(loader.app_size)
+        .ok_or(Error::Firmware)?;
+    let code_end = loader
+        .code_offset
+        .checked_add(loader.code_size)
+        .ok_or(Error::Firmware)?;
+    let data_end = loader
+        .data_offset
+        .checked_add(loader.data_size)
+        .ok_or(Error::Firmware)?;
+    if app_end != image_bytes
+        || (loader.app_start | loader.code_offset | loader.data_offset | image_bytes) & 255 != 0
+        || loader.bootloader_size == 0
+        || loader.bootloader_size > loader.app_start
+        || loader.code_size == 0
+        || loader.data_size == 0
+        || code_end > loader.data_offset
+        || data_end > loader.app_size
+    {
+        return Err(Error::Firmware);
+    }
+    // _nv052146rm sets argv to the end of Falcon DMEM minus its 48-byte block.
+    let arguments = dmem_bytes(hwcfg)
+        .checked_sub(ARGUMENT_BYTES as u32)
+        .filter(|offset| *offset >= loader.data_size)
+        .ok_or(Error::Placement)?;
+    let mut entry = Entry::from_loader(
+        signature,
+        loader,
+        image_bytes,
+        Policy {
+            bootstrap_owner: BootstrapOwner::Seven,
+            falcon_3a2: false,
+            owner_513: false,
+        },
+    );
+    let placement = entry.place(cursor).map_err(|_| Error::Placement)?;
+    if protected_base & 255 != 0
+        || protected_base
+            .checked_add(u64::from(placement.next_offset))
+            .is_none()
+    {
+        return Err(Error::Placement);
+    }
+    let header_start = index.checked_mul(WPR_HEADER_BYTES).ok_or(Error::Output)?;
+    let header_end = header_start
+        .checked_add(WPR_HEADER_BYTES)
+        .ok_or(Error::Output)?;
+    let lsb = placement.lsb_offset as usize;
+    if header_end > lsb || placement.next_offset as usize > output.len() {
+        return Err(Error::Output);
+    }
+
+    let (headers, records) = output.split_at_mut(lsb);
+    entry
+        .write_headers(
+            &mut headers[header_start..header_end],
+            &mut records[..LSB_HEADER_BYTES],
+            true,
+        )
+        .map_err(|_| Error::Output)?;
+    let boot_start = placement.bootloader_data_offset as usize;
+    entry
+        .write_boot_descriptor(
+            protected_base,
+            0,
+            Some(arguments),
+            &mut output[boot_start..boot_start + BOOT_DESCRIPTOR_BYTES],
+        )
+        .map_err(|_| Error::Placement)?;
+    let image_start = placement.image_offset as usize;
+    for (destination, source) in output[image_start..image_start + firmware.image.len()]
+        .iter_mut()
+        .zip(firmware.image)
+    {
+        *destination = core::hint::black_box(*source);
+    }
+    Ok(placement)
+}
+
+#[cfg(test)]
+#[path = "gp107_pmu_wpr_tests.rs"]
+mod pmu_tests;
