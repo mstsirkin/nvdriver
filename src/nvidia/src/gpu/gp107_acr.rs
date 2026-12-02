@@ -26,8 +26,8 @@ pub struct AcrFirmware<'a> {
     stock_load: bool,
 }
 
-/// Raw GP107 OBJACR+0x1f0 assets from stock 580.178.04 bundle 0x1143150.
-/// The separate SEC2 bootloader is identical in the stock tagged bundle and
+/// Raw GP107 OBJACR+0x1f0 assets from NVIDIA driver 580.178.04 bundle 0x1143150.
+/// The separate SEC2 bootloader is identical in NVIDIA's tagged bundle and
 /// the installed GP107 Linux firmware container.
 pub struct StockLoad<'a> {
     pub image: &'a [u8],
@@ -132,7 +132,7 @@ impl<'a> AcrFirmware<'a> {
         })
     }
 
-    /// Decode the raw tagged stock HS image with the shared GP107 Linux
+    /// Decode NVIDIA's raw tagged high-security image with the shared GP107 Linux
     /// SEC2 bootloader container. Region and signature preparation then use
     /// the same code as the legacy Linux image.
     #[inline(never)]

@@ -16,7 +16,7 @@ use std::vec::Vec;
 const PMU_CURSOR: u32 = 0x56e00;
 const PMU_INDEX: usize = 4;
 const WPR_BASE: u64 = 0x1_2000_0000;
-// Captured at the stock GP107 PMU at boost acquire.
+// Captured from the GP107 PMU when NVIDIA's driver acquired boost.
 const HWCFG: u32 = 0x400e_0100;
 
 fn word(slice: &[u8], offset: usize) -> u32 {
@@ -186,7 +186,7 @@ fn pmu_entry_composes_with_matching_sec2() {
         [3, 2, 0, 7, u32::MAX]
     );
     assert_eq!([36, 60, 84].map(|off| word(&shadow, off)), [1, 0, 1]);
-    // Stock DMA contexts and DMEM argument offsets differ for the two Falcons.
+    // NVIDIA's firmware uses different DMA contexts and DMEM argument offsets for the two Falcons.
     for (header, payload, dma, args) in [(48, &pmu[1], 0, 0xffd0), (72, &sec2[1], 6, 0xff88)] {
         let lsb = word(&shadow, header + 4) as usize;
         let image = word(&shadow, lsb + 0xc0) as usize;
@@ -236,7 +236,7 @@ fn pmu_entry_composes_with_matching_sec2() {
             Ok(0x10_0000)
         );
         // The installed Linux GR images have shorter code sections than the
-        // stock driver images. The following Falcon image starts still match.
+        // images from NVIDIA's driver. The following Falcon image starts still match.
         for (index, (id, lsb, image, descriptor)) in [
             (4, 0x300, 0x1000, 0x38e00),
             (3, 0x39300, 0x3a000, 0x3dc00),

@@ -117,7 +117,7 @@ impl<'a> ClockThermal<'a> {
         out[8] = 1;
         out[DEVICE_HEADER_BYTES] = self.devices[0][0];
         // The stride-three VBIOS entry has no extended GPU device fields.
-        // The stock parser leaves those fields uninitialized, and the
+        // NVIDIA's parser leaves those fields uninitialized, and the
         // firmware's type-one constructor consumes only the base object.
         Ok(())
     }

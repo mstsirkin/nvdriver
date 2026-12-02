@@ -106,7 +106,7 @@ GP107_PMU_RECORDS = (
 )
 # GP107 SEC2 Falcon prepare selects bundle 0x11404c8. Its version-2
 # signature names PMU firmware version 2; the older Linux firmware sig-1
-# names PMU version 4. Keep the signed pair from the same stock driver.
+# names PMU version 4. Keep the signed pair from the same NVIDIA driver build.
 GP107_SEC2_BUNDLE = 0x11404c8
 GP107_SEC2_RECORDS = (
     (0x23, 0x1153af0, 0x36100, 0x159d1, 0xb),
@@ -115,7 +115,7 @@ GP107_SEC2_RECORDS = (
 )
 # The GP107 WPR manager also registers NVDEC (Falcon 4) and DPU (Falcon 1).
 # The DPU image and loader share a bundle, whereas both signatures are
-# separate records. The signature selection comes from the stock WPR nodes.
+# separate records. The signature selection comes from NVIDIA's WPR nodes.
 GP107_DPU_BUNDLE = 0x1146300
 GP107_DPU_RECORDS = (
     (0x23, 0x114c278, 0x11d00, 0x8e7a, 0xb),

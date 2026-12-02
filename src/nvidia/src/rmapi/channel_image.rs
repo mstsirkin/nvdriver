@@ -119,7 +119,7 @@ pub fn directory_words(
     sink(Op::Flush)
 }
 
-/// Client RAMFC words captured after stock `_nv028300rm` on GP107. The
+/// Client RAMFC words captured after NVIDIA's `_nv028300rm` on GP107. The
 /// caller zeroes RAMFC first and installs the driver's USERD pointer after
 /// this stage. Pascal has no Volta VEID or fault method buffer pointer here.
 pub fn gp107_ramfc(parameters: RamfcParameters, sink: &mut dyn FnMut(Op) -> NvStatus) -> NvStatus {

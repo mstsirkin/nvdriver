@@ -373,7 +373,7 @@ const PCI_COMMAND: u32 = 0x88004;
 const PCI_BUS_MASTER: u32 = 0x4;
 
 /// The framebuffer's SYS_MEMBAR target must remain mapped through PMU,
-/// GR, and FIFO teardown. Stock uses a zeroed, 32-bit-addressable page.
+/// GR, and FIFO teardown. NVIDIA's driver uses a zeroed, 32-bit-addressable page.
 struct ContextFlushPage {
     dma: LinuxDma,
     backing: Backing,
@@ -1025,7 +1025,7 @@ impl ScratchChannel {
         if status != 0 {
             return Err(status);
         }
-        // Stock FIFO post-load places the USERD array downwards at 64 KiB
+        // NVIDIA's FIFO post-load routine places the USERD array downwards at 64 KiB
         // alignment below the reserved final page of the BAR1 aperture.
         // The current BAR1 table builder owns one 512 MiB directory.
         if !aperture_bytes.is_power_of_two() || !(0x400000..=0x20000000).contains(&aperture_bytes) {
@@ -1858,7 +1858,7 @@ impl ActiveAcrCycle<'_> {
                 .map_err(|_| pmu_probe::ProbeError::Init(-28))?;
             self.flush = Some(ContextFlushPage::install(aperture.guard)
                 .map_err(pmu_probe::ProbeError::Init)?);
-            // Stock GP107 starts the PMU with the same MC engine enables as
+            // NVIDIA's GP107 driver starts the PMU with the same MC engine enables as
             // graphics startup. A cold device only has a subset enabled.
             self.state.enable_controller_engines(aperture.guard)
                 .map_err(pmu_probe::ProbeError::Init)?;
@@ -2104,7 +2104,7 @@ fn start_graphics(
     let channel = scratch.map(|instance| ScratchChannel::locate(aperture.guard, instance))
         .transpose()?;
     let graphics_mask = engine_pmc_mask(aperture.guard, 0)?;
-    // Stock Pascal _nv043609rm pulses GR and FIFO together before using
+    // NVIDIA's Pascal routine _nv043609rm pulses GR and FIFO together before using
     // a runlist. The idle check in locate precedes the FIFO reset.
     let mask = if channel.is_some() { graphics_mask | PMC_ENABLE_FIFO } else { graphics_mask };
     state.graphics_state = Some((mask, aperture.guard.read(PMC_ENABLE)?));
@@ -2115,7 +2115,7 @@ fn start_graphics(
     let _ = aperture.guard.read(PMC_ENABLE)?;
     unsafe { nv_rs_os_busy_us(2) };
     if let Some(prepared) = channel {
-        // Stock GP107 _nv043609rm enables the MC engines after the
+        // On GP107, NVIDIA's _nv043609rm enables the MC engines after the
         // FIFO/GR reset, before publishing graphics runlists.
         state.enable_controller_engines(aperture.guard)?;
         prepared.stage(aperture)?;

@@ -218,7 +218,7 @@ impl<'a> ClockDomains<'a> {
             *target = core::hint::black_box(index);
         }
 
-        // The stock performance policy reserves group 0 for MCLK and
+        // NVIDIA's performance policy reserves group 0 for MCLK and
         // numbers the other masters from 1 before assigning their slaves.
         let mut groups = [0; HAL.len()];
         let mut next_group = 1;

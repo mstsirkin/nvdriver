@@ -236,7 +236,7 @@ fn traced_argument_block_layout() {
 
 #[test]
 fn gp107_command_line_matches_stock_falcon_dmem() {
-    // Stock GP107 recorded PMU+0xd30 with Falcon HWCFG 0x400e0100.
+    // The GP107 capture with NVIDIA's driver recorded PMU+0xd30 with Falcon HWCFG 0x400e0100.
     // The fixture owns synthetic framebuffer addresses and register responses.
     let inputs = Inputs {
         instance_address: 0x1_1234_5000,

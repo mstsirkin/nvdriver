@@ -2311,7 +2311,7 @@ impl<A: RmAlloc> Table<A> {
             prev_group = Some(group.id);
             let listed = |channel: &&Channel| channel.on_runlist && channel.runlist == runlist;
             // On GP107, a standalone channel still has internal ownership
-            // state. Stock submits only the channel entry for that state.
+            // state. NVIDIA's driver submits only the channel entry for that state.
             if !gp107
                 || self
                     .members(group.client, group.handle)
@@ -2484,7 +2484,7 @@ impl<A: RmAlloc> Table<A> {
         self.submit_runlist(engine, group.gpu, group.runlist)
     }
 
-    /// 0x20801210 on a Pascal compute TSG. The stock handler resolves a channel
+    /// 0x20801210 on a Pascal compute TSG. NVIDIA's handler resolves a channel
     /// or group in the client's GR context, then quiesces a resident group before
     /// it changes MAIN. The graphics mode is independent of this compute path.
     #[inline(never)]

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Exercise the GP107 stock CUDA boost ABI while keeping one RM client open.
+/* Exercise NVIDIA's GP107 CUDA boost ABI while keeping one RM client open.
  * The caller can sample readback in response to the flushed phase markers.
  */
 #include <errno.h>
