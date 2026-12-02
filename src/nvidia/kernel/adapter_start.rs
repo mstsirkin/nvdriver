@@ -1878,7 +1878,8 @@ fn boot_maxwell_pascal_pre_gsp(
         let pmu_init = unsafe { nv_rs_gp107_pmu_init_probe() };
         let pmu_voltage = unsafe { nv_rs_gp107_pmu_voltage_probe() };
         let pmu_clock = unsafe { nv_rs_gp107_pmu_clock_probe() };
-        if (pmu_voltage && !(acr_probe && pmu_init)) || (pmu_clock && !pmu_voltage) {
+        let board_mode = acr_probe || crate::gp107_firmware::runtime_clock_enabled();
+        if (pmu_voltage && !(board_mode && pmu_init)) || (pmu_clock && !pmu_voltage) {
             return Err(-22);
         }
         let pmu_probe = if unsafe { nv_rs_gp107_pmu_firmware_probe() } {

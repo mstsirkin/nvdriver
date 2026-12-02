@@ -1916,6 +1916,10 @@ impl AcrState {
     }
 }
 
+pub(crate) fn runtime_clock_enabled() -> bool {
+    pmu_probe::runtime_clock_probe_enabled()
+}
+
 /// GPU allocations borrowed from the active firmware transaction. The RM
 /// engine must be unpublished and drained before the transaction restores VRAM.
 #[derive(Clone, Copy)]
