@@ -31,7 +31,7 @@ const GATING_REGISTERS: [u32; 4] = [
     pmu_ls_start::GATING_SECOND.0,
 ];
 
-const BOOT_REGISTERS: [(u32, u32); 14] = [
+const BOOT_REGISTERS: [(u32, u32); 15] = [
     (0x4c47_0110, pmu_ls_start::CPUCTL),
     (0x4c47_0111, pmu_ls_start::CPUCTL_ALIAS),
     (0x4c47_0112, pmu_irq_service::IRQSTAT),
@@ -46,6 +46,7 @@ const BOOT_REGISTERS: [(u32, u32); 14] = [
     (0x4c47_011b, GATING_REGISTERS[1]),
     (0x4c47_011c, GATING_REGISTERS[2]),
     (0x4c47_011d, GATING_REGISTERS[3]),
+    (0x4c47_011e, PMU + 0xe24),
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
