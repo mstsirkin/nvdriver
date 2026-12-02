@@ -720,3 +720,8 @@ static bool gp107_pmu_clock_probe;
 module_param(gp107_pmu_clock_probe, bool, 0400);
 MODULE_PARM_DESC(gp107_pmu_clock_probe, "Also validate GP107 PMU clock board-object uploads");
 bool nv_rs_gp107_pmu_clock_probe(void) { return gp107_pmu_clock_probe; }
+
+static bool gp107_pmu_voltage_transition_probe;
+module_param(gp107_pmu_voltage_transition_probe, bool, 0400);
+MODULE_PARM_DESC(gp107_pmu_voltage_transition_probe, "Verify GP107 PMU voltage actuation and restore the initial PWM duty during the clock diagnostic");
+bool nv_rs_gp107_pmu_voltage_transition_probe(void) { return gp107_pmu_voltage_transition_probe; }

@@ -21,6 +21,97 @@ pub const RAIL_GROUP_BYTES: usize = 0x20 + 32 * 0x50;
 pub const POLICY_GROUP_BYTES: usize = 0x10 + 32 * 0x20;
 pub const GROUP_BYTES: usize = DEVICE_GROUP_BYTES + RAIL_GROUP_BYTES + POLICY_GROUP_BYTES;
 
+/// GP107 source 4 names PTHERM VID PWM channel zero.
+pub const VID_PERIOD_REGISTER: u32 = 0x20340;
+pub const VID_DUTY_REGISTER: u32 = 0x20344;
+pub const VID_TRIGGER: u32 = 1 << 31;
+const VID_COUNT: u32 = 0xfff;
+
+pub struct ThermalVid {
+    period: u32,
+    min_uv: u32,
+    max_uv: u32,
+    base_uv: u32,
+    scale_uv: u32,
+}
+
+impl ThermalVid {
+    pub fn from_groups(groups: &[u8]) -> Result<Self, NvStatus> {
+        if groups.len() != GROUP_BYTES || groups[..3] != [1, 0xff, CLASS_DEVICE] {
+            return Err(invalid());
+        }
+        let rail = DEVICE_GROUP_BYTES + 0x20;
+        let start = DEVICES_OFFSET + usize::from(groups[rail + 0x10]) * DEVICE_BYTES;
+        let row = groups
+            .get(start..start + DEVICE_BYTES)
+            .filter(|_| start < DEVICE_GROUP_BYTES)
+            .ok_or_else(invalid)?;
+        let read = |offset| {
+            u32::from_le_bytes([
+                row[offset],
+                row[offset + 1],
+                row[offset + 2],
+                row[offset + 3],
+            ])
+        };
+        if row[0] != 3 || read(0x28) != 4 {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        let period = read(0x1c);
+        let min_uv = read(0xc);
+        let max_uv = read(0x10);
+        let base_uv = read(0x20);
+        let scale_uv = read(0x24);
+        if period == 0
+            || period > VID_COUNT
+            || min_uv == 0
+            || min_uv > base_uv
+            || base_uv > max_uv
+            || scale_uv == 0
+            || scale_uv > max_uv - base_uv
+        {
+            return Err(invalid());
+        }
+        Ok(Self {
+            period,
+            min_uv,
+            max_uv,
+            base_uv,
+            scale_uv,
+        })
+    }
+
+    pub fn expected_duty(&self, uv: u32) -> Result<u32, NvStatus> {
+        let offset = uv.checked_sub(self.base_uv).ok_or_else(invalid)?;
+        if !(self.min_uv..=self.max_uv).contains(&uv) || offset > self.scale_uv {
+            return Err(invalid());
+        }
+        let scaled = u64::from(offset) * u64::from(self.period);
+        let scale = u64::from(self.scale_uv);
+        if !scaled.is_multiple_of(scale) {
+            return Err(invalid());
+        }
+        Ok((scaled / scale) as u32)
+    }
+
+    /// Read the PWM command delivered to the regulator when its trigger
+    /// has cleared. This is independent of the PMU's cached rail voltage.
+    pub fn readback(&self, period: u32, duty: u32) -> Result<(u32, u32), NvStatus> {
+        let bus_error = |word| word == u32::MAX || word & 0xfff0_0000 == 0xbad0_0000;
+        if bus_error(period)
+            || bus_error(duty)
+            || period & VID_COUNT != self.period
+            || duty & VID_TRIGGER != 0
+            || duty & VID_COUNT > self.period
+        {
+            return Err(invalid());
+        }
+        let duty = duty & VID_COUNT;
+        let voltage = (u64::from(duty) * u64::from(self.scale_uv) / u64::from(self.period)) as u32;
+        Ok((duty, self.base_uv + voltage))
+    }
+}
+
 fn invalid() -> NvStatus {
     NvStatus::INVALID_ARGUMENT
 }
@@ -304,6 +395,13 @@ mod tests {
         let dir = std::path::PathBuf::from(std::env::var_os("GP107_STOCK_BOARD_GROUPS").unwrap());
         let mut output = [0u8; GROUP_BYTES];
         assert_eq!(serialize_groups(&rom, &mut output), Ok(()));
+        let vid = ThermalVid::from_groups(&output).unwrap();
+        for (uv, duty) in [(668_750, 59), (706_250, 65), (743_750, 71)] {
+            assert_eq!(vid.expected_duty(uv), Ok(duty));
+            assert_eq!(vid.readback(160, duty), Ok((duty, uv)));
+        }
+        assert_eq!(vid.readback(160, VID_TRIGGER | 65), Err(invalid()));
+        assert_eq!(vid.readback(0xbadf_1100, 0xbadf_1100), Err(invalid()));
         let (devices, rest) = output.split_at(DEVICE_GROUP_BYTES);
         let (rail, policy) = rest.split_at(RAIL_GROUP_BYTES);
         for (name, output) in [
