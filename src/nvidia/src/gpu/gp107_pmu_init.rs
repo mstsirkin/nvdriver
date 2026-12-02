@@ -78,6 +78,7 @@ pub fn verify<S: pmu_ls_start::Io + pmu_fbq::Io>(
     io: &mut S,
     inputs: &pmu_ls_start::Inputs,
     mut poll_delay: impl FnMut(),
+    after_init: impl FnOnce(&mut S, &mut pmu_fbq::Transport) -> Result<(), NvStatus>,
     stop: impl FnOnce(&mut S, &mut pmu_fbq::Transport) -> Result<(), NvStatus>,
 ) -> Result<Receipt, Error> {
     if inputs.surface_bytes != SURFACE_BYTES || inputs.instance_address & (PAGE - 1) != 0 {
@@ -94,6 +95,10 @@ pub fn verify<S: pmu_ls_start::Io + pmu_fbq::Io>(
             return Err(INVALID_STATE);
         }
         wait_init(io, &mut transport, &mut poll_delay)?;
+        transport.interrupt_entry = Some(pmu_irq_service::Gate::running(
+            pmu_irq_service::STATE_INIT_DONE,
+        ));
+        after_init(io, &mut transport)?;
         Ok(Receipt {
             arguments: load.arguments,
             falcon_value: transport.falcon_value(),
