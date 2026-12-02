@@ -28,3 +28,15 @@ RM allocation/control payload before/after calls, without changing arguments.
 These are real user/kernel interface observations, not a trace of kernel MMIO
 or proof that each observed command is necessary. Preserve capture truncation,
 read errors, cleanup state and original-driver status when interpreting them.
+
+GP107 CUDA clock readback
+
+cc -std=c11 -Wall -Wextra -Werror tests/hardware/gp107_cuda_clock.c -lcuda -o /tmp/gp107-clock
+python3 tests/hardware/gp107_cuda_controls.py capture --comm gp107-clock \
+  --log /tmp/gp107_cuda_clock.log /tmp/gp107_cuda_clock.json -- /tmp/gp107-clock
+
+The workload measures active SM cycles against the GPU timer on the selected
+Pascal GPU. The control capture also records CUDA's boost acquire and clear
+results. A frequency sample describes the kernel interval. Establish an
+independent baseline and check the control replies before attributing a clock
+change to a boost request.
