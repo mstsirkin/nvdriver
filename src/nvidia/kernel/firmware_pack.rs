@@ -11,6 +11,7 @@ const GV100: &[u8] = b"nvidia-rs/580.178.04/gv100.fw\0";
 const GM20X: &[u8] = b"nvidia-rs/580.178.04/gm20x.fw\0";
 const GP100: &[u8] = b"nvidia-rs/580.178.04/gp100.fw\0";
 const GP10X: &[u8] = b"nvidia-rs/580.178.04/gp10x.fw\0";
+const GP107_PMU: &[u8] = b"nvidia-rs/580.178.04/gp107-pmu.fw\0";
 
 unsafe extern "C" {
     fn nv_rs_firmware_request(
@@ -109,6 +110,11 @@ impl LoadedPack {
             ChipId::Gp102 | ChipId::Gp104 | ChipId::Gp106 | ChipId::Gp107 | ChipId::Gp108 => GP10X,
         };
         unsafe { Self::request_named(pci, path) }
+    }
+
+    /// Load the GP107 signed PMU firmware pack for this PCI function.
+    pub unsafe fn request_gp107_pmu(pci: *mut c_void) -> Result<Self, Error> {
+        unsafe { Self::request_named(pci, GP107_PMU) }
     }
 
     pub fn size(&self) -> usize {
