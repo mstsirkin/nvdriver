@@ -1,4 +1,4 @@
-//! GV100 PMU command and message transport over queues in the PMU surface.
+//! Light-secure PMU command and message transport over framebuffer queues.
 //!
 //! After the light-secure start the PMU and the driver exchange fixed-size
 //! elements that live in the surface the driver allocated (framebuffer
@@ -9,6 +9,10 @@
 //! | HPQ   | 0       | head 0x10a800          | 16 x 0x800 | 0x200          |
 //! | LPQ   | 1       | head 0x10a804          | 16 x 0x800 | 0x8200         |
 //! | MSGQ  | 2       | head 0x10a4c8, tail 0x10a4cc | 16 x 0x40 | 0x10200  |
+//!
+//! The table gives the GV100 register offsets. Stock GP107 selects command
+//! heads 0x10a4a0 and 0x10a4a4 from Falcon queue information populated by
+//! _nv052061rm. Both chips use the same surface layout and message registers.
 //!
 //! Original functions reproduced: the transport's message function
 //! _nv052433rm (INIT branch with _nv051847rm and _nv052416rm; reply branch
@@ -55,6 +59,8 @@ pub const BUILD_FIELDS: [u32; 2] = [0x1_0624, 0x1_0634];
 pub const BUILD_FIELD_BYTES: usize = 0x10;
 pub const HPQ_HEAD: u32 = 0x10_a800;
 pub const LPQ_HEAD: u32 = 0x10_a804;
+const GP107_HPQ_HEAD: u32 = 0x10_a4a0;
+const GP107_LPQ_HEAD: u32 = 0x10_a4a4;
 pub const MSGQ_HEAD: u32 = 0x10_a4c8;
 pub const MSGQ_TAIL: u32 = 0x10_a4cc;
 pub const INIT_MESSAGE_BYTES: usize = 0x3c;
@@ -97,6 +103,7 @@ pub enum Queue {
 }
 
 impl Queue {
+    /// The default GV100 register. A live transport uses its selected layout.
     pub const fn head(self) -> u32 {
         match self {
             Self::High => HPQ_HEAD,
@@ -332,6 +339,7 @@ struct Pending {
 }
 
 pub struct Transport {
+    command_heads: [u32; 2],
     memory: Option<CommandMemory>,
     ready: bool,
     failed: bool,
@@ -360,7 +368,19 @@ pub struct Transport {
 
 impl Default for Transport {
     fn default() -> Self {
+        Self::with_command_heads([HPQ_HEAD, LPQ_HEAD])
+    }
+}
+
+impl Transport {
+    /// The stock GP107 framebuffer queues use the Pascal command doorbells.
+    pub fn for_gp107() -> Self {
+        Self::with_command_heads([GP107_HPQ_HEAD, GP107_LPQ_HEAD])
+    }
+
+    fn with_command_heads(command_heads: [u32; 2]) -> Self {
         Self {
+            command_heads,
             memory: None,
             ready: false,
             failed: false,
@@ -378,9 +398,14 @@ impl Default for Transport {
             interrupt_entry: None,
         }
     }
-}
 
-impl Transport {
+    pub fn command_head(&self, queue: Queue) -> u32 {
+        match queue {
+            Queue::High => self.command_heads[0],
+            Queue::Low => self.command_heads[1],
+        }
+    }
+
     pub fn is_ready(&self) -> bool {
         self.ready
     }
@@ -547,7 +572,7 @@ impl Transport {
                 let target = reply.get_mut(..pending.bytes).ok_or(INVALID_STATE)?;
                 io.surface_read(source, target)?;
             }
-            io.read32(pending.queue.head())?;
+            io.read32(self.command_head(pending.queue))?;
             if let Some(memory) = self.memory.as_mut() {
                 memory
                     .release(u32::from(pending.heap_offset))
@@ -657,9 +682,10 @@ impl Transport {
             _ => return Err(NOT_SUPPORTED),
         };
         self.last_sequence = sequence;
-        let index = io.read32(queue.head())?;
-        io.read32(queue.head())?;
-        io.read32(queue.head())?;
+        let head = self.command_head(queue);
+        let index = io.read32(head)?;
+        io.read32(head)?;
+        io.read32(head)?;
         if index >= ELEMENTS {
             return Err(INVALID_STATE);
         }
@@ -668,7 +694,7 @@ impl Transport {
                 .ok_or(INVALID_STATE)?;
         io.surface_write_command(queue.offset() + index * COMMAND_ELEMENT, &header, request)?;
         io.bus_flush()?;
-        io.write32(queue.head(), (index + 1) % ELEMENTS)?;
+        io.write32(head, (index + 1) % ELEMENTS)?;
         self.pending = Some(Pending {
             queue,
             sequence,
