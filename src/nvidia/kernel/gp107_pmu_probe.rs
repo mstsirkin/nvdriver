@@ -323,12 +323,75 @@ impl BoardGroups {
             Self::upload_group(io, transport, 0x14, group.class, group.offset,
                 group.scratch, payload, 0x4c47_019f + index as u32)?;
         }
+        let mut vf_points = None;
         for group in &CLOCK_GROUPS {
             let (payload, tail) = rest.split_at(group.bytes);
             rest = tail;
             Self::upload_group(io, transport, 0x0d, group.class, group.offset,
                 group.scratch, payload, 0x4c47_0190 + u32::from(group.class))?;
+            if group.class == 5 {
+                vf_points = Some(payload);
+            }
         }
+        Self::verify_clock_curve(io, transport, vf_points.ok_or(INVALID_STATE)?)
+    }
+
+    #[inline(never)]
+    fn verify_clock_curve(
+        io: &mut ProbeIo<'_, '_>, transport: &mut pmu_fbq::Transport, points: &[u8],
+    ) -> Result<(), NvStatus> {
+        let mut status = ImageBuffer::allocate(gp107_clock_points::STATUS_BYTES)
+            .map_err(|_| NvStatus::INSUFFICIENT_RESOURCES)?;
+        gp107_clock_points::serialize_status(points, status.bytes_mut())?;
+        Self::set_vfe_active(io, transport, true)?;
+        let evaluated = Self::read_clock_curve(io, transport, status.bytes_mut());
+        let disabled = Self::set_vfe_active(io, transport, false);
+        evaluated.and(disabled)
+    }
+
+    fn set_vfe_active(
+        io: &mut ProbeIo<'_, '_>, transport: &mut pmu_fbq::Transport, enabled: bool,
+    ) -> Result<(), NvStatus> {
+        // _nv050799rm uses the legacy PERF VFE load RPC. The Falcon runs
+        // 0x26e39 synchronously on enable to refresh the initial VF curve.
+        let mut request = [0u8; 0x14];
+        request[1] = 0x13;
+        request[2] = 2;
+        request[0x10] = u8::from(enabled);
+        let status = transport.execute(io, &mut request)?;
+        io.note(if enabled { 0x4c47_0199 } else { 0x4c47_019c }, status.0);
+        if status == NvStatus::OK { Ok(()) } else { Err(status) }
+    }
+
+    #[inline(never)]
+    fn read_clock_curve(
+        io: &mut ProbeIo<'_, '_>, transport: &mut pmu_fbq::Transport, surface: &mut [u8],
+    ) -> Result<(), NvStatus> {
+        use pmu_fbq::{Io, Queue};
+        const OFFSET: u32 = 0x0b8c50;
+        let count = u16::from_le_bytes([surface[4], surface[5]]);
+        if count == 0 {
+            return Err(INVALID_STATE);
+        }
+        io.surface_write(OFFSET, surface)?;
+        // _nv012207rm selects copy-out for the separate class 05 status
+        // surface. The request header carries the SET group's object mask.
+        let mut request = pmu_volt::build_volt_boardobjgrp_set_rpc(5);
+        request[1] = 0x0d;
+        request[0x11] = 1;
+        let status = transport.execute_with_scratch(io, Queue::Low, &mut request, 0x110)?;
+        io.note(0x4c47_019a, status.0);
+        if status != NvStatus::OK {
+            return Err(status);
+        }
+        io.surface_read(OFFSET, surface)?;
+        for index in 0..usize::from(count) {
+            gp107_clock_points::evaluated_point(surface, index)?;
+        }
+        io.note(0x4c47_019b, u32::from(count));
+        let first = gp107_clock_points::evaluated_point(surface, 0)?;
+        io.note(0x4c47_019d, u32::from(first.frequency_mhz));
+        io.note(0x4c47_019e, first.voltage_uv);
         Ok(())
     }
 
