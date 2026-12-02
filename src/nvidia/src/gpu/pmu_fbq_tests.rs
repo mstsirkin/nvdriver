@@ -17,6 +17,7 @@ struct Model {
     checks: Vec<u32>,
     replies: Vec<Reply>,
     passes: u32,
+    reply_queue: (Queue, u32),
 }
 
 impl Model {
@@ -28,6 +29,7 @@ impl Model {
             checks: Vec::new(),
             replies: Vec::new(),
             passes: 0,
+            reply_queue: (Queue::Low, LPQ_HEAD),
         }
     }
 
@@ -144,8 +146,9 @@ impl Io for Model {
         else {
             return Ok(false);
         };
-        let index = (self.registers[&LPQ_HEAD] + ELEMENTS - 1) % ELEMENTS;
-        let start = (LPQ_OFFSET + index * COMMAND_ELEMENT) as usize;
+        let (queue, head) = self.reply_queue;
+        let index = (self.registers[&head] + ELEMENTS - 1) % ELEMENTS;
+        let start = (queue.offset() + index * COMMAND_ELEMENT) as usize;
         let sequence = self.surface[start + 0xb];
         self.surface[start + 0x18] = 0;
         self.surface[start + 0x19] = reply.4;
@@ -228,6 +231,40 @@ fn traced_layout_and_request_bytes() {
 }
 
 #[test]
+fn gp107_requests_use_the_pascal_command_heads() {
+    for (queue, register) in [(Queue::High, 0x10_a4a0), (Queue::Low, 0x10_a4a4)] {
+        let mut transport = Transport::for_gp107();
+        let mut model = Model::new(0);
+        model.registers.remove(&LPQ_HEAD);
+        model.registers.insert(register, 0);
+        model.reply_queue = (queue, register);
+        model.surface[MSGQ_OFFSET as usize..][..MESSAGE_ELEMENT as usize]
+            .copy_from_slice(&init_message(&BTreeMap::new()));
+        assert_eq!(transport.receive_init(&mut model), Ok(NvStatus::OK));
+        model.replies.push((1, 1, 1, 0, 0, 0, 4));
+
+        let mut request = region_request(1, 0);
+        assert_eq!(
+            transport.execute_on(&mut model, queue, &mut request),
+            Ok(NvStatus::OK)
+        );
+        assert_eq!(request[0x10], 0x77);
+        assert_eq!(model.registers[&register], 1);
+        assert_eq!(model.registers[&MSGQ_TAIL], 2);
+        assert!(!model.registers.contains_key(&HPQ_HEAD));
+        assert!(!model.registers.contains_key(&LPQ_HEAD));
+        assert_eq!(
+            model
+                .trace
+                .iter()
+                .filter(|event| event.starts_with(&format!("r:{register:x}:")))
+                .count(),
+            4,
+        );
+    }
+}
+
+#[test]
 fn message_element_checks() {
     let message = reply_message(3, (1, 1, 7, 2, 0, 0, 4));
     let parsed = MessageElement::parse(&message);
@@ -282,6 +319,30 @@ fn ready() -> (Model, Transport) {
     model.registers.insert(MSGQ_HEAD, 1);
     model.trace.clear();
     (model, transport)
+}
+
+#[test]
+fn acr_region_registration_reuses_an_acknowledged_region() {
+    let (mut model, mut transport) = ready();
+    model.replies.push((1, 1, 1, 0, 0, 0, 4));
+    assert_eq!(
+        transport.register_region(&mut model, (1, 0)),
+        Ok(NvStatus::OK)
+    );
+    assert!(transport.region_sent());
+    model.trace.clear();
+    assert_eq!(
+        transport.register_region(&mut model, (1, 0)),
+        Ok(NvStatus::OK)
+    );
+    assert!(model.trace.is_empty());
+
+    transport.shut_down();
+    assert!(!transport.region_sent());
+    assert_eq!(
+        transport.register_region(&mut model, (1, 0)),
+        Err(NOT_READY)
+    );
 }
 
 #[test]
