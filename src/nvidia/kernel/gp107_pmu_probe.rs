@@ -338,6 +338,17 @@ impl pmu_ls_start::Io for ProbeIo<'_, '_> {
             &self.tables.bytes()[(2 * PAGE) as usize..],
         )
         .map_err(|_| IO_ERROR)?;
+        // The Falcon was bound before these directories and PTEs were
+        // installed. Flush the CPU writes and invalidate this GP100 PDB
+        // before the PMU can fetch or DMA through the new mapping.
+        self.flush_instance()?;
+        super::invalidate_context_table(
+            self.aperture.guard,
+            self.framebuffer.instance + PAGE,
+            false,
+        ).map_err(|error| {
+            if error == -110 { pmu_ls_start::TIMEOUT } else { IO_ERROR }
+        })?;
         write_image(
             self.aperture, address + pmu_ls_start::SURFACE_ADDRESS_OFFSET, &address.to_le_bytes(),
         )
