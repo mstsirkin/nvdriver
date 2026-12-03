@@ -200,6 +200,17 @@ def parse_args(argv=None):
 
 def main(argv=None) -> int:
     arguments = parse_args(argv)
+    destinations = [arguments.out, arguments.manifest]
+    if arguments.family == "all":
+        destinations.extend(arguments.out.parent / f"{family}.fw"
+                            for family in LEGACY_FAMILY_BUNDLES)
+    elif arguments.family in LEGACY_FAMILY_BUNDLES:
+        destinations = [arguments.out.parent / f"{arguments.family}.fw"]
+    resolved_destinations = {path.resolve() for path in destinations}
+    if len(resolved_destinations) != len(destinations):
+        raise SystemExit("firmware container and manifest output paths must be distinct")
+    if arguments.rm_object.resolve() in resolved_destinations:
+        raise SystemExit("firmware outputs must not replace the source object")
     if not arguments.rm_object.is_file():
         raise SystemExit(
             f"kernel object not found: {arguments.rm_object}\n"
