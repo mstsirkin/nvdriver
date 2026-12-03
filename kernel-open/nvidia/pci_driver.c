@@ -131,8 +131,7 @@ static void nv_rs_remove(struct pci_dev *pdev)
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
     if (!owner) return;
-    /* No engines/IRQs are active during current preparation. Future runtime
-     * must quiesce them before this final driver-reference handoff. */
+    nv_rs_gpu_owner_begin_remove(owner);
     nv_rs_hwmon_unregister(pdev);
     nv_rs_rmapi_node_gpu_remove(pdev);
     pci_set_drvdata(pdev, NULL);
@@ -424,12 +423,50 @@ static const struct pci_device_id nv_rs_ids[] = {
       .class_mask = 0xff0000 },
     {0}
 };
+static ssize_t prepare_remove_store(struct device *dev,
+                                    struct device_attribute *attr,
+                                    const char *buf, size_t count)
+{
+    int status;
+
+    if (!sysfs_streq(buf, "1"))
+        return -EINVAL;
+    status = nv_rs_gpu_owner_prepare_remove(dev_get_drvdata(dev));
+    if (status)
+        return status;
+    return count;
+}
+static DEVICE_ATTR_WO(prepare_remove);
+
+static struct attribute *nv_rs_attrs[] = {
+    &dev_attr_prepare_remove.attr,
+    NULL,
+};
+
+static umode_t nv_rs_attrs_visible(struct kobject *kobj, struct attribute *attr, int index)
+{
+    struct device *dev = kobj_to_dev(kobj);
+
+    return nv_rs_gpu_owner_is_gp107(dev_get_drvdata(dev)) ? attr->mode : 0;
+}
+
+static const struct attribute_group nv_rs_attr_group = {
+    .attrs = nv_rs_attrs,
+    .is_visible = nv_rs_attrs_visible,
+};
+
+static const struct attribute_group *nv_rs_dev_groups[] = {
+    &nv_rs_attr_group,
+    NULL,
+};
+
 /* No MODULE_DEVICE_TABLE: do not autoload/compete for devices by product list. */
 static struct pci_driver nv_rs_driver = {
     .name = "nvidia_rs", .id_table = nv_rs_ids,
     .probe = nv_rs_probe, .remove = nv_rs_remove,
     .shutdown = nv_rs_shutdown,
     .err_handler = &nv_rs_err_handlers,
+    .dev_groups = nv_rs_dev_groups,
 #ifdef CONFIG_PM
     .driver.pm = &nv_rs_pm_ops,
 #endif

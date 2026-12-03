@@ -3827,6 +3827,7 @@ void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev)
 #ifdef CONFIG_PROC_FS
     struct proc_dir_entry *caps_dir = NULL;
 #endif
+    bool retired, dma_quiesced = false;
     int minor;
     if (!nv_rs_rmapi_state)
         return;
@@ -3864,8 +3865,10 @@ void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev)
         nv_rs_rmapi_revoke_gpu_userd(minor, generation);
         wait_event(nv_rs_rmapi_owner_wq, nv_rs_rmapi_node_start_idle(minor));
     }
-    if (nv_rs_gpu_owner_runtime_stop_for_remove(owner) ||
-        nv_rs_gpu_owner_quiesce_retained_dma(owner)) {
+    retired = nv_rs_gpu_owner_runtime_stop_for_remove(owner);
+    if (nv_rs_gpu_owner_is_gp107(owner))
+        dma_quiesced = nv_rs_gpu_owner_quiesce_retained_dma(owner);
+    if (retired || dma_quiesced) {
         nv_rs_rmapi_allocs_unmap_dev(&pdev->dev);
         nv_rs_uvm_unmap_gpu_dev(&pdev->dev);
     } else {

@@ -66,6 +66,9 @@ void nv_rs_nvlink_hshub_log(u32 gpu_id, u32 peer_id, u32 link_mask, u32 cfg0, u3
 int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner);
 bool nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner);
 bool nv_rs_gpu_owner_runtime_stop_for_remove(struct nv_rs_gpu_owner *owner);
+bool nv_rs_gpu_owner_is_gp107(struct nv_rs_gpu_owner *owner);
+int nv_rs_gpu_owner_prepare_remove(struct nv_rs_gpu_owner *owner);
+void nv_rs_gpu_owner_begin_remove(struct nv_rs_gpu_owner *owner);
 bool nv_rs_gpu_owner_gp107_runtime_retired(struct nv_rs_gpu_owner *owner);
 bool nv_rs_gpu_owner_quiesce_retained_dma(struct nv_rs_gpu_owner *owner);
 bool nv_rs_runtime_is_current(struct nv_rs_pci *pci);
