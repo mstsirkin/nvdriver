@@ -2262,6 +2262,7 @@ fn park_legacy_runtime(pci: *mut core::ffi::c_void) {
         fn nv_rs_runtime_park_wait(pci: *mut core::ffi::c_void) -> i32;
         fn nv_rs_runtime_gr_reset_complete(pci: *mut core::ffi::c_void, rc: i32);
         fn nv_rs_runtime_hshub_complete(pci: *mut core::ffi::c_void, rc: i32);
+        fn nv_rs_runtime_complete_clock_request(pci: *mut core::ffi::c_void, status: u32);
     }
     unsafe {
         loop {
@@ -2269,6 +2270,7 @@ fn park_legacy_runtime(pci: *mut core::ffi::c_void) {
                 1 => nv_rs_runtime_gr_reset_complete(pci, -95),
                 2 => crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None),
                 3 => nv_rs_runtime_hshub_complete(pci, -95),
+                4 => nv_rs_runtime_complete_clock_request(pci, 0x56),
                 _ => break,
             }
         }
