@@ -2555,11 +2555,8 @@ impl LiveEngine {
             for &(offset, value) in &crate::gp107_firmware::CLONED_CONTEXT_HEADER {
                 self.pramin_write32(address + offset as u64, value);
             }
-            self.pramin_write32(address + GP107_MAIN_COMPUTE_PREEMPTION_OFFSET, mode as u32);
             self.pramin_zero(address + image_bytes, mapping_bytes - image_bytes);
-            self.flush_bus();
-            return self.pramin_read32(address + GP107_MAIN_COMPUTE_PREEMPTION_OFFSET)
-                == mode as u32;
+            return self.gp107_program_main_compute_preemption(address, mode);
         }
         match self.scrub_ce_copy(address, self.gr_ctx_vram, image_bytes, runlists) {
             ScrubCeOutcome::Done => true,
@@ -3167,6 +3164,16 @@ impl LiveEngine {
             .and_then(|_| self.read_pci_checked(PRAMIN_BASE + (phys & 0xffff)));
         self.write_pascal_register(PRAMIN_WIN_REG, saved).ok()?;
         (self.read_pascal_register(PRAMIN_WIN_REG as u32) == Some(saved)).then_some(word).flatten()
+    }
+
+    fn gp107_program_main_compute_preemption(&self, main: u64, mode: ComputePreemptMode) -> bool {
+        write_pramin_word_verified(
+            main + GP107_MAIN_COMPUTE_PREEMPTION_OFFSET,
+            mode as u32,
+            |reg| self.read_pci_checked(reg),
+            |reg, value| self.write_pascal_register(reg, value).is_ok(),
+            || self.flush_pascal_bar1().is_ok(),
+        )
     }
 
     #[inline(never)]
@@ -4057,6 +4064,28 @@ fn preempt_wait_loop(
     }
 }
 
+fn write_pramin_word_verified(
+    phys: u64,
+    value: u32,
+    mut read: impl FnMut(u64) -> Option<u32>,
+    mut write: impl FnMut(u64, u32) -> bool,
+    mut flush: impl FnMut() -> bool,
+) -> bool {
+    let Some(saved) = read(PRAMIN_WIN_REG).filter(|&v| v != u32::MAX && v >> 20 != 0xbad) else {
+        return false;
+    };
+    let window = (phys >> 16) as u32;
+    let data = PRAMIN_BASE + (phys & 0xffff);
+    let verified = write(PRAMIN_WIN_REG, window)
+        && read(PRAMIN_WIN_REG) == Some(window)
+        && write(data, value)
+        && flush()
+        && read(PRAMIN_WIN_REG) == Some(window)
+        && read(data) == Some(value);
+    let restored = write(PRAMIN_WIN_REG, saved) && read(PRAMIN_WIN_REG) == Some(saved);
+    verified && restored
+}
+
 impl Engine for LiveEngine {
     fn present(&self, gpu: u32) -> bool {
         self.active && self.gpu_id == gpu
@@ -4710,10 +4739,7 @@ impl Engine for LiveEngine {
         else {
             return status::INVALID_STATE;
         };
-        let address = ctx.vram + GP107_MAIN_COMPUTE_PREEMPTION_OFFSET;
-        self.pramin_write32(address, mode as u32);
-        self.flush_bus();
-        if self.pramin_read32(address) != mode as u32 {
+        if !self.gp107_program_main_compute_preemption(ctx.vram, mode) {
             return status::INVALID_STATE;
         }
         status::OK
@@ -6366,6 +6392,70 @@ impl Engine for LiveEnginePool {
 mod tests {
     use super::*;
     use core::cell::Cell;
+
+    #[test]
+    fn gp107_pramin_verifies_zero_and_rejects_failed_transactions() {
+        let saved_window = 2;
+        let selected_window = 1;
+        let address = 0x1_0084;
+        let aperture = PRAMIN_BASE + 0x84;
+
+        for failure in 0..=10 {
+            let step = Cell::new(0);
+            let window = Cell::new(saved_window);
+            let data = Cell::new(2u32);
+            let data_writes = Cell::new(0);
+            let restore_attempts = Cell::new(0);
+            let advance = || {
+                let next = step.get() + 1;
+                step.set(next);
+                next
+            };
+            let verified = write_pramin_word_verified(
+                address,
+                0,
+                |reg| {
+                    if advance() == failure {
+                        return None;
+                    }
+                    match reg {
+                        PRAMIN_WIN_REG => Some(window.get()),
+                        _ if reg == aperture => Some(data.get()),
+                        _ => panic!("unexpected read"),
+                    }
+                },
+                |reg, value| {
+                    if reg == PRAMIN_WIN_REG && value == saved_window {
+                        restore_attempts.set(restore_attempts.get() + 1);
+                    }
+                    if advance() == failure {
+                        return false;
+                    }
+                    match reg {
+                        // Also model a posted selection write that reports success
+                        // but leaves the saved window selected.
+                        PRAMIN_WIN_REG if value == selected_window && failure == 10 => {}
+                        PRAMIN_WIN_REG => window.set(value),
+                        _ if reg == aperture => {
+                            assert_eq!(window.get(), selected_window);
+                            data_writes.set(data_writes.get() + 1);
+                            data.set(value);
+                        }
+                        _ => panic!("unexpected write"),
+                    }
+                    true
+                },
+                || advance() != failure,
+            );
+            assert_eq!(verified, failure == 0, "failed access {failure}");
+            assert_eq!(restore_attempts.get(), u32::from(failure != 1));
+            if matches!(failure, 0 | 5..=9) {
+                assert_eq!(data.get(), 0);
+            } else {
+                assert_eq!(data_writes.get(), 0);
+            }
+        }
+    }
 
     #[test]
     fn preempt_wait_honors_manual_timeout_budget_and_default() {
