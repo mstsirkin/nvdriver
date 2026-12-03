@@ -297,26 +297,34 @@ u64 nv_rs_uvm_cpu_to_dma(u32 gpu_id, void *cpu_ptr)
     dev = nv_rs_uvm_dev_get(gpu_id);
     if (!dev)
         return (u64)PFN_PHYS(page_to_pfn(page));
-    /* Hold a page reference across the lifetime of the DMA mapping so concurrent
-     * page release cannot reuse the page before dma_unmap_page() completes. */
+    mutex_lock(&nv_rs_uvm_cpu_dma_lock);
+    if (!nv_rs_rmapi_gpu_device_live(gpu_id, dev))
+        goto put_dev;
+    /* Hold a page reference until DMA is unmapped or the backing is retained. */
     get_page(page);
     dma = dma_map_page(dev, page, 0, PAGE_SIZE, DMA_BIDIRECTIONAL);
-    if (dma_mapping_error(dev, dma)) {
-        put_page(page);
-        put_device(dev);
-        return 0;
+    if (!dma_mapping_error(dev, dma)) {
+        rc = nv_rs_uvm_dma_insert(cpu_ptr, page, gpu_id, dev, (u64)dma, &existing);
+        if (rc == 0) {
+            mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
+            return (u64)dma;
+        }
+        if (rc != 1)
+            existing = 0;
+        dma_unmap_page(dev, dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
     }
-
-    mutex_lock(&nv_rs_uvm_cpu_dma_lock);
-    rc = nv_rs_uvm_dma_insert(cpu_ptr, page, gpu_id, dev, (u64)dma, &existing);
-    mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
-    if (rc == 0)
-        return (u64)dma;
-
-    dma_unmap_page(dev, dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
     put_page(page);
+put_dev:
+    mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
     put_device(dev);
-    return rc == 1 ? existing : 0;
+    return existing;
+}
+
+static void nv_rs_uvm_unmap_dma_record(const struct nv_rs_uvm_cpu_dma_record *rec)
+{
+    dma_unmap_page(rec->dev, (dma_addr_t)rec->dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
+    put_page(rec->page);
+    put_device(rec->dev);
 }
 
 static void nv_rs_uvm_unmap_cpu_dma(void *cpu_ptr)
@@ -325,42 +333,25 @@ static void nv_rs_uvm_unmap_cpu_dma(void *cpu_ptr)
 
     if (!cpu_ptr)
         return;
-    for (;;) {
-        bool found;
-
-        mutex_lock(&nv_rs_uvm_cpu_dma_lock);
-        found = nv_rs_uvm_dma_pop_cpu(cpu_ptr, &rec);
-        mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
-        if (!found)
-            break;
-        dma_unmap_page(rec.dev, (dma_addr_t)rec.dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
-        put_page(rec.page);
-        put_device(rec.dev);
-    }
+    mutex_lock(&nv_rs_uvm_cpu_dma_lock);
+    while (nv_rs_uvm_dma_pop_cpu(cpu_ptr, &rec))
+        nv_rs_uvm_unmap_dma_record(&rec);
+    mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
 }
 
-void nv_rs_uvm_unmap_gpu_dev(struct device *dev)
+void nv_rs_uvm_retire_gpu_dma(struct device *dev, bool dma_quiesced)
 {
     struct nv_rs_uvm_cpu_dma_record rec;
     u32 dead_head;
 
-    if (!dev)
-        return;
     mutex_lock(&nv_rs_uvm_cpu_dma_lock);
     dead_head = nv_rs_uvm_dma_detach_dev(dev);
-    mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
-    while (dead_head) {
-        bool found;
-
-        mutex_lock(&nv_rs_uvm_cpu_dma_lock);
-        found = nv_rs_uvm_dma_pop_detached(&dead_head, &rec);
-        mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
-        if (!found)
-            break;
-        dma_unmap_page(rec.dev, (dma_addr_t)rec.dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
-        put_page(rec.page);
-        put_device(rec.dev);
+    while (nv_rs_uvm_dma_pop_detached(&dead_head, &rec)) {
+        /* An unfenced GPU may still use this page. Keep its reference. */
+        if (dma_quiesced)
+            nv_rs_uvm_unmap_dma_record(&rec);
     }
+    mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
 }
 
 void nv_rs_uvm_write32(void *cpu_ptr, u32 offset, u32 val)

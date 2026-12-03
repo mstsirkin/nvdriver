@@ -27,6 +27,10 @@ void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev);
 void nv_rs_rmapi_revoke_runtime_userd(u32 gpu_id, bool pm_lost);
 void nv_rs_rmapi_runtime_userd_ready(u32 gpu_id, bool verified_pm_resume);
 struct device *nv_rs_rmapi_gpu_device_get(u32 gpu_id);
+bool nv_rs_rmapi_gpu_device_live(u32 gpu_id, struct device *dev);
+#ifdef NV_RS_PCI_TEST_EDU
+int nv_rs_rmapi_test_retained_dma(struct device *dev, u32 gpu_id);
+#endif
 void nv_rs_rmapi_file_post(u64 owner);
 void nv_rs_rmapi_gpu_negotiate_dma(u32 gpu_id, unsigned int bits);
 void nv_rs_rmapi_update_power_telemetry(u32 gpu_id, u8 idle_mode, u64 transitions,
