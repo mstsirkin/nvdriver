@@ -6531,6 +6531,7 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
 #ifdef CONFIG_PROC_FS
     struct proc_dir_entry *caps_dir = NULL;
 #endif
+    bool retired, dma_quiesced = false;
     int minor;
     if (!nv_rs_rmapi_state)
         return;
@@ -6591,12 +6592,12 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
         nv_rs_rmapi_revoke_gpu_plat_io(minor, generation);
         wait_event(nv_rs_rmapi_owner_wq, nv_rs_rmapi_node_start_idle(minor));
     }
-    if (nv_rs_gpu_owner_runtime_stop_for_remove(owner) ||
-        nv_rs_gpu_owner_quiesce_retained_dma(owner)) {
-        if (dev) {
-            nv_rs_rmapi_allocs_unmap_dev(dev);
-            nv_rs_uvm_unmap_gpu_dev(dev);
-        }
+    retired = nv_rs_gpu_owner_runtime_stop_for_remove(owner);
+    if (nv_rs_gpu_owner_is_gp107(owner))
+        dma_quiesced = nv_rs_gpu_owner_quiesce_retained_dma(owner);
+    if (dev && (retired || dma_quiesced)) {
+        nv_rs_rmapi_allocs_unmap_dev(dev);
+        nv_rs_uvm_unmap_gpu_dev(dev);
     } else if (dev) {
         dev_err(dev, "nvidia_rs: retaining DMA mappings after unverified GPU retirement\n");
     }
