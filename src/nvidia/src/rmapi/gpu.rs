@@ -3055,6 +3055,10 @@ impl GpuFacts {
             .display_fuse
             .or_else(|| self.is_gv11b().then_some(DisplayFuse { jtag: 0, fuse: 1 }))?;
         Some(match self.ce {
+            CeState::Loaded(mapping) if self.is_quadro_p2000_mobile() => {
+                // Keep the class database consistent with the four reported logical CEs.
+                Stage::Loaded(fuse, mapping.stubbed() & !0x0f)
+            }
             CeState::Loaded(mapping) => kernel_ce::stage(fuse, &mapping),
             // With the mapping unknown the class list is taken as unaffected, which holds
             // unless every copy engine is stubbed.
@@ -3090,6 +3094,10 @@ impl GpuFacts {
     /// The board's power policy envelope (`nvml_ctrl::pwr_limits_for_board`).
     pub fn pwr_limits(&self) -> crate::rmapi::nvml_ctrl::PwrLimits {
         crate::rmapi::nvml_ctrl::pwr_limits_for_board(self.arch(), self.pci_device_id)
+    }
+
+    fn is_quadro_p2000_mobile(&self) -> bool {
+        self.pci_device_id == 0x1cba_10de && matches!(self.arch(), [0x130, 7, _])
     }
     /// Any pre-GSP GPU (Maxwell GM10x/GM20x, Pascal GP100..GP108, Volta GV100, Xavier GV11B).
     pub fn is_pre_gsp(&self) -> bool {
@@ -10693,6 +10701,16 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 );
                 status::OK
             }
+            CMD_CE_ALL_CAPS
+                if gpu.swept && gpu.is_quadro_p2000_mobile() && gpu.ce != CeState::NotLoaded =>
+            {
+                clear(params);
+                // NVIDIA reports two shared graphics CEs and two bidirectional async CEs.
+                put(params, 0, 0x03e3_03e3);
+                put(params, 4, 0x03e0_03e0);
+                put(params, 0x80, 0x0f);
+                status::OK
+            }
             CMD_CE_ALL_CAPS => match gpu.ce {
                 CeState::Loaded(mapping) => {
                     ce_all_caps_for_arch(gpu.arch(), gpu.active_nvlink_mask, &mapping, params)
@@ -11082,10 +11100,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_HOST_CAPS => host_caps(&system, &gpu.props, params),
             CMD_ENGINES => {
                 let stage = gpu.engine_stage();
+                let p2000_mobile = gpu.swept && gpu.is_quadro_p2000_mobile();
                 // The handler takes the GPU's device lock itself (`_nv054100rm`), which
                 // fails for a GPU that gpumgrGetGpu no longer returns.
                 if self.gpus.instance_of(entry.gpu_id).is_none() {
                     return status::INVALID_DEVICE;
+                }
+                if p2000_mobile {
+                    return kernel_ce::quadro_p2000_mobile_engines(params);
                 }
                 match stage {
                     Some(stage) => kernel_ce::engines(stage, params),
