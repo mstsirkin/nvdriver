@@ -33,7 +33,11 @@
 #else
 #include <asm/unaligned.h>
 #endif
-void nv_rs_uvm_unmap_gpu_dev(struct device *dev) { (void)dev; }
+void nv_rs_uvm_retire_gpu_dma(struct device *dev, bool dma_quiesced)
+{
+    (void)dev;
+    (void)dma_quiesced;
+}
 void *nv_rs_uvm_kvzalloc(size_t size);
 void nv_rs_uvm_kvfree(void *ptr);
 void *nv_rs_uvm_kvzalloc(size_t size) { return kvzalloc(size, GFP_KERNEL); }
@@ -657,6 +661,13 @@ static int rmapi_start(void)
  e=nv_rs_rmapi_node_gpu_reader(rmapi_gpu,rmapi_read32,NULL,NULL);
  if(!e)e=rmapi_sysmem_check(rmapi_gpu,0);
  if(!e)e=rmapi_sysmem_check(rmapi_gpu,2);
+ if(!e){
+  u32 id=((u32)(pci_domain_nr(rmapi_gpu->bus)&0xffff)<<16)|
+         ((u32)rmapi_gpu->bus->number<<8)|PCI_SLOT(rmapi_gpu->devfn);
+  e=nv_rs_rmapi_test_retained_dma(&rmapi_gpu->dev,id);
+  if(e)pr_err("NV_RS_VM_FAIL rmapi retained DMA: %d\n",e);
+  else pr_info("NV_RS_VM_NOTE rmapi retained DMA detached before close\n");
+ }
  if(!e)e=rmapi_user_pages_check();
  if(!e)e=rmapi_user_pages_memtype_check(1);
  if(!e)e=rmapi_user_pages_memtype_check(2);
