@@ -139,7 +139,7 @@ mod tests {
     use super::*;
 
     #[test]
-    #[ignore = "requires the board ROM, VIN fuse snapshot and stock PMU capture"]
+    #[ignore = "requires the board ROM, VIN fuse snapshot and a PMU capture from NVIDIA's driver"]
     fn gp107_vin_group_matches_stock() {
         let rom = std::fs::read(std::env::var("GP107_BOARD_ROM").unwrap()).unwrap();
         let captures =

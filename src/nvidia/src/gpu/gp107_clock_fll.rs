@@ -207,7 +207,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires the board ROM and its stock FLL group"]
+    #[ignore = "requires the board ROM and the NVIDIA FLL group"]
     fn gp107_fll_group_matches_stock() {
         let rom = std::fs::read(std::env::var("GP107_BOARD_ROM").unwrap()).unwrap();
         let captures =

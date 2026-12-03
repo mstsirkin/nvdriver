@@ -197,7 +197,7 @@ mod tests {
     use super::*;
 
     #[test]
-    #[ignore = "requires the board ROM and stock transition descriptor log"]
+    #[ignore = "requires the board ROM and a transition descriptor log from NVIDIA's driver"]
     fn stock_board_pstate_clock_bounds() {
         let rom = std::fs::read(std::env::var_os("GP107_BOARD_ROM").unwrap()).unwrap();
         let capture =
