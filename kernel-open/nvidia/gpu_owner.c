@@ -56,6 +56,7 @@ struct nv_rs_gpu_owner {
     bool runtime_stop_req;
     bool runtime_stopping;
     bool runtime_draining;
+    bool reboot_retained;
     bool aer_recovering;
     bool runtime_gr_reset_req;
     int runtime_gr_reset_rc;
@@ -1139,6 +1140,12 @@ static void unlock_operation(void *opaque)
     struct nv_rs_gpu_owner *owner=opaque;
     mutex_unlock(&owner->operation);
 }
+static void owner_cleanup_finished(void)
+{
+    if (atomic_dec_and_test(&pending_owners))
+        wake_up_all(&owner_wait);
+}
+
 static void destroy_owner(void *opaque)
 {
     struct nv_rs_gpu_owner *owner = opaque;
@@ -1147,7 +1154,8 @@ static void destroy_owner(void *opaque)
     /* Probe failures do not consume the caller's PCI lease. The DMA context
      * has its own retained PCI reference through any delayed cleanup. */
     if (owner->owns_pci) nv_rs_pci_put(owner->pci);
-    if (atomic_dec_and_test(&pending_owners)) wake_up_all(&owner_wait);
+    if (!owner->reboot_retained)
+        owner_cleanup_finished();
     kfree(owner);
 }
 static void schedule_retry(void *opaque)
@@ -1320,16 +1328,15 @@ int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *owner)
 
 void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
 {
+    bool quarantined;
+
     if (!owner)
         return;
     if (owner->open_registered) {
         misc_deregister(&owner->open_device);
         owner->open_registered = false;
     }
-    if (owner->gp107 && !nv_rs_gpu_owner_runtime_stop_for_remove(owner)) {
-        pr_err("nvidia_rs: retaining GP107 owner after unverified runtime retirement\n");
-        return;
-    }
+    quarantined = owner->gp107 && !nv_rs_gpu_owner_runtime_stop_for_remove(owner);
     nv_rs_gpu_mark_removed(owner->gpu);
     if (owner->registered) {
         int error=nv_rs_gpu_registry_retire(owner->gpu,&owner->key);
@@ -1346,7 +1353,7 @@ void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
      * by a running sequence may be held here. Hardware quiescence is a separate
      * prerequisite, not a consequence of this process-context mutex. */
     wait_operation(owner);
-    {
+    if (!quarantined) {
         int hbm_rc = nv_rs_gpu_retry_gp100_hbm_restore(owner->gpu);
         if (hbm_rc)
             pr_err("nvidia_rs: GP100 HBM baseline restore failed (%d) during removal; retaining stock baseline\n",
@@ -1354,5 +1361,14 @@ void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
     }
     nv_rs_pci_mark_removed(owner->pci);
     unlock_operation(owner);
+    if (quarantined) {
+        /* The quarantined firmware already holds a permanent GPU lease
+         * and module reference. Retire the public registration and base,
+         * but exclude this owner from the queue used for recoverable work. */
+        owner->reboot_retained = true;
+        owner_cleanup_finished();
+        dev_err(nv_rs_pci_device(owner->pci),
+                "nvidia_rs: GP107 retirement failed, reboot required before reuse or unload\n");
+    }
     nv_rs_gpu_release_driver(owner->gpu);
 }
