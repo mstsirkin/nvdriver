@@ -677,12 +677,6 @@ impl Transport {
         if heap_bytes >= COMMAND_ELEMENT as usize {
             return Ok(NO_MEMORY);
         }
-        let memory = self.memory.as_mut().ok_or(NOT_SUPPORTED)?;
-        let heap_offset = match memory.allocate(heap_bytes as u16) {
-            Allocation::Allocated { offset } => u16::try_from(offset).map_err(|_| INVALID_STATE)?,
-            _ => return Err(NOT_SUPPORTED),
-        };
-        self.last_sequence = sequence;
         let head = self.command_head(queue);
         let index = io.read32(head)?;
         io.read32(head)?;
@@ -690,12 +684,36 @@ impl Transport {
         if index >= ELEMENTS {
             return Err(INVALID_STATE);
         }
-        let (header, _) =
+        let memory = self.memory.as_mut().ok_or(NOT_SUPPORTED)?;
+        let heap_offset = match memory.allocate(heap_bytes as u16) {
+            Allocation::Allocated { offset } => u16::try_from(offset).map_err(|_| INVALID_STATE)?,
+            _ => return Err(NOT_SUPPORTED),
+        };
+        let staged =
             command_header_with_scratch(index, heap_offset, sequence, request, scratch_bytes)
-                .ok_or(INVALID_STATE)?;
-        io.surface_write_command(queue.offset() + index * COMMAND_ELEMENT, &header, request)?;
-        io.bus_flush()?;
-        io.write32(head, (index + 1) % ELEMENTS)?;
+                .ok_or(INVALID_STATE)
+                .and_then(|(header, _)| {
+                    io.surface_write_command(
+                        queue.offset() + index * COMMAND_ELEMENT,
+                        &header,
+                        request,
+                    )?;
+                    io.bus_flush()
+                });
+        if let Err(error) = staged {
+            // The queue head still names the same slot. Firmware cannot
+            // consume a request that has not been published.
+            memory
+                .release(u32::from(heap_offset))
+                .map_err(|_| INVALID_STATE)?;
+            return Err(error);
+        }
+        self.last_sequence = sequence;
+        if let Err(error) = io.write32(head, (index + 1) % ELEMENTS) {
+            // The write may have reached the GPU despite the error.
+            self.failed = true;
+            return Err(error);
+        }
         self.pending = Some(Pending {
             queue,
             sequence,
@@ -709,7 +727,7 @@ impl Transport {
         // shorter buffer.
         let waited = self.wait_reply(io, request, &mut timeout);
         self.pending = None;
-        let status = waited?;
+        let status = waited.inspect_err(|_| self.failed = true)?;
         if status != NvStatus::OK {
             // The original cancels the sequence and keeps the PMU's memory.
             self.failed = true;
