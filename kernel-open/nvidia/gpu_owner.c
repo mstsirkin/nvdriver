@@ -900,7 +900,7 @@ bool nv_rs_gpu_owner_gp107_runtime_retired(struct nv_rs_gpu_owner *owner)
          !nv_rs_gp107_runtime_quarantined(owner->pci));
 }
 
-bool nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner)
+static bool stop_runtime(struct nv_rs_gpu_owner *owner, bool removing)
 {
     bool retired;
 
@@ -932,10 +932,26 @@ bool nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner)
         if (stopped)
             smp_store_release(&owner->runtime_stopping, false);
     }
+    if (removing && owner->gp107 && READ_ONCE(owner->runtime_stopping)) {
+        /* PCI teardown drops the DMA context after ->remove returns. Keep
+         * that context available until the worker has finished teardown. */
+        wait_for_completion(&owner->runtime_stopped);
+        smp_store_release(&owner->runtime_stopping, false);
+    }
     reconcile_gp107_runtime_stop(owner);
     retired = nv_rs_gpu_owner_gp107_runtime_retired(owner);
     mutex_unlock(&owner->runtime_lock);
     return retired;
+}
+
+bool nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner)
+{
+    return stop_runtime(owner, false);
+}
+
+bool nv_rs_gpu_owner_runtime_stop_for_remove(struct nv_rs_gpu_owner *owner)
+{
+    return stop_runtime(owner, true);
 }
 
 bool nv_rs_gpu_owner_quiesce_retained_dma(struct nv_rs_gpu_owner *owner)
@@ -1200,9 +1216,7 @@ void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
         misc_deregister(&owner->open_device);
         owner->open_registered = false;
     }
-    if (owner->gp107 && (READ_ONCE(owner->runtime_stopping) ||
-                         READ_ONCE(owner->runtime_task) ||
-                         nv_rs_gp107_runtime_quarantined(owner->pci))) {
+    if (owner->gp107 && !nv_rs_gpu_owner_runtime_stop_for_remove(owner)) {
         pr_err("nvidia_rs: retaining GP107 owner after unverified runtime retirement\n");
         return;
     }
