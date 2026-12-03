@@ -318,6 +318,10 @@ int main(void)
     /* A class without a constructor: GK110_SUBDEVICE_GRAPHICS (0xa0e0) is Kepler-only, so
      * the original refuses it here too (unsupported class -> NOT_SUPPORTED, 0x56). */
     CHECK(make(fd, client, hsub, 0, 0xa0e0, NULL) == 0x56);
+    /* GF100_ZBC_CLEAR is a subdevice child, including in the local RM path. */
+    f = (struct nvos00){ .root = client, .parent = hsub, .object = 0x5c000026 };
+    CHECK(make(fd, client, hsub, f.object, 0x9096, NULL) == 0 &&
+          ioctl(fd, ESC(0x29, sizeof f), &f) == 0 && f.status == 0);
     CHECK(make(fd, client, hsub, 0x5c000027, 0x90e7, NULL) == 0);
     CHECK(make(fd, client, hsub, 0x5c000028, 0xc361, NULL) == 0);
     CHECK(make(fd, client, hsub, 0x5c000029, 0x90e6, NULL) == 0);
