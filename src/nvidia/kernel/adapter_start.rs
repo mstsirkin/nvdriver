@@ -2265,6 +2265,8 @@ fn park_legacy_runtime(
         fn nv_rs_runtime_park_wait(pci: *mut core::ffi::c_void) -> i32;
         fn nv_rs_runtime_gr_reset_complete(pci: *mut core::ffi::c_void, rc: i32);
         fn nv_rs_runtime_hshub_complete(pci: *mut core::ffi::c_void, rc: i32);
+        fn nv_rs_rmapi_node_trylock() -> i32;
+        fn nv_rs_rmapi_node_unlock();
         fn nv_rs_runtime_set_clock_available(pci: *mut core::ffi::c_void, available: bool);
         fn nv_rs_runtime_clock_tick_due(pci: *mut core::ffi::c_void) -> bool;
         fn nv_rs_runtime_get_clock_request(pci: *mut core::ffi::c_void, args: *mut u32) -> bool;
@@ -2292,8 +2294,14 @@ fn park_legacy_runtime(
                 _ => break,
             }
             if let Some(clock) = clock.as_deref_mut() {
-                if nv_rs_runtime_clock_tick_due(pci) {
-                    let _ = clock.service(None);
+                // The node mutex also protects the PRAMIN window used by RM and UVM.
+                // An ioctl can hold it while waiting for its clock request, so a
+                // periodic tick must leave the deadline pending when the node is busy.
+                if nv_rs_rmapi_node_trylock() != 0 {
+                    if nv_rs_runtime_clock_tick_due(pci) {
+                        let _ = clock.service(None);
+                    }
+                    nv_rs_rmapi_node_unlock();
                 }
             }
         }
