@@ -4193,6 +4193,44 @@ fn pascal_group_refuses_the_sixty_fourth_channel_before_touching_the_engine() {
 }
 
 #[test]
+fn gp107_allocates_both_pascal_copy_classes() {
+    let mut world = World::bare();
+    let mut facts = GpuFacts::new(0x1370_00a1, 0x1cba_10de, 0x0000_10de, 0xa1);
+    facts.video = v100().facts.unwrap().video;
+    world.node.gpus.set_facts(GPU, facts).unwrap();
+    world.populate(world.client);
+    world.compute_group(TSG, SHARE);
+    let mut params = ChannelParams::workload(0, NOTIFIER, SHARE);
+    params.userd = 0;
+    params.userd_offset = 0;
+    assert_eq!(
+        world
+            .alloc(TSG, CH0, channel::CLASS_CHANNEL_PASCAL, &params.bytes())
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH0, CH0 + 3, channel::CLASS_COPY_PASCAL_A, &[])
+            .0,
+        0,
+        "default copy engine"
+    );
+    let mut ce_params = [0; 8];
+    put(&mut ce_params, 4, 1);
+    for (handle, class) in [
+        (CH0 + 1, channel::CLASS_COPY_PASCAL_A),
+        (CH0 + 2, channel::CLASS_COPY_PASCAL_B),
+    ] {
+        assert_eq!(
+            world.alloc(CH0, handle, class, &ce_params).0,
+            0,
+            "{class:#x}"
+        );
+    }
+}
+
+#[test]
 fn gp100_ce2_allocation_preserves_the_compute_channel_runlist() {
     let mut world = World::bare();
     let mut facts = GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x0000_10de, 0xa1);

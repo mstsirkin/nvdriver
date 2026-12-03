@@ -132,9 +132,18 @@ pub fn records(stage: Stage) -> impl Iterator<Item = (u32, u32)> {
 
 /// Architecture-aware class database records (Maxwell, Pascal, Volta).
 pub fn records_for_arch(arch: [u32; 3], stage: Stage) -> impl Iterator<Item = (u32, u32)> {
-    records(stage).filter_map(move |(class, engine)| {
+    let mapped = records(stage).filter_map(move |(class, engine)| {
         map_class_for_arch(arch, class).map(|mapped| (mapped, engine))
-    })
+    });
+    // NVIDIA's GP107 driver advertises both Pascal copy classes. CUDA allocates
+    // Pascal Copy A (0xc0b5) without parameters for CE0, and explicitly on CE1–3.
+    let gp107_copy_a = matches!(arch, [0x130, 7, _]).then(|| {
+        records(stage).filter_map(|(class, engine)| {
+            (class == 0xc3b5 && (ENGINE_COPY..=ENGINE_COPY + 3).contains(&engine))
+                .then_some((0xc0b5, engine))
+        })
+    });
+    mapped.chain(gp107_copy_a.into_iter().flatten())
 }
 
 /// `gpuGetClassList` `_nv030463rm` with a list buffer and every engine accepted: writes the
