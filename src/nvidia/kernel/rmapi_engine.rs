@@ -3948,7 +3948,7 @@ impl Engine for LiveEngine {
             9..=17
                 if matches!(
                     self.arch_mode,
-                    EngineArchMode::Pascal(ChipId::Gp100 | ChipId::Gp104)
+                    EngineArchMode::Pascal(ChipId::Gp100 | ChipId::Gp104 | ChipId::Gp107)
                 ) =>
             {
                 let words = (0..64).map(|index| {
