@@ -1643,7 +1643,25 @@ pub(crate) unsafe fn bind_channel_context(
     }
 }
 
-/// Clears `bIsContextBound` and evicts the channel context on `UVM_UNREGISTER_CHANNEL`.
+#[cfg(not(nv_rs_edu_guest))]
+fn stop_retained_channel(
+    engine: &mut dyn nv_rs_core::rmapi::channel::Engine,
+    info: nv_rs_core::rmapi::channel::ChannelInfo,
+    evict_main: bool,
+) -> nv_rs_abi::NvStatus {
+    use nv_rs_core::rmapi::status;
+
+    if evict_main {
+        return engine.evict_ctx(info.gpu, info.group_id, info.id, info.instance);
+    }
+    let disabled = engine.disable(info.gpu, info.id);
+    if disabled != status::OK {
+        return disabled;
+    }
+    engine.preempt_group(info.gpu, info.group_id, true, None)
+}
+
+/// Stops the channel and clears `bIsContextBound` on `UVM_UNREGISTER_CHANNEL`.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn stop_channel_context(client: u32, handle: u32) {
     unsafe {
@@ -1662,9 +1680,9 @@ pub(crate) unsafe fn stop_channel_context(client: u32, handle: u32) {
                 .channels
                 .set_context_bound(client, handle, false);
             if let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(info.gpu) {
-                if eng.active && (!eng.has_gp107_graphics() || info.has_graphics_object) {
-                    use nv_rs_core::rmapi::channel::Engine;
-                    let _ = eng.evict_ctx(info.gpu, info.group_id, info.id, info.instance);
+                if eng.active {
+                    let evict_main = !eng.has_gp107_graphics() || info.has_graphics_object;
+                    let _ = stop_retained_channel(eng, info, evict_main);
                 }
             }
         }
