@@ -606,7 +606,7 @@ struct Aperture<'a> {
 
 impl<'a> Aperture<'a> {
     fn open(guard: &'a mut LockedGpuRegisters) -> Result<Self, i32> {
-        let original = guard.read(PRAMIN_WINDOW)?;
+        let original = read_pri_status(guard, PRAMIN_WINDOW)?;
         Ok(Self {
             guard,
             original,
@@ -1949,10 +1949,6 @@ pub(crate) struct RuntimeClockControl<'lease, 'runtime> {
 }
 
 impl RuntimeClockControl<'_, '_> {
-    pub(crate) fn is_uncertain(&mut self) -> bool {
-        self.aperture_lost || self.clock.has_pending_rollback()
-    }
-
     pub(crate) fn service(&mut self, request: Option<[u32; 5]>) -> u32 {
         if let Some([client, handle, _, _, destroy]) = request {
             if destroy != 0 {
@@ -1963,19 +1959,29 @@ impl RuntimeClockControl<'_, '_> {
                     .map_or(0, |status| status.0);
             }
         }
-        if self.is_uncertain() {
+        if self.aperture_lost || (request.is_some() && self.clock.has_pending_rollback()) {
             return 0x40;
         }
-        let Ok(mut guard) = (unsafe { self.lease.lock_register_io() }) else {
-            return 0x40;
+        let pci = self.lease.pci_token();
+        let mut guard = match unsafe { self.lease.lock_register_io() } {
+            Ok(guard) => guard,
+            Err(error) => {
+                unsafe { nv_rs_bringup_note(pci, 0x4c47_01c8, error as u32) };
+                return 0x40;
+            }
         };
-        let Ok(mut aperture) = Aperture::open(&mut guard) else {
-            return 0xffff;
+        let mut aperture = match Aperture::open(&mut guard) {
+            Ok(aperture) => aperture,
+            Err(error) => {
+                unsafe { nv_rs_bringup_note(pci, 0x4c47_01c9, error as u32) };
+                return 0xffff;
+            }
         };
         let result = self
             .session
             .service_runtime_clock(&mut aperture, self.clock, request);
-        if aperture.close().is_err() {
+        if let Err(error) = aperture.close() {
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_01bc, error as u32) };
             self.aperture_lost = true;
             return 0xffff;
         }
@@ -2134,6 +2140,7 @@ impl PreparedFirmware {
             return Err(Fatal(-5));
         }
         if let Err(error) = cycle.stop(lease) {
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_01bf, error as u32) };
             reservation.retain(allocation);
             return Err(Fatal(error));
         }

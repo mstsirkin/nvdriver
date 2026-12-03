@@ -38,6 +38,7 @@ const LTC_FLUSH: u32 = 0x7_0010;
 // Controller IDs 3 and 4 (GPC), 2 (XBAR), and 0 (SYS).
 const FLL_BASES: [u32; 4] = [0x1e0200, 0x1e0600, 0x136400, 0x136e00];
 const FLL_LOCK_ENABLED: u32 = 0x0001_0001;
+const LIVE_ROLLBACK_RETRIES: u8 = 2;
 
 /// Snapshot the voltage command and the clock controllers before loading the
 /// optional firmware policy. Keep the raw requests for comparison even when a
@@ -208,6 +209,9 @@ struct ClockHardware {
     voltage_changed: bool,
     clock_changed: bool,
     raised: bool,
+    fll_restore_accepted: bool,
+    voltage_restore_accepted: bool,
+    rollback_retries: u8,
     packet: ImageBuffer,
 }
 
@@ -510,26 +514,51 @@ impl BoardGroups {
     }
 
     #[inline(never)]
-    fn set_fll_requests(
+    fn request_fll(
         io: &mut PmuIo<'_, '_>,
         transport: &mut pmu_fbq::Transport,
-        fll: &[u8],
         point: OperatingPoint,
         ascending: bool,
         packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES],
     ) -> Result<(), NvStatus> {
-        point.clocks.clock_request(point.rail, ascending, packet)?;
-        let status = transport.execute(io, packet)?;
-        if status != NvStatus::OK {
-            return Err(status);
+        point
+            .clocks
+            .clock_request(point.rail, ascending, packet)
+            .inspect_err(|status| io.note(0x4c47_01c6, status.0))?;
+        let status = transport
+            .execute(io, packet)
+            .inspect_err(|status| io.note(0x4c47_01b8, status.0))?;
+        if !ascending && status != NvStatus::OK {
+            io.note(0x4c47_01c7, status.0);
         }
+        if status == NvStatus::OK {
+            Ok(())
+        } else {
+            Err(status)
+        }
+    }
+
+    #[inline(never)]
+    fn verify_fll(io: &mut PmuIo<'_, '_>, fll: &[u8], expected: FllClocks) -> Result<(), NvStatus> {
         let start = io.clock.monotonic_ns();
         loop {
-            if Self::read_fll_requests(io, fll) == Ok(point.clocks) {
+            let observed = Self::read_fll_requests(io, fll);
+            if observed == Ok(expected) {
                 return Ok(());
             }
             if io.clock.monotonic_ns().wrapping_sub(start) >= DEADLINE_NS {
-                return Err(pmu_ls_start::TIMEOUT);
+                return match observed {
+                    Ok(clocks) => {
+                        io.note(0x4c47_01c0, expected.gpc_khz);
+                        io.note(0x4c47_01c1, clocks.gpc_khz);
+                        io.note(0x4c47_01c2, expected.xbar_khz);
+                        io.note(0x4c47_01c3, clocks.xbar_khz);
+                        io.note(0x4c47_01c4, expected.sys_khz);
+                        io.note(0x4c47_01c5, clocks.sys_khz);
+                        Err(pmu_ls_start::TIMEOUT)
+                    }
+                    Err(status) => Err(status),
+                };
             }
             unsafe { nv_rs_os_schedule_tick() };
         }
@@ -541,8 +570,9 @@ impl BoardGroups {
         // register table. Match the class-04 descriptors before sampling.
         let read = |io: &mut PmuIo<'_, '_>, domain, id, base| {
             let scale = gp107_clock_fll::frequency_scale(fll, domain, Some(id))?;
-            let control = io.register(base)?;
-            let request = io.register(base + 0x58)?;
+            let control = super::read_pri_status(io.aperture.guard, base).map_err(|_| IO_ERROR)?;
+            let request =
+                super::read_pri_status(io.aperture.guard, base + 0x58).map_err(|_| IO_ERROR)?;
             let coefficient = ((request >> 4) & 0x1ff) as u16;
             if control & FLL_LOCK_ENABLED != FLL_LOCK_ENABLED
                 || coefficient == 0
@@ -576,11 +606,23 @@ impl BoardGroups {
     ) -> Result<u32, NvStatus> {
         let duty = vid.expected_duty(rail.target_uv)?;
         Self::set_logic_voltage(io, transport, rail, packet)?;
-        Self::wait_for_vid(io, vid, duty, rail.target_uv)?;
-        if Self::read_logic_voltage(io, transport)? != rail.target_uv {
+        Self::verify_voltage(io, transport, vid, duty, rail.target_uv)?;
+        Ok(duty)
+    }
+
+    #[inline(never)]
+    fn verify_voltage(
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+        vid: &gp107_voltage::ThermalVid,
+        duty: u32,
+        target_uv: u32,
+    ) -> Result<(), NvStatus> {
+        Self::wait_for_vid(io, vid, duty, target_uv)?;
+        if Self::read_logic_voltage(io, transport)? != target_uv {
             return Err(INVALID_STATE);
         }
-        Ok(duty)
+        Ok(())
     }
 
     #[inline(never)]
@@ -592,7 +634,9 @@ impl BoardGroups {
     ) -> Result<(), NvStatus> {
         for action in [VoltageAction::Validate, VoltageAction::Set] {
             rail.voltage_request(action, packet)?;
-            let status = transport.execute(io, packet)?;
+            let status = transport
+                .execute(io, packet)
+                .inspect_err(|status| io.note(0x4c47_01ca, status.0))?;
             if status != NvStatus::OK {
                 return Err(status);
             }
@@ -605,7 +649,9 @@ impl BoardGroups {
         transport: &mut pmu_fbq::Transport,
     ) -> Result<u32, NvStatus> {
         let mut request = pmu_volt::build_volt_rail_get_voltage_rpc(0);
-        let status = transport.execute(io, &mut request)?;
+        let status = transport
+            .execute(io, &mut request)
+            .inspect_err(|status| io.note(0x4c47_01cb, status.0))?;
         if status != NvStatus::OK {
             return Err(status);
         }
@@ -987,6 +1033,9 @@ impl Session {
             saved_gating: self.gating,
             clock: LinuxClock,
         };
+        if request.is_none() && clock.hardware.has_pending_rollback() {
+            return clock.hardware.retry_rollback(&mut io, &mut self.transport);
+        }
         let mut policy = RuntimeClockPolicy {
             io: &mut io,
             transport: &mut self.transport,
@@ -1103,8 +1152,7 @@ impl RuntimeClock {
     }
 
     pub(super) fn has_pending_rollback(&mut self) -> bool {
-        let hardware = &self.data().hardware;
-        !hardware.raised && (hardware.clock_changed || hardware.voltage_changed)
+        self.data().hardware.has_pending_rollback()
     }
 
     #[inline(never)]
@@ -1136,6 +1184,9 @@ impl RuntimeClock {
             core::ptr::addr_of_mut!((*hardware).voltage_changed).write(false);
             core::ptr::addr_of_mut!((*hardware).clock_changed).write(false);
             core::ptr::addr_of_mut!((*hardware).raised).write(false);
+            core::ptr::addr_of_mut!((*hardware).fll_restore_accepted).write(false);
+            core::ptr::addr_of_mut!((*hardware).voltage_restore_accepted).write(false);
+            core::ptr::addr_of_mut!((*hardware).rollback_retries).write(0);
             core::ptr::addr_of_mut!((*hardware).packet).write(packet);
             core::ptr::addr_of_mut!((*data).boost).write(gp107_boost::State::default());
             core::ptr::addr_of_mut!((*data).owners).write(KernelVec::new());
@@ -1203,14 +1254,8 @@ impl ClockHardware {
             io.note(0x4c47_01a7, raised);
             io.note(0x4c47_01aa, 1);
             self.clock_changed = true;
-            BoardGroups::set_fll_requests(
-                io,
-                transport,
-                self.fll.bytes(),
-                self.peak,
-                true,
-                packet,
-            )?;
+            BoardGroups::request_fll(io, transport, self.peak, true, packet)?;
+            BoardGroups::verify_fll(io, self.fll.bytes(), self.peak.clocks)?;
             Ok(())
         })();
         if let Err(error) = result {
@@ -1222,6 +1267,25 @@ impl ClockHardware {
         Ok(())
     }
 
+    fn has_pending_rollback(&self) -> bool {
+        !self.raised && (self.clock_changed || self.voltage_changed)
+    }
+
+    #[inline(never)]
+    fn retry_rollback(
+        &mut self,
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+    ) -> Result<(), NvStatus> {
+        if transport.has_failed() || self.rollback_retries == LIVE_ROLLBACK_RETRIES {
+            return Err(INVALID_STATE);
+        }
+        self.rollback_retries += 1;
+        io.note(0x4c47_01bd, u32::from(self.rollback_retries));
+        self.restore(io, transport)
+    }
+
+    #[inline(never)]
     fn restore(
         &mut self,
         io: &mut PmuIo<'_, '_>,
@@ -1230,35 +1294,49 @@ impl ClockHardware {
         if !self.voltage_changed && !self.clock_changed {
             return Ok(());
         }
+        self.raised = false;
+        if transport.has_failed() {
+            io.note(0x4c47_01be, INVALID_STATE.0);
+            return Err(INVALID_STATE);
+        }
         let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] = self
             .packet
             .bytes_mut()
             .try_into()
             .map_err(|_| INVALID_STATE)?;
-        self.raised = false;
-        if self.clock_changed {
-            BoardGroups::set_fll_requests(
-                io,
-                transport,
-                self.fll.bytes(),
-                self.baseline,
-                false,
-                packet,
-            )?;
+        let fll_needed_restore = self.clock_changed;
+        if fll_needed_restore {
+            if !self.fll_restore_accepted {
+                BoardGroups::request_fll(io, transport, self.baseline, false, packet)?;
+                self.fll_restore_accepted = true;
+            }
+            BoardGroups::verify_fll(io, self.fll.bytes(), self.baseline.clocks)
+                .inspect_err(|status| io.note(0x4c47_01b9, status.0))?;
             self.clock_changed = false;
+            self.fll_restore_accepted = false;
             io.note(0x4c47_01ae, 1);
         }
         if self.voltage_changed {
-            let duty = BoardGroups::set_verified_voltage(
-                io,
-                transport,
-                &self.vid,
-                self.baseline.rail,
-                packet,
-            )?;
+            // A previous restore attempt may have reached the FLL baseline
+            // before failing to lower the rail. Verify it is still there.
+            if !fll_needed_restore {
+                BoardGroups::verify_fll(io, self.fll.bytes(), self.baseline.clocks)
+                    .inspect_err(|status| io.note(0x4c47_01b9, status.0))?;
+            }
+            let target = self.baseline.rail.target_uv;
+            let duty = self.vid.expected_duty(target)?;
+            if !self.voltage_restore_accepted {
+                BoardGroups::set_logic_voltage(io, transport, self.baseline.rail, packet)
+                    .inspect_err(|status| io.note(0x4c47_01ba, status.0))?;
+                self.voltage_restore_accepted = true;
+            }
+            BoardGroups::verify_voltage(io, transport, &self.vid, duty, target)
+                .inspect_err(|status| io.note(0x4c47_01bb, status.0))?;
             self.voltage_changed = false;
+            self.voltage_restore_accepted = false;
             io.note(0x4c47_01a8, duty);
         }
+        self.rollback_retries = 0;
         Ok(())
     }
 }
