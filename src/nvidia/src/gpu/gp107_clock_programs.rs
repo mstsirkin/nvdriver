@@ -1,6 +1,9 @@
 //! Pascal clock programs for the legacy CLK unit's class 0x02 group.
 
-use super::{gp107_clock_domains::ClockDomains, gp107_clock_points::VF_POINT_CAPACITY, rom_bit};
+use super::{
+    gp107_clock_domains::ClockDomains, gp107_clock_points::VF_POINT_CAPACITY,
+    gp107_clock_vfe::ClockVfe, rom_bit,
+};
 use nv_rs_abi::NvStatus;
 
 const CLASS: u8 = 0x02;
@@ -90,6 +93,16 @@ impl<'a> ClockPrograms<'a> {
             }
         }
         Ok(Self { records })
+    }
+
+    pub fn validate_vfe(&self, vfe: &ClockVfe<'_>) -> Result<(), NvStatus> {
+        for record in self.records {
+            let index = record[ROM_VFE_INDEX_OFFSET];
+            if record[0] & 0x0f != SLAVE && index != u8::MAX && !vfe.has_equation(index) {
+                return Err(NvStatus::NOT_SUPPORTED);
+            }
+        }
+        Ok(())
     }
 
     pub fn slave_ratio(&self, program: u8, domain: u8) -> Option<u8> {

@@ -171,6 +171,12 @@ impl<'a> ClockVfe<'a> {
         })
     }
 
+    pub(super) fn has_equation(&self, index: u8) -> bool {
+        self.equations
+            .get(usize::from(index))
+            .is_some_and(equation_active)
+    }
+
     pub fn serialize_equations(&self, out: &mut [u8]) -> Result<(), NvStatus> {
         if out.len() != EQUATION_GROUP_BYTES {
             return Err(invalid());
@@ -431,13 +437,16 @@ mod tests {
     extern crate std;
 
     use super::*;
+    use crate::gpu::gp107_clock_programs::ClockPrograms;
 
     #[test]
     #[ignore = "requires the GP107 board ROM and a PMU capture from NVIDIA's drivers"]
     fn gp107_clock_vfe_matches_stock() {
-        let rom = std::fs::read(std::env::var_os("GP107_BOARD_ROM").unwrap()).unwrap();
+        let mut rom = std::fs::read(std::env::var_os("GP107_BOARD_ROM").unwrap()).unwrap();
         let dir = std::path::PathBuf::from(std::env::var_os("GP107_STOCK_BOARD_GROUPS").unwrap());
         let vfe = ClockVfe::from_rom(&rom).unwrap();
+        let programs = ClockPrograms::from_rom(&rom).unwrap();
+        assert_eq!(programs.validate_vfe(&vfe), Ok(()));
         let mut equations = std::vec![0u8; EQUATION_GROUP_BYTES];
         let mut variables = std::vec![0u8; VARIABLE_GROUP_BYTES];
         vfe.serialize_equations(&mut equations).unwrap();
@@ -452,5 +461,17 @@ mod tests {
                 assert_eq!(actual, stock, "PERF class {class:#x} offset {offset:#x}");
             }
         }
+
+        let bit = rom_bit::locate(&rom, 0).unwrap();
+        let perf = token_bytes(&rom, bit.offset, rom_bit::BitTokenId::Perf, 2).unwrap();
+        let cvb =
+            u32::from_le_bytes(perf[CVB_POINTER..CVB_POINTER + 4].try_into().unwrap()) as usize;
+        let equations = cvb + VFE_HEADER_BYTES + usize::from(rom[cvb + 3]) * VBIOS_VARIABLE_BYTES;
+        // The P2000's boost clock program uses equation 8. Kind 4 is omitted.
+        rom[equations + 8 * VBIOS_EQUATION_BYTES] = 4;
+        let vfe = ClockVfe::from_rom(&rom).unwrap();
+        let programs = ClockPrograms::from_rom(&rom).unwrap();
+        assert!(vfe.has_equation(9));
+        assert_eq!(programs.validate_vfe(&vfe), Err(NvStatus::NOT_SUPPORTED));
     }
 }

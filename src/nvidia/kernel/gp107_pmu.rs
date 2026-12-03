@@ -335,7 +335,7 @@ impl BoardGroups {
         let mut groups = ImageBuffer::allocate(vfe_bytes + thermal_bytes + clock_bytes)?;
         let (vfe, rest) = groups.bytes_mut().split_at_mut(vfe_bytes);
         let (thermal, mut rest) = rest.split_at_mut(thermal_bytes);
-        Self::make_vfe_groups(rom, vfe)?;
+        Self::make_vfe_groups(rom, &programs, vfe)?;
         Self::make_thermal_groups(rom, thermal)?;
         for group in &CLOCK_GROUPS {
             let (payload, tail) = rest.split_at_mut(group.bytes);
@@ -355,8 +355,13 @@ impl BoardGroups {
     }
 
     #[inline(never)]
-    fn make_vfe_groups(rom: &[u8], groups: &mut [u8]) -> Result<(), i32> {
+    fn make_vfe_groups(
+        rom: &[u8],
+        programs: &gp107_clock_programs::ClockPrograms<'_>,
+        groups: &mut [u8],
+    ) -> Result<(), i32> {
         let vfe = gp107_clock_vfe::ClockVfe::from_rom(rom).map_err(errno)?;
+        programs.validate_vfe(&vfe).map_err(errno)?;
         let (variables, equations) = groups.split_at_mut(gp107_clock_vfe::VARIABLE_GROUP_BYTES);
         vfe.serialize_variables(variables).map_err(errno)?;
         vfe.serialize_equations(equations).map_err(errno)
