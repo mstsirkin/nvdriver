@@ -1,4 +1,4 @@
-//! GV100 PMU command and message transport over queues in the PMU surface.
+//! Light-secure PMU command and message transport over framebuffer queues.
 //!
 //! After the light-secure start the PMU and the driver exchange fixed-size
 //! elements that live in the surface the driver allocated (framebuffer
@@ -9,6 +9,10 @@
 //! | HPQ   | 0       | head 0x10a800          | 16 x 0x800 | 0x200          |
 //! | LPQ   | 1       | head 0x10a804          | 16 x 0x800 | 0x8200         |
 //! | MSGQ  | 2       | head 0x10a4c8, tail 0x10a4cc | 16 x 0x40 | 0x10200  |
+//!
+//! The table gives the GV100 register offsets. NVIDIA's GP107 driver selects command
+//! heads 0x10a4a0 and 0x10a4a4 from Falcon queue information populated by
+//! _nv052061rm. Both chips use the same surface layout and message registers.
 //!
 //! Original functions reproduced: the transport's message function
 //! _nv052433rm (INIT branch with _nv051847rm and _nv052416rm; reply branch
@@ -55,6 +59,8 @@ pub const BUILD_FIELDS: [u32; 2] = [0x1_0624, 0x1_0634];
 pub const BUILD_FIELD_BYTES: usize = 0x10;
 pub const HPQ_HEAD: u32 = 0x10_a800;
 pub const LPQ_HEAD: u32 = 0x10_a804;
+const GP107_HPQ_HEAD: u32 = 0x10_a4a0;
+const GP107_LPQ_HEAD: u32 = 0x10_a4a4;
 pub const MSGQ_HEAD: u32 = 0x10_a4c8;
 pub const MSGQ_TAIL: u32 = 0x10_a4cc;
 pub const INIT_MESSAGE_BYTES: usize = 0x3c;
@@ -97,6 +103,7 @@ pub enum Queue {
 }
 
 impl Queue {
+    /// The default GV100 register. A live transport uses its selected layout.
     pub const fn head(self) -> u32 {
         match self {
             Self::High => HPQ_HEAD,
@@ -332,6 +339,7 @@ struct Pending {
 }
 
 pub struct Transport {
+    command_heads: [u32; 2],
     memory: Option<CommandMemory>,
     ready: bool,
     failed: bool,
@@ -360,7 +368,19 @@ pub struct Transport {
 
 impl Default for Transport {
     fn default() -> Self {
+        Self::with_command_heads([HPQ_HEAD, LPQ_HEAD])
+    }
+}
+
+impl Transport {
+    /// NVIDIA's GP107 framebuffer queues use the Pascal command doorbells.
+    pub fn for_gp107() -> Self {
+        Self::with_command_heads([GP107_HPQ_HEAD, GP107_LPQ_HEAD])
+    }
+
+    fn with_command_heads(command_heads: [u32; 2]) -> Self {
         Self {
+            command_heads,
             memory: None,
             ready: false,
             failed: false,
@@ -378,9 +398,14 @@ impl Default for Transport {
             interrupt_entry: None,
         }
     }
-}
 
-impl Transport {
+    pub fn command_head(&self, queue: Queue) -> u32 {
+        match queue {
+            Queue::High => self.command_heads[0],
+            Queue::Low => self.command_heads[1],
+        }
+    }
+
     pub fn is_ready(&self) -> bool {
         self.ready
     }
@@ -403,6 +428,7 @@ impl Transport {
         self.ready = false;
         self.pending = None;
         self.memory = None;
+        self.region_sent = false;
     }
 
     /// The first message: _nv052433rm with the PMU not yet initialised.
@@ -547,7 +573,7 @@ impl Transport {
                 let target = reply.get_mut(..pending.bytes).ok_or(INVALID_STATE)?;
                 io.surface_read(source, target)?;
             }
-            io.read32(pending.queue.head())?;
+            io.read32(self.command_head(pending.queue))?;
             if let Some(memory) = self.memory.as_mut() {
                 memory
                     .release(u32::from(pending.heap_offset))
@@ -651,24 +677,43 @@ impl Transport {
         if heap_bytes >= COMMAND_ELEMENT as usize {
             return Ok(NO_MEMORY);
         }
+        let head = self.command_head(queue);
+        let index = io.read32(head)?;
+        io.read32(head)?;
+        io.read32(head)?;
+        if index >= ELEMENTS {
+            return Err(INVALID_STATE);
+        }
         let memory = self.memory.as_mut().ok_or(NOT_SUPPORTED)?;
         let heap_offset = match memory.allocate(heap_bytes as u16) {
             Allocation::Allocated { offset } => u16::try_from(offset).map_err(|_| INVALID_STATE)?,
             _ => return Err(NOT_SUPPORTED),
         };
-        self.last_sequence = sequence;
-        let index = io.read32(queue.head())?;
-        io.read32(queue.head())?;
-        io.read32(queue.head())?;
-        if index >= ELEMENTS {
-            return Err(INVALID_STATE);
-        }
-        let (header, _) =
+        let staged =
             command_header_with_scratch(index, heap_offset, sequence, request, scratch_bytes)
-                .ok_or(INVALID_STATE)?;
-        io.surface_write_command(queue.offset() + index * COMMAND_ELEMENT, &header, request)?;
-        io.bus_flush()?;
-        io.write32(queue.head(), (index + 1) % ELEMENTS)?;
+                .ok_or(INVALID_STATE)
+                .and_then(|(header, _)| {
+                    io.surface_write_command(
+                        queue.offset() + index * COMMAND_ELEMENT,
+                        &header,
+                        request,
+                    )?;
+                    io.bus_flush()
+                });
+        if let Err(error) = staged {
+            // The queue head still names the same slot. Firmware cannot
+            // consume a request that has not been published.
+            memory
+                .release(u32::from(heap_offset))
+                .map_err(|_| INVALID_STATE)?;
+            return Err(error);
+        }
+        self.last_sequence = sequence;
+        if let Err(error) = io.write32(head, (index + 1) % ELEMENTS) {
+            // The write may have reached the GPU despite the error.
+            self.failed = true;
+            return Err(error);
+        }
         self.pending = Some(Pending {
             queue,
             sequence,
@@ -681,8 +726,8 @@ impl Transport {
         // failure inside the wait must not leave it for a later caller's
         // shorter buffer.
         let waited = self.wait_reply(io, request, &mut timeout);
-        self.pending = None;
-        let status = waited?;
+        let retired = self.pending.take().is_some_and(|pending| pending.done);
+        let status = waited.inspect_err(|_| self.failed |= !retired)?;
         if status != NvStatus::OK {
             // The original cancels the sequence and keeps the PMU's memory.
             self.failed = true;
@@ -737,6 +782,24 @@ impl Transport {
         status
     }
 
+    /// Record WPR ownership only after the PMU acknowledges the region command.
+    pub fn register_region<S: Io>(
+        &mut self,
+        io: &mut S,
+        region: (u32, u32),
+    ) -> Result<NvStatus, NvStatus> {
+        if self.region_sent {
+            return Ok(NvStatus::OK);
+        }
+        if !self.ready {
+            return Err(NOT_READY);
+        }
+        let mut request = region_request(region.0, region.1);
+        let status = self.execute(io, &mut request)?;
+        self.region_sent = status == NvStatus::OK;
+        Ok(status)
+    }
+
     fn falcon_request_body<S: Io>(
         &mut self,
         io: &mut S,
@@ -756,15 +819,8 @@ impl Transport {
         } else if falcon == FALCON_PMU {
             return Ok(NOT_SUPPORTED);
         }
-        if !self.region_sent {
-            if !self.ready {
-                return Err(NOT_READY);
-            }
-            let mut request = region_request(region.0, region.1);
-            if self.execute(io, &mut request)? != NvStatus::OK {
-                return Ok(GENERIC);
-            }
-            self.region_sent = true;
+        if self.register_region(io, region)? != NvStatus::OK {
+            return Ok(GENERIC);
         }
         let Some(skip_reset) = io.falcon_lookup(falcon)? else {
             return Ok(GENERIC);

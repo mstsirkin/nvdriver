@@ -102,14 +102,15 @@ fn engine_reset<S: Io>(io: &mut S, hold: bool) -> Result<(), NvStatus> {
     Ok(())
 }
 
-fn detach<S: Io>(io: &mut S, transport: &mut Transport) -> Result<bool, NvStatus> {
-    io.memory_system_quiesce()?;
+/// Ask an initialized PMU to release its mappings. The caller must first
+/// quiesce its own users of GPU memory.
+pub fn detach<S: pmu_fbq::Io>(io: &mut S, transport: &mut Transport) -> Result<bool, NvStatus> {
     transport.detach_pending = true;
     let mut request = detach_request();
     let status = transport.execute_on(io, Queue::High, &mut request)?;
     if status == pmu_fbq::TIMEOUT {
         // The teardown releases the request that is still waiting.
-        io.read32(Queue::High.head())?;
+        io.read32(transport.command_head(Queue::High))?;
     }
     if status != NvStatus::OK {
         return Ok(false);
@@ -138,6 +139,7 @@ pub fn unload<S: Io>(
     if !inputs.pmu_9a2 {
         match inputs.kernel_state {
             STATE_INIT_DONE if transport.is_ready() => {
+                io.memory_system_quiesce()?;
                 outcome.detached = detach(io, transport)?;
                 if outcome.detached {
                     io.write32(IRQMCLR, MESSAGE_INTERRUPT)?;

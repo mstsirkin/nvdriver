@@ -219,16 +219,31 @@ echo "== install =="
 # Auto-extract packed pre-GSP firmware (GV100 / Maxwell / Pascal) from the local
 # 580.178.04 nv-kernel.o_binary when present, so first-open bring-up works out of the box.
 if [ "$EXTRACT_FIRMWARE" = "1" ] && [ -f tools/extract_gv100_firmware.py ]; then
-  if [ ! -f target/firmware/nvidia-rs/580.178.04/gv100.fw ]; then
+  firmware_dir=target/firmware/nvidia-rs/580.178.04
+  if [ ! -f "$firmware_dir/gv100.fw" ] ||
+     [ ! -f "$firmware_dir/gp107-acr.fw" ] ||
+     [ ! -f "$firmware_dir/gp107-pmu.fw" ]; then
     for cand in \
       /usr/src/nvidia-srv-580.178.04/nvidia/nv-kernel.o_binary \
       /usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary \
       /usr/src/nvidia*/nvidia/nv-kernel.o_binary; do
       if [ -r "$cand" ]; then
-        echo "Extracting pre-GSP firmware packs (GV100 + Maxwell/Pascal) from $cand ..."
-        python3 tools/extract_gv100_firmware.py --rm-object "$cand" --family all || \
-          echo "WARN: firmware extraction from $cand did not match 580.178.04 digest; continuing." >&2
-        break
+        if [ ! -f "$firmware_dir/gv100.fw" ]; then
+          echo "Extracting pre-GSP firmware packs from $cand ..."
+          python3 tools/extract_gv100_firmware.py --rm-object "$cand" --family all ||
+            echo "WARN: could not extract pre-GSP firmware packs from $cand." >&2
+        else
+          for pack in gp107-acr gp107-pmu; do
+            [ -f "$firmware_dir/$pack.fw" ] && continue
+            python3 tools/extract_gv100_firmware.py --rm-object "$cand" "--$pack" ||
+              echo "WARN: could not extract $pack.fw from $cand." >&2
+          done
+        fi
+        if [ -f "$firmware_dir/gv100.fw" ] &&
+           [ -f "$firmware_dir/gp107-acr.fw" ] &&
+           [ -f "$firmware_dir/gp107-pmu.fw" ]; then
+          break
+        fi
       fi
     done
   fi
