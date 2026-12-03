@@ -13,6 +13,7 @@ pub const GROUP_BYTES: usize = HEADER_BYTES + 32 * RECORD_BYTES;
 pub const LUT_MIN_UV: u32 = 450_000;
 pub const LUT_STEP_UV: u32 = 10_000;
 pub const LUT_POINTS: u8 = (800_000 / LUT_STEP_UV) as u8;
+const MAX_COEFFICIENT: u16 = 0x1ff;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct FllScale {
@@ -31,8 +32,8 @@ impl FllScale {
         let reference = u64::from(self.reference_mhz);
         let limit = (u64::from(target_mhz) + 1) * divisor;
         // Truncating the quotient permits any numerator strictly below limit.
-        let coefficient = (limit - 1) / reference;
-        (coefficient * reference / divisor) as u32
+        let coefficient = ((limit - 1) / reference).min(u64::from(MAX_COEFFICIENT));
+        self.coefficient_mhz(coefficient as u16)
     }
 }
 
@@ -204,6 +205,18 @@ mod tests {
         };
         // The first excluded coefficient (9) gives 6 MHz.
         assert_eq!(scale.round_down(5), 5);
+    }
+
+    #[test]
+    fn fll_round_down_stays_within_the_readback_field() {
+        let scale = FllScale {
+            reference_mhz: 20,
+            divisor: 10,
+        };
+        assert_eq!(scale.round_down(1020), 1020);
+        assert_eq!(scale.round_down(1022), 1022);
+        assert_eq!(scale.round_down(1024), 1022);
+        assert_eq!(scale.round_down(u16::MAX), 1022);
     }
 
     #[test]
