@@ -7,14 +7,23 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools/vm"))
-from guest_results import validate_guest_results
+from guest_results import RMAPI_USER_CHECKS, validate_guest_results
+
+
+def current_serial(serial):
+    # The archived serial predates the GP107 ZBC assertion.
+    return serial.replace(
+        'NV_RS_VM_RMAPI_PASS {"checks":457',
+        f'NV_RS_VM_RMAPI_PASS {{"checks":{RMAPI_USER_CHECKS}',
+    )
 
 
 class ResultGate(unittest.TestCase):
     def test_incomplete_and_differently_typed_json_records_are_rejected(self):
         report = json.loads((ROOT / "reports/vm-adapter-validation.json").read_text())
-        serial = (ROOT / "reports/vm-adapter-serial.log").read_text()
+        serial = current_serial((ROOT / "reports/vm-adapter-serial.log").read_text())
         results = report["guest_results"]
+        self.assertEqual(validate_guest_results(results, serial, False), [])
 
         with self.subTest(row=None):
             self.assertTrue(validate_guest_results([None, results[1]], serial, False))
@@ -41,8 +50,10 @@ class ResultGate(unittest.TestCase):
     def test_recorded_runs_and_tampered_evidence(self):
         for iommu, suffix in ((False, ""), (True, "-iommu")):
             report = json.loads((ROOT / f"reports/vm-adapter{suffix}-validation.json").read_text())
-            serial = (ROOT / f"reports/vm-adapter{suffix}-serial.log").read_text()
+            serial = current_serial((ROOT / f"reports/vm-adapter{suffix}-serial.log").read_text())
             results = report["guest_results"]
+            old_count = 'NV_RS_VM_RMAPI_PASS {"checks":457'
+            current_count = f'NV_RS_VM_RMAPI_PASS {{"checks":{RMAPI_USER_CHECKS}'
             with self.subTest(iommu=iommu, mutation="unchanged"):
                 self.assertEqual(validate_guest_results(results, serial, iommu), [])
             for field, value in (("checks", 143), ("checks", 145), ("rust_backing_checks", 34),
@@ -75,7 +86,7 @@ class ResultGate(unittest.TestCase):
                                     serial + "\nBUG: scheduling while atomic\n",
                                     serial + "\nuse-after-free\n",
                                     serial.replace("NV_RS_VM_RMAPI_PASS", "missing", 1),
-                                    serial.replace('NV_RS_VM_RMAPI_PASS {"checks":457', 'NV_RS_VM_RMAPI_PASS {"checks":456', 1),
+                                    serial.replace(current_count, old_count, 1),
                                     serial + "\nNV_RS_VM_RMAPI_FAIL line 1 errno 0\n"):
                 self.assertTrue(validate_guest_results(results, modified_serial, iommu))
             self.assertTrue(validate_guest_results(results[:1], serial, iommu))
