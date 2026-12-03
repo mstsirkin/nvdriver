@@ -34,7 +34,7 @@ fn fields(data: &[u8], offset: usize, expected: &[u32]) {
 }
 
 #[test]
-#[ignore = "requires GP107 firmware files in the VM"]
+#[ignore = "requires installed GP107 firmware"]
 fn installed_firmware_builds_a_gp107_shadow_image() {
     let fecs = ["gr/fecs_bl", "gr/fecs_inst", "gr/fecs_data", "gr/fecs_sig"].map(firmware);
     let gpccs = [
@@ -195,11 +195,10 @@ fn installed_firmware_builds_a_gp107_shadow_image() {
         ),
         Err(Error::Output)
     );
-    println!("GP107 WPR image validated with the VM's real signed FECS, GPCCS, and SEC2 firmware ({size:#x} bytes)");
 }
 
 #[test]
-#[ignore = "requires GP107 firmware files in the VM"]
+#[ignore = "requires installed GP107 firmware"]
 fn installed_acr_image_uses_the_correct_segments_and_regions() {
     use nv_rs_core::gpu::gp107_acr::{AcrFirmware, Error};
     let load = firmware("acr/ucode_load");
