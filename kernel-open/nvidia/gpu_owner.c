@@ -558,6 +558,7 @@ bool nv_rs_runtime_is_current(struct nv_rs_pci *pci)
 int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
 {
     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
+    bool stopping;
     /* Only the dedicated nvidia_rs_rtN kthread may park here. A direct VFS
      * open (/dev/nvidia-rs-<bdf>) holds misc_mtx and nv_rs_rm_api_lock and
      * must never sleep waiting on runtime_stop_req (#57). */
@@ -586,7 +587,8 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
         return 3;
     }
     mutex_lock(&owner->runtime_clock_lock);
-    if (READ_ONCE(owner->runtime_stop_req)) {
+    stopping = READ_ONCE(owner->runtime_stop_req);
+    if (stopping) {
         owner->runtime_clock_available = false;
         if (owner->runtime_clock_pending) {
             WRITE_ONCE(owner->runtime_clock_pending, false);
@@ -599,7 +601,9 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
         return 4;
     }
     mutex_unlock(&owner->runtime_clock_lock);
-    if (!READ_ONCE(owner->runtime_stop_req))
+    /* Observe a later stop in the next iteration, where it can cancel
+     * any request submitted before stop_runtime closed admission. */
+    if (!stopping)
         return 2;
     nv_rs_rm_api_lock();
     return 0;
