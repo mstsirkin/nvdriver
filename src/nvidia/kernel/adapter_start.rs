@@ -2409,10 +2409,15 @@ fn try_gp107_signed_runtime(
             guard.read(0x8_7408)? & 0x0010_0000 != 0,
         )
     };
+    let fb_bytes = nv_rs_core::mmu::vram::clamp_vram_bytes(fb_bytes, effective_vram_limit_mb(pci));
     if fb_bytes <= 512 << 20 {
         return Err(-19);
     }
     let shadow = fb_bytes.checked_sub(0x0800_0000).ok_or(-19)?;
+    let (_, runtime_floor, _) = nv_rs_core::mmu::vram::legacy_vram_window(fb_bytes);
+    if shadow <= runtime_floor {
+        return Err(-12);
+    }
     let protected = shadow.checked_add(0x40000).ok_or(-19)?;
     let graphics = match unsafe { crate::gp107_gr::NonContextInit::request(pci, true) } {
         Ok(graphics) => graphics,
