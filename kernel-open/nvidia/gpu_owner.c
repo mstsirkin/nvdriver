@@ -884,6 +884,13 @@ bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner)
            atomic_read(&owner->runtime_starting) > 0;
 }
 
+bool nv_rs_gpu_owner_gp107_runtime_retired(struct nv_rs_gpu_owner *owner)
+{
+    return !owner || !owner->gp107 ||
+        (!READ_ONCE(owner->runtime_stopping) && !READ_ONCE(owner->runtime_task) &&
+         !nv_rs_gp107_runtime_quarantined(owner->pci));
+}
+
 bool nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner)
 {
     bool retired;
@@ -919,9 +926,7 @@ bool nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner)
     if (owner->gp107 && READ_ONCE(owner->runtime_stopping) &&
         completion_done(&owner->runtime_stopped))
         smp_store_release(&owner->runtime_stopping, false);
-    retired = !owner->gp107 ||
-        (!READ_ONCE(owner->runtime_stopping) && !READ_ONCE(owner->runtime_task) &&
-         !nv_rs_gp107_runtime_quarantined(owner->pci));
+    retired = nv_rs_gpu_owner_gp107_runtime_retired(owner);
     mutex_unlock(&owner->runtime_lock);
     return retired;
 }
