@@ -10,9 +10,12 @@ pub fn read(path: &Path) -> Vec<u8> {
     for (extension, command) in [("bin.zst", "zstd"), ("bin.xz", "xz")] {
         let compressed = path.with_extension(extension);
         if compressed.is_file() {
+            let resolved = compressed
+                .canonicalize()
+                .unwrap_or_else(|error| panic!("resolve {}: {error}", compressed.display()));
             let output = Command::new(command)
                 .args(["-dc", "--"])
-                .arg(&compressed)
+                .arg(resolved)
                 .output()
                 .unwrap_or_else(|error| panic!("decode {}: {error}", compressed.display()));
             assert!(output.status.success(), "decode {}", compressed.display());

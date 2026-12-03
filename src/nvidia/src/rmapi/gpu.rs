@@ -7113,6 +7113,22 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
     fn destruct(&mut self, object: &ObjectRef) {
         #[cfg(test)]
         self.classes.destroyed.push(object.handle);
+        if let Some(entry) = self
+            .classes
+            .find(object.client, object.handle)
+            .filter(|entry| {
+                entry.kind == Kind::Subdevice && self.engine.uses_gp107_ramfc(entry.gpu_id)
+            })
+        {
+            let _ = self.engine.gp107_cuda_boost(
+                entry.gpu_id,
+                object.client,
+                object.handle,
+                0,
+                0,
+                true,
+            );
+        }
         match self
             .classes
             .find(object.client, object.handle)
@@ -7903,6 +7919,21 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     gpu.props.cuda_limit_refs = gpu.props.cuda_limit_refs.saturating_add(1);
                 }
                 status::OK
+            }
+            CMD_PERF_BOOST
+                if entry.kind == Kind::Subdevice && self.engine.uses_gp107_ramfc(entry.gpu_id) =>
+            {
+                if params.len() != 8 {
+                    return status::INVALID_PARAM_STRUCT;
+                }
+                self.engine.gp107_cuda_boost(
+                    entry.gpu_id,
+                    object.client,
+                    object.handle,
+                    get(params, 0),
+                    get(params, 4),
+                    false,
+                )
             }
             CMD_PERF_BOOST => status::OK,
             CMD_DEBUG_SET_EXCEPTION_MASK => {

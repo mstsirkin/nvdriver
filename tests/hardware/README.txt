@@ -28,3 +28,27 @@ RM allocation/control payload before/after calls, without changing arguments.
 These are real user/kernel interface observations, not a trace of kernel MMIO
 or proof that each observed command is necessary. Preserve capture truncation,
 read errors, cleanup state and original-driver status when interpreting them.
+
+Quadro P2000 Mobile CUDA clock and control tests
+
+CUDA_HOME=/usr/local/cuda
+cc -std=c11 -Wall -Wextra -Werror -I"$CUDA_HOME/include" \
+  tests/hardware/gp107_cuda_clock.c -lcuda -o /tmp/gp107-clock
+
+With NVIDIA's driver bound, capture the CUDA workload and its replies for the
+selected PCI address. Set PCI_BDF to the target's full address from lspci.
+The capture requires permission to run bpftrace.
+
+python3 tests/hardware/gp107_cuda_controls.py capture --comm gp107-clock \
+  --log nvidia-clock.log nvidia-controls.json -- /tmp/gp107-clock "$PCI_BDF"
+
+Repeat with the Rust driver bound, using its CUDA device-node launcher if
+needed, and save the files as rust-clock.log and rust-controls.json.
+
+python3 tests/hardware/gp107_cuda_controls.py compare nvidia-controls.json rust-controls.json
+python3 tests/hardware/gp107_cuda_controls.py compare-clocks nvidia-clock.log rust-clock.log
+
+The workload verifies a device-to-host result and measures five active SM
+clock intervals. The trace compares the request and reply for CUDA boost,
+debugger mask and compute preemption. It measures ioctl compatibility.
+Hardware exception delivery and interruption of a running kernel need separate tests.
