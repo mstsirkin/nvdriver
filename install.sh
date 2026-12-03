@@ -210,7 +210,10 @@ echo "== install =="
 # Auto-extract packed pre-GSP firmware (GV100 / Maxwell / Pascal) from the local
 # 580.178.04 nv-kernel.o_binary when present, so first-open bring-up works out of the box.
 if [ "$EXTRACT_FIRMWARE" = "1" ] && [ -f tools/extract_gv100_firmware.py ]; then
-  if [ ! -f target/firmware/nvidia-rs/580.178.04/gv100.fw ]; then
+  firmware_dir=target/firmware/nvidia-rs/580.178.04
+  if [ ! -f "$firmware_dir/gv100.fw" ] ||
+     [ ! -f "$firmware_dir/gp107-acr.fw" ] ||
+     [ ! -f "$firmware_dir/gp107-pmu.fw" ]; then
     for cand in \
       /usr/src/nvidia-srv-580.178.04/nvidia/nv-kernel.o_binary \
       /usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary \
