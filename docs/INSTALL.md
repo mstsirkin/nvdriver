@@ -333,6 +333,10 @@ blocks new runtime starts until the next bind. Only proceed with unbind if
 preparation succeeds. If preparation is interrupted or times out, the driver
 keeps the device bound while the worker retires, and the write can be retried.
 
+If firmware retirement fails and the driver reports that a reboot is required,
+it retains the hardware backing and keeps the module pinned. Reboot before
+trying to bind this GPU again or unload the module.
+
 ### Testing Safely Without Risking Your Host Desktop (VFIO VM)
 
 If you have an iGPU or second GPU and IOMMU enabled, test `nvdriver` inside a disposable QEMU/KVM VFIO VM instead of bare metal:
