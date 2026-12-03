@@ -1470,6 +1470,63 @@ fn nv50_p2p_alloc_and_free_matches_nv049876rm() {
 }
 
 #[test]
+fn p2000_mobile_reports_nvidia_copy_capabilities_and_engine_list() {
+    let mut node = Box::new(Node::new());
+    let mut gpu = v100(0);
+    gpu.card.pci_info.device_id = 0x1cba;
+    gpu.facts = Some(GpuFacts::new(0x1370_00a1, 0x1cba_10de, 0x10de, 0xa1));
+    node.gpus.add(gpu).unwrap();
+    node.gpu_open(0).unwrap();
+    let mut registers = [0xbadf_5040u32; super::node::ATTACH_REGISTERS.len()];
+    registers[0] = 0xa;
+    registers[1] = 1;
+    node.gpu_attach_registers(0, &registers).unwrap();
+    let facts = node.gpus.facts(0xb300).unwrap();
+    let stage = facts.class_stage().unwrap();
+    for engine in [1, 3] {
+        assert!(
+            class_db::records_for_arch(facts.arch(), stage).any(|(class, descriptor)| {
+                class == 0xc0b5 && descriptor == class_db::ENGINE_COPY + engine
+            }),
+            "missing Pascal Copy A on CE{engine}"
+        );
+    }
+
+    let who = caller(0, false, 1);
+    let client = root(&mut node, &who);
+    let (rc, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+    assert_eq!(rc, 0);
+    let (rc, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(rc, 0);
+    let mut control = |cmd: u32, len: usize| {
+        let mut request = [0u8; 32];
+        request[..4].copy_from_slice(&client.to_le_bytes());
+        request[4..8].copy_from_slice(&subdevice.to_le_bytes());
+        request[8..12].copy_from_slice(&cmd.to_le_bytes());
+        request[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        request[24..28].copy_from_slice(&(len as u32).to_le_bytes());
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let mut params = std::vec![0; len];
+        let (rc, reply) = escape_call(&mut node, &call, &request, &mut params);
+        assert_eq!((rc, word(&reply, 28)), (0, 0));
+        params
+    };
+
+    let caps = control(CMD_CE_ALL_CAPS, 136);
+    assert_eq!(word(&caps, 0), 0x03e3_03e3);
+    assert_eq!(word(&caps, 4), 0x03e0_03e0);
+    assert_eq!(word(&caps, 0x80), 0x0f);
+    let engines = control(CMD_ENGINES, kernel_ce::ENGINES_BYTES);
+    assert_eq!(word(&engines, 0), 9);
+    let ids: Vec<_> = (0..9).map(|index| word(&engines, 4 + index * 4)).collect();
+    assert_eq!(ids, [1, 9, 10, 11, 12, 0x13, 0x1b, 0x22, 0x26]);
+}
+
+#[test]
 fn p100_pcie_unreadable_pce_fallback_keeps_caps_and_engine_list_in_sync() {
     const BAD: u32 = 0xbadf_5040;
     const GP100: u32 = 0x1300_00a1;
