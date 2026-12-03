@@ -1522,13 +1522,13 @@ pub(crate) unsafe fn set_vaspace_page_directory_full(
 }
 
 /// Cross-node lookup of a `0xc36f` channel object for `/dev/nvidia-rs-uvm`.
-/// Returns `Ok((runlist_id, group_id, chid, inst_addr, gr_ctx_vram, gr_ctx_size))` or an
+/// Returns channel identity, graphics classification and the MAIN context, or an
 /// RM error status (e.g. `INVALID_CHANNEL`, `NV_ERR_TIMEOUT` on pending CE retirement).
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn lookup_channel(
     client: u32,
     handle: u32,
-) -> Result<(u32, u32, u32, u64, u64, u64), nv_rs_abi::NvStatus> {
+) -> Result<(u32, u32, u32, u64, bool, u64, u64), nv_rs_abi::NvStatus> {
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if ptr.is_null() {
@@ -1539,26 +1539,24 @@ pub(crate) unsafe fn lookup_channel(
             return Err(nv_rs_core::rmapi::status::INVALID_CHANNEL);
         };
         let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
-        let (ctx_vram, ctx_size) = match engines.by_gpu_mut(info.gpu) {
-            Some(engine) => {
-                let needs_context = if engine.has_gp107_graphics() {
-                    info.has_graphics_object
-                } else {
-                    info.runlist == 0
-                };
-                if needs_context {
-                    engine.gr_context_buffer_for_group(info.group_id, &node.classes.channels)?
-                } else {
-                    (0, 0)
-                }
+        let engine = engines.by_gpu_mut(info.gpu);
+        let graphics = if engine.as_ref().is_some_and(|engine| engine.has_gp107_graphics()) {
+            info.has_graphics_object
+        } else {
+            info.runlist == 0
+        };
+        let (ctx_vram, ctx_size) = match engine {
+            Some(engine) if graphics => {
+                engine.gr_context_buffer_for_group(info.group_id, &node.classes.channels)?
             }
-            None => (0, 0),
+            _ => (0, 0),
         };
         Ok((
             info.runlist,
             info.group_id,
             info.id,
             info.instance.address,
+            graphics,
             ctx_vram,
             ctx_size,
         ))
