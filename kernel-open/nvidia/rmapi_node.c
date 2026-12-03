@@ -6591,13 +6591,17 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
         nv_rs_rmapi_revoke_gpu_plat_io(minor, generation);
         wait_event(nv_rs_rmapi_owner_wq, nv_rs_rmapi_node_start_idle(minor));
     }
-    if (owner)
-        nv_rs_gpu_owner_runtime_stop(owner);
-    if (dev) {
-        nv_rs_rmapi_allocs_unmap_dev(dev);
-        nv_rs_uvm_unmap_gpu_dev(dev);
-        put_device(dev);
+    if (nv_rs_gpu_owner_runtime_stop_for_remove(owner) ||
+        nv_rs_gpu_owner_quiesce_retained_dma(owner)) {
+        if (dev) {
+            nv_rs_rmapi_allocs_unmap_dev(dev);
+            nv_rs_uvm_unmap_gpu_dev(dev);
+        }
+    } else if (dev) {
+        dev_err(dev, "nvidia_rs: retaining DMA mappings after unverified GPU retirement\n");
     }
+    if (dev)
+        put_device(dev);
     if (minor >= 0) {
 #ifdef CONFIG_PROC_FS
         if (nv_rs_rmapi_gpu_nodes[minor].proc_dir) {

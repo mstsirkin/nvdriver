@@ -48,3 +48,6 @@ audit-os-event: $(OUT)/libnv_rs_core.rlib $(OUT)/libnv_rs_abi.rlib
 
 # The OsMemory provider of the RM API nodes is a submodule file of kernel/rmapi_node.rs.
 $(OUT)/libnv_rs_kernel.a: kernel/rmapi_memory.rs
+
+# Retain the GP107 retirement query for the C GPU owner.
+$(OUT)/nv-rust.o_binary: private override LD += -u nv_rs_gp107_runtime_quarantined
