@@ -64,7 +64,12 @@ void nv_rs_nvlink_boot_log(u32 gpu_id, bool booted, u32 status, u32 dlcmd_mask, 
 void nv_rs_nvlink_link_log(u32 gpu_a, u32 link_a, u32 gpu_b, u32 link_b, u32 state_a, u32 state_b);
 void nv_rs_nvlink_hshub_log(u32 gpu_id, u32 peer_id, u32 link_mask, u32 cfg0, u32 cfg1, u32 cfg2);
 int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner);
-void nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner);
+bool nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner);
+bool nv_rs_gpu_owner_runtime_stop_for_remove(struct nv_rs_gpu_owner *owner);
+bool nv_rs_gpu_owner_gp107_runtime_retired(struct nv_rs_gpu_owner *owner);
+bool nv_rs_gpu_owner_quiesce_retained_dma(struct nv_rs_gpu_owner *owner);
+bool nv_rs_runtime_is_current(struct nv_rs_pci *pci);
+bool nv_rs_gp107_runtime_quarantined(struct nv_rs_pci *pci);
 bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner);
 void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool recovering);
 void nv_rs_runtime_park(struct nv_rs_pci *pci);

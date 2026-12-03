@@ -170,10 +170,17 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
     nv_rs_modeset_notify_suspend(gpu_id);
     lost = nv_rs_gpu_pm_verify_alive(gpu) != 0;
     nv_rs_rmapi_revoke_runtime_userd(gpu_id, lost);
-    if (!lost)
-        nv_rs_gpu_owner_runtime_stop(owner);
-    else
+    if (lost)
         dev_warn(dev, "GPU appears lost during PM suspend; skipping engine teardown\n");
+    if (!(lost ? nv_rs_gpu_owner_gp107_runtime_retired(owner)
+               : nv_rs_gpu_owner_runtime_stop(owner))) {
+        nv_rs_gpu_pm_suspend_rollback(gpu);
+        if (!lost)
+            nv_rs_modeset_notify_resume(gpu_id);
+        /* USERD remains revoked until the runtime has retired and a new
+         * activation installs a verified BAR1 mapping. */
+        return -EIO;
+    }
 
     pci_save_state(pdev);
     pci_disable_device(pdev);
@@ -299,7 +306,10 @@ static int nv_rs_pmops_runtime_suspend(struct device *dev)
     if (decision < 0)
         return -EIO;
     if (decision == 1) {
-        nv_rs_gpu_owner_runtime_stop(owner);
+        if (!nv_rs_gpu_owner_runtime_stop(owner)) {
+            nv_rs_gpu_pm_suspend_rollback(nv_rs_gpu_owner_state(owner));
+            return -EIO;
+        }
         pci_save_state(pdev);
         pci_disable_device(pdev);
         pci_set_power_state(pdev, PCI_D3hot);
@@ -374,13 +384,14 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
                                                  pci_channel_state_t state)
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
+    bool retired = true;
     dev_err(&pdev->dev, "nvidia_rs: PCIe AER error detected (state=%d)\n", state);
     if (owner) {
         nv_rs_gpu_owner_set_aer_recovering(owner, true);
-        nv_rs_gpu_owner_runtime_stop(owner);
+        retired = nv_rs_gpu_owner_runtime_stop(owner);
     }
     pci_clear_master(pdev);
-    if (state == pci_channel_io_perm_failure)
+    if (!retired || state == pci_channel_io_perm_failure)
         return PCI_ERS_RESULT_DISCONNECT;
     return PCI_ERS_RESULT_NEED_RESET;
 }
