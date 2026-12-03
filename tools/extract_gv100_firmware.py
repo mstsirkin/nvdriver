@@ -266,6 +266,16 @@ def main(argv=None) -> int:
             ROOT / "target/firmware" / PACK_DIRECTORY / f"{default_name}.json"
             if gp107_only else ROOT / "reports/gv100-firmware-pack.json"
         )
+    destinations = [arguments.out, arguments.manifest]
+    if arguments.family == "all":
+        destinations.extend(arguments.out.parent / f"{family}.fw"
+                            for family in (*LEGACY_FAMILY_BUNDLES, "gp107-acr", "gp107-pmu"))
+        destinations.extend(arguments.out.parent / f"{family}.json"
+                            for family in ("gp107-acr", "gp107-pmu"))
+    elif arguments.family in LEGACY_FAMILY_BUNDLES:
+        destinations = [arguments.out.parent / f"{arguments.family}.fw"]
+    if len({path.resolve() for path in destinations}) != len(destinations):
+        raise SystemExit("firmware container and manifest output paths must be distinct")
     if not arguments.rm_object.is_file():
         raise SystemExit(
             f"kernel object not found: {arguments.rm_object}\n"
