@@ -10,6 +10,7 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::chip_arch::ArchFamily;
+use nv_rs_core::gpu::cilp_preempt::ComputePreemptMode;
 use nv_rs_core::gpu::gv100_irq_service::{
     StormGuardedServicer, PMC_BIT_PGRAPH, PMC_INTR_EN_SET_0, XVE_EOI,
 };
@@ -307,6 +308,8 @@ const GOLDEN_PAGEPOOL_SIZE: u64 = 0x2_0000;
 const GOLDEN_CTX_VA: u64 = 0x1_0040_0000;
 const GOLDEN_ATTRIB_CB_VA: u64 = 0x1_0100_0000;
 const GOLDEN_ATTRIB_CB_SIZE: u32 = 0x98_2c00;
+// GP107 _nv033715rm writes the compute mode in the FECS MAIN header.
+const GP107_MAIN_COMPUTE_PREEMPTION_OFFSET: u64 = 0x84;
 
 const PRAMIN_WIN_REG: u64 = 0x1700;
 const PRAMIN_BASE: u64 = 0x70_0000;
@@ -2545,15 +2548,18 @@ impl LiveEngine {
         image_bytes: u64,
         mapping_bytes: u64,
         runlists: &dyn RunlistOwner,
+        compute_preemption: Option<ComputePreemptMode>,
     ) -> bool {
-        if self.has_gp107_graphics() {
+        if let Some(mode) = compute_preemption {
             self.pramin_copy(address, self.gr_ctx_vram, image_bytes);
             for &(offset, value) in &crate::gp107_firmware::CLONED_CONTEXT_HEADER {
                 self.pramin_write32(address + offset as u64, value);
             }
+            self.pramin_write32(address + GP107_MAIN_COMPUTE_PREEMPTION_OFFSET, mode as u32);
             self.pramin_zero(address + image_bytes, mapping_bytes - image_bytes);
             self.flush_bus();
-            return true;
+            return self.pramin_read32(address + GP107_MAIN_COMPUTE_PREEMPTION_OFFSET)
+                == mode as u32;
         }
         match self.scrub_ce_copy(address, self.gr_ctx_vram, image_bytes, runlists) {
             ScrubCeOutcome::Done => true,
@@ -2590,6 +2596,15 @@ impl LiveEngine {
                 return Ok((slot.vram, mapping_size));
             }
         }
+        let compute_preemption = if self.has_gp107_graphics() {
+            Some(
+                runlists
+                    .gp107_compute_preemption(self.gpu_id, group_id)
+                    .ok_or(status::INVALID_STATE)?,
+            )
+        } else {
+            None
+        };
         // Resolve any already-pending CE retirement BEFORE selecting an inactive cached slot
         // or allocating fresh VRAM from the monotonic internal arena.
         if self.scrub_ce.retire_pending && !self.stop_scrub_ce(runlists) {
@@ -2609,7 +2624,7 @@ impl LiveEngine {
                     None => return Err(status::NO_MEMORY),
                 }
             };
-            if !self.copy_gr_context(vram, main_sz, mapping_size, runlists) {
+            if !self.copy_gr_context(vram, main_sz, mapping_size, runlists, compute_preemption) {
                 // Drop this cached slot while CE can still access its destination.
                 self.tsg_gr_ctxs.as_mut_slice()[pos].vram = 0;
                 return Err(NvStatus(0x65));
@@ -2628,7 +2643,7 @@ impl LiveEngine {
             Some(v) => v,
             None => return Err(status::NO_MEMORY),
         };
-        if !self.copy_gr_context(vram, main_sz, mapping_size, runlists) {
+        if !self.copy_gr_context(vram, main_sz, mapping_size, runlists, compute_preemption) {
             return Err(NvStatus(0x65));
         }
         let _ = self.tsg_gr_ctxs.push(TsgGrCtx {
@@ -4669,6 +4684,41 @@ impl Engine for LiveEngine {
         status::OK
     }
 
+    fn gp107_has_gr_main(&self, gpu: u32, group: u32) -> Result<bool, NvStatus> {
+        if !self.present(gpu) || !self.has_gp107_graphics() {
+            return Err(status::NOT_SUPPORTED);
+        }
+        Ok(self
+            .tsg_gr_ctxs
+            .iter()
+            .any(|ctx| ctx.active && ctx.group_id == group))
+    }
+
+    fn gp107_write_compute_preemption(
+        &mut self,
+        gpu: u32,
+        group: u32,
+        mode: ComputePreemptMode,
+    ) -> NvStatus {
+        if !self.present(gpu) || !self.has_gp107_graphics() {
+            return status::NOT_SUPPORTED;
+        }
+        let Some(ctx) = self
+            .tsg_gr_ctxs
+            .iter()
+            .find(|ctx| ctx.active && ctx.group_id == group)
+        else {
+            return status::INVALID_STATE;
+        };
+        let address = ctx.vram + GP107_MAIN_COMPUTE_PREEMPTION_OFFSET;
+        self.pramin_write32(address, mode as u32);
+        self.flush_bus();
+        if self.pramin_read32(address) != mode as u32 {
+            return status::INVALID_STATE;
+        }
+        status::OK
+    }
+
     fn video_notify_begin(&mut self, _gpu: u32, _address: u64, _size: u64) -> NvStatus {
         status::OK
     }
@@ -5865,6 +5915,24 @@ impl Engine for LiveEnginePool {
 
     fn uses_gp107_ramfc(&self, gpu: u32) -> bool {
         self.by_gpu(gpu).is_some_and(|engine| engine.uses_gp107_ramfc(gpu))
+    }
+
+    fn gp107_has_gr_main(&self, gpu: u32, group: u32) -> Result<bool, NvStatus> {
+        self.by_gpu(gpu)
+            .ok_or(status::NOT_SUPPORTED)?
+            .gp107_has_gr_main(gpu, group)
+    }
+
+    fn gp107_write_compute_preemption(
+        &mut self,
+        gpu: u32,
+        group: u32,
+        mode: ComputePreemptMode,
+    ) -> NvStatus {
+        self.by_gpu_mut(gpu)
+            .map_or(status::INVALID_STATE, |engine| {
+                engine.gp107_write_compute_preemption(gpu, group, mode)
+            })
     }
 
     fn gp107_cuda_boost(
