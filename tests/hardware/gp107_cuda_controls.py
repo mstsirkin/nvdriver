@@ -158,12 +158,15 @@ def capture(args):
         command = command[1:]
     if not command:
         raise ValueError("a CUDA workload is required after --")
-    with tempfile.NamedTemporaryFile(mode="w") as program:
-        program.write(TRACE.replace("COMM", json.dumps(args.comm)))
-        program.flush()
+    with tempfile.TemporaryDirectory(prefix="nv-gp107-", dir="/tmp") as temp:
+        program = Path(temp) / "trace.bt"
+        program.write_text(TRACE.replace("COMM", json.dumps(args.comm)))
+        wrapper = Path(temp) / "workload"
+        wrapper.write_text("#!/bin/sh\nexec " + shlex.join(command) + "\n")
+        wrapper.chmod(0o700)
         try:
             run = subprocess.run(
-                ["bpftrace", "-c", shlex.join(command), program.name],
+                ["bpftrace", "-c", str(wrapper), str(program)],
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=45,
             )
         except subprocess.TimeoutExpired as error:
