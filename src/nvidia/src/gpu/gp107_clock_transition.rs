@@ -195,12 +195,28 @@ pub fn boost_operating_point(
     if !(gpc.min_mhz..=gpc.max_mhz).contains(&requested_mhz) {
         return Err(NvStatus::NOT_SUPPORTED);
     }
-    let (master, point) =
-        point_at_or_above(&domains, &programs, status, GPC_DOMAIN, requested_mhz)?;
-    if point.frequency_mhz > gpc.max_mhz {
+    let gpc_point = point_at_or_above(&domains, &programs, status, GPC_DOMAIN, requested_mhz)?;
+    if gpc_point.1.frequency_mhz > gpc.max_mhz {
         return Err(NvStatus::NOT_SUPPORTED);
     }
+    // The logic-rail floor also covers the independent video and memory
+    // clock programs in NVIDIA's GP107 active descriptor.
+    let memory = active.clocks[usize::from(MEMORY_DOMAIN)].nominal_mhz;
+    let video = active.clocks[usize::from(VIDEO_DOMAIN)].max_mhz;
+    let memory_point = point_at_or_above(&domains, &programs, status, MEMORY_DOMAIN, memory)?;
+    let video_point = point_at_or_above(&domains, &programs, status, VIDEO_DOMAIN, video)?;
     let slave = |domain, mask| {
+        let master_index = domains
+            .domains()
+            .find(|entry| entry.index == domain)
+            .and_then(|entry| entry.master_index)
+            .ok_or(NvStatus::NOT_SUPPORTED)?;
+        let (master, point) = match master_index {
+            GPC_DOMAIN => gpc_point,
+            MEMORY_DOMAIN => memory_point,
+            VIDEO_DOMAIN => video_point,
+            _ => return Err(NvStatus::NOT_SUPPORTED),
+        };
         let ratio = programs
             .slave_ratio(master, domain)
             .ok_or(NvStatus::NOT_SUPPORTED)?;
@@ -213,19 +229,13 @@ pub fn boost_operating_point(
         )
     };
     let clocks = FllClocks {
-        gpc_khz: u32::from(point.frequency_mhz) * 1000,
+        gpc_khz: u32::from(gpc_point.1.frequency_mhz) * 1000,
         xbar_khz: slave(XBAR_DOMAIN, XBAR2CLK)?,
         sys_khz: slave(SYS_DOMAIN, SYS2CLK)?,
     };
-    // The logic-rail floor also covers the independent video and memory
-    // clock programs in NVIDIA's GP107 active descriptor.
-    let memory = active.clocks[usize::from(MEMORY_DOMAIN)].nominal_mhz;
-    let video = active.clocks[usize::from(VIDEO_DOMAIN)].max_mhz;
-    let (_, memory) = point_at_or_above(&domains, &programs, status, MEMORY_DOMAIN, memory)?;
-    let (_, video) = point_at_or_above(&domains, &programs, status, VIDEO_DOMAIN, video)?;
-    let minimum_uv = memory.voltage_uv.max(video.voltage_uv);
+    let minimum_uv = memory_point.1.voltage_uv.max(video_point.1.voltage_uv);
     let rail = LogicRail {
-        target_uv: point.voltage_uv.max(minimum_uv),
+        target_uv: gpc_point.1.voltage_uv.max(minimum_uv),
         minimum_uv,
     };
     Ok(OperatingPoint { clocks, rail })
@@ -236,6 +246,7 @@ mod tests {
     extern crate std;
 
     use super::*;
+    use crate::gpu::rom_bit;
 
     #[test]
     fn gpc_slave_rejects_unrepresentable_pstate_limits() {
@@ -325,7 +336,7 @@ mod tests {
     #[ignore = "requires the board ROM, the NVIDIA FLL group, and evaluated clock fixture"]
     fn gp107_boost_operating_point_matches_stock() {
         let file = |name| std::fs::read(std::env::var_os(name).unwrap()).unwrap();
-        let rom = file("GP107_BOARD_ROM");
+        let mut rom = file("GP107_BOARD_ROM");
         let status = file("GP107_STOCK_VF_STATUS");
         let groups =
             std::path::PathBuf::from(std::env::var_os("GP107_STOCK_BOARD_GROUPS").unwrap());
@@ -340,5 +351,52 @@ mod tests {
             .clock_request(point.rail, true, &mut actual)
             .unwrap();
         assert_eq!(actual.as_slice(), expected);
+
+        let bit = rom_bit::locate(&rom, 0).unwrap();
+        let token = rom_bit::find_bit_token(&rom, bit.offset, rom_bit::BitTokenId::Clock)
+            .unwrap()
+            .unwrap();
+        let tables = rom_bit::parse_bit_clock_ptrs(&rom, &token).unwrap();
+        // VBIOS clock table v0x10 has 7 header bytes and 9 bytes per domain.
+        let xbar_master = tables.clocks_table_ptr as usize + 7 + usize::from(XBAR_DOMAIN) * 9 + 3;
+        rom[xbar_master] = MEMORY_DOMAIN;
+        assert_eq!(
+            boost_operating_point(&rom, &fll, &status),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+
+        let memory = active_memory_point(&rom, &status);
+        // The clock-program table has an 8-byte header and 27-byte entries.
+        let program = tables.clock_programming_ptr as usize + 8 + usize::from(memory.0) * 27;
+        rom[program] &= 0xf0; // VBIOS usage 0 is a ratio master.
+        let ratio = program + 13;
+        let memory_ratio = 60;
+        rom[ratio..ratio + 3].copy_from_slice(&[XBAR_DOMAIN, memory_ratio, 0]);
+        let updated = boost_operating_point(&rom, &fll, &status).unwrap();
+        assert_ne!(updated.clocks.xbar_khz, point.clocks.xbar_khz);
+        assert_eq!(updated.clocks.gpc_khz, point.clocks.gpc_khz);
+        assert_eq!(updated.clocks.sys_khz, point.clocks.sys_khz);
+        let scale = gp107_clock_fll::frequency_scale(&fll, XBAR2CLK, None).unwrap();
+        assert_eq!(
+            updated.clocks.xbar_khz,
+            1000 * scale.round_down(
+                (u32::from(memory.1.frequency_mhz) * u32::from(memory_ratio) / 100) as u16
+            )
+        );
+    }
+
+    fn active_memory_point(rom: &[u8], status: &[u8]) -> (u8, VfPair) {
+        let pstates = ClockPstates::from_rom(rom).unwrap();
+        let active = pstates
+            .state_by_id(pstates.boost_clock(0).unwrap().pstate_id)
+            .unwrap();
+        point_at_or_above(
+            &ClockDomains::from_rom(rom).unwrap(),
+            &ClockPrograms::from_rom(rom).unwrap(),
+            status,
+            MEMORY_DOMAIN,
+            active.clocks[usize::from(MEMORY_DOMAIN)].nominal_mhz,
+        )
+        .unwrap()
     }
 }
