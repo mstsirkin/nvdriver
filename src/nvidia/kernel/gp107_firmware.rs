@@ -1904,9 +1904,16 @@ impl Drop for FirmwareReservation {
 
 /// A failed clock boot can fall back only before the runtime callback and
 /// after the prior voltage, FLL registers, and firmware mappings are restored.
+#[derive(Clone, Copy)]
 pub(crate) enum Gp107ClockRunError {
     Fallback(i32),
     Fatal(i32),
+}
+
+impl From<i32> for Gp107ClockRunError {
+    fn from(error: i32) -> Self {
+        Self::Fatal(error)
+    }
 }
 
 pub(crate) struct RuntimeClockBoard(pmu::BoardGroups);
@@ -2072,7 +2079,7 @@ impl PreparedFirmware {
                 );
                 &mut *owner
             },
-            Err(error) => return aperture.close().and(Err(*error)).map_err(Fatal),
+            Err(error) => return aperture.close().map_err(Fatal).and(Err(*error)),
         };
 
         let started = cycle.start(&mut aperture, graphics, board);
@@ -2169,7 +2176,7 @@ impl ActiveAcrCycle {
         fb_bytes: u64,
         owner_lease: GpuLease,
         pmu_baseline: Option<[u32; 10]>,
-    ) -> Result<Self, i32> {
+    ) -> Result<Self, Gp107ClockRunError> {
         let with_pmu = pmu_baseline.is_some();
         let region = if with_pmu {
             PMU_REGION_BYTES
@@ -2177,7 +2184,7 @@ impl ActiveAcrCycle {
             REGION_BYTES
         };
         if firmware.shadow.size != region as usize {
-            return Err(-22);
+            return Err(Gp107ClockRunError::Fatal(-22));
         }
         let protected = shadow.checked_add(u64::from(region)).ok_or(-22)?;
         let code = protected.checked_add(u64::from(region)).ok_or(-22)?;
@@ -2193,7 +2200,7 @@ impl ActiveAcrCycle {
             .map_or(firmware_end, |allocation| allocation.end);
         let end = scratch.checked_add(SCRATCH_BYTES as u64).ok_or(-22)?;
         if shadow & u64::from(REGION_BYTES - 1) != 0 || end > fb_bytes {
-            return Err(-22);
+            return Err(Gp107ClockRunError::Fatal(-22));
         }
 
         let before = wpr_bounds(aperture.guard)?;
@@ -2201,7 +2208,7 @@ impl ActiveAcrCycle {
             .iter()
             .any(|&(lo, hi)| hi >= lo && (hi != 0 || lo != 0))
         {
-            return Err(-16);
+            return Err(Gp107ClockRunError::Fatal(-16));
         }
         avoid_protected(aperture.guard, shadow, end)?;
         let sec2_mask = engine_pmc_mask(aperture.guard, 0x0d)?;
@@ -2225,7 +2232,10 @@ impl ActiveAcrCycle {
         )?;
         let mut original = ImageBuffer::allocate((end - shadow) as usize)?;
         read_snapshot(aperture, shadow, original.bytes_mut())?;
-        let pmu = framebuffer.map(pmu::SessionStorage::allocate).transpose()?;
+        let pmu = framebuffer
+            .map(pmu::SessionStorage::allocate)
+            .transpose()
+            .map_err(Gp107ClockRunError::Fallback)?;
         let flush = ContextFlushPage::allocate(aperture.guard)?;
         Ok(Self {
             firmware,
