@@ -3474,10 +3474,12 @@ void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev)
         nv_rs_rmapi_revoke_gpu_userd(minor, generation);
         wait_event(nv_rs_rmapi_owner_wq, nv_rs_rmapi_node_start_idle(minor));
     }
-    if (owner)
-        nv_rs_gpu_owner_runtime_stop(owner);
-    nv_rs_rmapi_allocs_unmap_dev(&pdev->dev);
-    nv_rs_uvm_unmap_gpu_dev(&pdev->dev);
+    if (nv_rs_gpu_owner_runtime_stop(owner) || nv_rs_gpu_owner_quiesce_retained_dma(owner)) {
+        nv_rs_rmapi_allocs_unmap_dev(&pdev->dev);
+        nv_rs_uvm_unmap_gpu_dev(&pdev->dev);
+    } else {
+        dev_err(&pdev->dev, "nvidia_rs: retaining DMA mappings after unverified GPU retirement\n");
+    }
     if (minor >= 0) {
 #ifdef CONFIG_PROC_FS
         if (nv_rs_rmapi_gpu_nodes[minor].proc_dir) {

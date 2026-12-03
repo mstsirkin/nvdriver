@@ -38,6 +38,7 @@ struct nv_rs_gpu_owner {
     wait_queue_head_t runtime_wq;
     atomic_t runtime_starting;
     struct task_struct *runtime_task;
+    bool gp107;
     bool runtime_started;
     bool runtime_parked;
     bool runtime_stop_req;
@@ -533,6 +534,13 @@ static struct nv_rs_gpu_owner *find_runtime_owner(struct nv_rs_pci *pci)
     return owner;
 }
 
+bool nv_rs_runtime_is_current(struct nv_rs_pci *pci)
+{
+    struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
+    return owner && READ_ONCE(owner->runtime_task) == current;
+}
+
+
 int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
 {
     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
@@ -665,6 +673,13 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
         return err;
     }
     mutex_lock(&owner->runtime_lock);
+    if (owner->gp107 && (READ_ONCE(owner->runtime_stopping) ||
+                         nv_rs_gp107_runtime_quarantined(pci))) {
+        mutex_unlock(&owner->runtime_lock);
+        nv_rs_pci_power_put(pci);
+        nv_rs_pci_put(pci);
+        return -EBUSY;
+    }
     if (READ_ONCE(owner->runtime_started)) {
         err = owner->runtime_error;
         mutex_unlock(&owner->runtime_lock);
@@ -746,10 +761,12 @@ bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner)
            atomic_read(&owner->runtime_starting) > 0;
 }
 
-void nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner)
+bool nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner)
 {
+    bool retired;
+
     if (!owner)
-        return;
+        return true;
     mutex_lock(&owner->runtime_lock);
     if (READ_ONCE(owner->runtime_started)) {
         bool stopped;
@@ -766,14 +783,28 @@ void nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner)
                                               msecs_to_jiffies(10000)) != 0;
         if (!stopped) {
             dev_warn(nv_rs_pci_device(owner->pci),
-                     "nvidia_rs: runtime stop timed out after 10s; continuing teardown\n");
+                     "nvidia_rs: runtime stop timed out after 10s\n");
         }
         owner->runtime_parked = false;
         /* Only lift the admission veto once the worker has actually retired. */
         if (stopped)
             smp_store_release(&owner->runtime_stopping, false);
     }
+    if (owner->gp107 && READ_ONCE(owner->runtime_stopping) &&
+        completion_done(&owner->runtime_stopped))
+        smp_store_release(&owner->runtime_stopping, false);
+    retired = !owner->gp107 ||
+        (!READ_ONCE(owner->runtime_stopping) && !READ_ONCE(owner->runtime_task) &&
+         !nv_rs_gp107_runtime_quarantined(owner->pci));
     mutex_unlock(&owner->runtime_lock);
+    return retired;
+}
+
+bool nv_rs_gpu_owner_quiesce_retained_dma(struct nv_rs_gpu_owner *owner)
+{
+    return owner && !READ_ONCE(owner->runtime_stopping) &&
+           !READ_ONCE(owner->runtime_task) &&
+           nv_rs_pci_quiesce_dma(owner->pci) == 0;
 }
 
 void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool recovering)
@@ -915,6 +946,7 @@ int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info 
     owner = kzalloc(sizeof(*owner), GFP_KERNEL);
     if (!owner) return -ENOMEM;
     owner->pci = pci;
+    owner->gp107 = ((info->boot0 >> 20) & 0x1ff) == 0x137;
     mutex_init(&owner->operation);
     mutex_init(&owner->runtime_lock);
     atomic_set(&owner->operation_waiters,0);
@@ -958,6 +990,8 @@ static int open_gpu(struct inode *inode, struct file *file)
     if (!device)
         return -ENODEV;
     owner = container_of(device, struct nv_rs_gpu_owner, open_device);
+    if (nv_rs_gp107_runtime_quarantined(owner->pci))
+        return -EIO;
 
     /* If the background runtime worker already owns a live, ready session,
      * reuse it instead of re-entering first-open under misc_mtx (#57).
@@ -1022,11 +1056,17 @@ void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
 {
     if (!owner)
         return;
-    nv_rs_gpu_mark_removed(owner->gpu);
     if (owner->open_registered) {
         misc_deregister(&owner->open_device);
         owner->open_registered = false;
     }
+    if (owner->gp107 && (READ_ONCE(owner->runtime_stopping) ||
+                         READ_ONCE(owner->runtime_task) ||
+                         nv_rs_gp107_runtime_quarantined(owner->pci))) {
+        pr_err("nvidia_rs: retaining GP107 owner after unverified runtime retirement\n");
+        return;
+    }
+    nv_rs_gpu_mark_removed(owner->gpu);
     if (owner->registered) {
         int error=nv_rs_gpu_registry_retire(owner->gpu,&owner->key);
         if (error) {

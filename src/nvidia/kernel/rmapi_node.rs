@@ -1538,15 +1538,21 @@ pub(crate) unsafe fn lookup_channel(
         let Some(info) = node.classes.channels.channel_info(client, handle) else {
             return Err(nv_rs_core::rmapi::status::INVALID_CHANNEL);
         };
-        let (ctx_vram, ctx_size) = if info.runlist == 0 {
-            match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(info.gpu) {
-                Some(eng) => {
-                    eng.gr_context_buffer_for_group(info.group_id, &node.classes.channels)?
+        let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+        let (ctx_vram, ctx_size) = match engines.by_gpu_mut(info.gpu) {
+            Some(engine) => {
+                let needs_context = if engine.has_gp107_graphics() {
+                    info.has_graphics_object
+                } else {
+                    info.runlist == 0
+                };
+                if needs_context {
+                    engine.gr_context_buffer_for_group(info.group_id, &node.classes.channels)?
+                } else {
+                    (0, 0)
                 }
-                None => (0, 0),
             }
-        } else {
-            (0, 0)
+            None => (0, 0),
         };
         Ok((
             info.runlist,
@@ -1666,7 +1672,7 @@ pub(crate) unsafe fn stop_channel_context(
                 .channels
                 .set_context_bound(client, handle, false);
             if let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(info.gpu) {
-                if eng.active {
+                if eng.active && (!eng.has_gp107_graphics() || info.has_graphics_object) {
                     use nv_rs_core::rmapi::channel::Engine;
                     let _ = eng.evict_ctx(info.gpu, info.group_id, info.id, info.instance);
                 }
@@ -1982,6 +1988,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
     main_ctx_size: u64,
     vram_bytes: u64,
     vram_probed: bool,
+    graphics: Option<&crate::gp107_firmware::Gp107RuntimeResources>,
 ) -> Result<(), i32> {
     unsafe {
         unsafe extern "C" {
@@ -2013,6 +2020,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
             main_ctx_size,
             total_vram,
             vram_probed,
+            graphics,
         )?;
         let (_legacy_cursor, _legacy_floor, legacy_video_last) =
             nv_rs_core::mmu::vram::legacy_vram_window(total_vram);
@@ -2036,6 +2044,9 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 last: legacy_video_last,
             });
             facts.vram_total_bytes = total_vram;
+            if let Some(resources) = graphics {
+                facts.gr_fs = Some(resources.floorsweeping);
+            }
             facts.uuid = nv_rs_core::rmapi::gpu::try_compute_gpu_uuid_from_fuses(try_rd)
                 .unwrap_or([core::hint::black_box(0u8); 16]);
             if let Some((bver, oem)) = nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(&rd) {
@@ -2079,6 +2090,17 @@ pub(crate) unsafe fn activate_legacy_runtime(
     Ok(())
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn legacy_bar1_retained(pci: *mut core::ffi::c_void) -> bool {
+    unsafe extern "C" {
+        fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
+    }
+    unsafe {
+        let gpu_id = nv_rs_pci_gpu_id(pci);
+        gpu_id != u32::MAX && (&*ptr::addr_of!(LIVE_ENGINES)).legacy_bar1_retained(gpu_id)
+    }
+}
+
 /// Deactivates the live GV100/legacy/GSP-RM engine before teardown.
 ///
 /// # Safety
@@ -2087,6 +2109,11 @@ pub(crate) unsafe fn activate_legacy_runtime(
 /// `nv_rs_rm_api_lock` before returning so the caller's guard remains balanced.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) {
+    let _ = unsafe { deactivate_runtime_checked(pci) };
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn deactivate_runtime_checked(pci: *mut core::ffi::c_void) -> Result<(), i32> {
     unsafe {
         unsafe extern "C" {
             fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
@@ -2106,18 +2133,25 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) {
             if crate::gsp_bringup::has_active_session(gpu_id) {
                 crate::gsp_bringup::teardown_gsp_rm(gpu_id);
             }
-            (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).deactivate_gpu(gpu_id);
+            let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+            let gp107 = engines.by_gpu(gpu_id).is_some_and(|engine| engine.has_gp107_graphics());
+            let stopped = engines.deactivate_gpu(gpu_id);
             let node_ptr = RMAPI_NODE_PTR;
             if !node_ptr.is_null() {
                 let node = &mut *node_ptr;
                 if let Some(facts) = node.gpus.facts_mut(gpu_id) {
                     facts.video = None;
+                    if gp107 {
+                        facts.gr_fs = None;
+                    }
                 }
             }
             nv_rs_rmapi_node_unlock();
             nv_rs_rm_api_lock();
+            return stopped;
         }
     }
+    Err(-19)
 }
 
 /// Issues an exact GV100 GPU MMU TLB invalidate (`0x100cb8/0x100cec/0x100cbc`) + FB flush
