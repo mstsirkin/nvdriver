@@ -672,8 +672,8 @@ fn a_reply_for_a_longer_request_is_refused_not_indexed() {
     );
 }
 
-/// Fails the interrupt query of the wait.
-struct Broken(Model);
+/// Fails staging or the interrupt query of the published request.
+struct Broken(Model, bool);
 impl Io for Broken {
     type Timeout = ();
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
@@ -689,7 +689,11 @@ impl Io for Broken {
         self.0.surface_write(offset, bytes)
     }
     fn bus_flush(&mut self) -> Result<(), NvStatus> {
-        self.0.bus_flush()
+        if self.1 {
+            Err(NvStatus(0x999))
+        } else {
+            self.0.bus_flush()
+        }
     }
     fn timeout_start(&mut self) -> Result<(), NvStatus> {
         self.0.timeout_start()
@@ -714,11 +718,36 @@ impl Io for Broken {
 #[test]
 fn a_failed_wait_leaves_no_pending_request() {
     let (model, mut transport) = ready();
-    let mut broken = Broken(model);
+    let mut broken = Broken(model, false);
     let mut request = bootstrap_request(FALCON_FECS, true);
     assert_eq!(
         transport.execute(&mut broken, &mut request),
         Err(NvStatus(0x999))
     );
     assert_eq!(transport.pending, None);
+    assert!(transport.has_failed());
+    assert_eq!(
+        transport.execute(&mut broken, &mut request),
+        Err(INVALID_STATE)
+    );
+}
+
+#[test]
+fn a_failed_stage_preserves_the_sequence_and_command_heap() {
+    let (model, mut transport) = ready();
+    let mut broken = Broken(model, true);
+    let sequence = transport.last_sequence;
+    let head = transport.command_head(Queue::Low);
+    let index = broken.0.registers[&head];
+    for _ in 0..128 {
+        let mut request = bootstrap_request(FALCON_FECS, true);
+        assert_eq!(
+            transport.execute(&mut broken, &mut request),
+            Err(NvStatus(0x999))
+        );
+        assert_eq!(transport.pending, None);
+        assert!(!transport.has_failed());
+        assert_eq!(transport.last_sequence, sequence);
+        assert_eq!(broken.0.registers[&head], index);
+    }
 }
