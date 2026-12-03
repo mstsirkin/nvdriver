@@ -235,6 +235,82 @@ fn traced_argument_block_layout() {
 }
 
 #[test]
+fn gp107_command_line_matches_stock_falcon_dmem() {
+    // The GP107 capture with NVIDIA's driver recorded PMU+0xd30 with Falcon HWCFG 0x400e0100.
+    // The fixture owns synthetic framebuffer addresses and register responses.
+    let inputs = Inputs {
+        instance_address: 0x1_1234_5000,
+        surface_address: 0x1_1240_0000,
+        surface_bytes: 0x20_7a00,
+        buffer: false,
+        boot_vector: 0x5e00,
+        os_version: 0x249_8436,
+        gpu_90c: false,
+        gpu_916: false,
+        gpu_6d59: false,
+        argument_cb0: 0,
+        gcx: false,
+        lpwr_gating: false,
+        second_surface: false,
+    };
+    let mut model = Model {
+        inputs: Some(inputs),
+        reads: [
+            (ENGINE_RESET, std::vec![0]),
+            (REG_1221FC, std::vec![0]),
+            (ENGINE_RESET_STATUS, std::vec![0x77]),
+            (MAILBOX0, std::vec![0]),
+            (DMACTL, std::vec![0]),
+            (IDLESTATE, std::vec![0]),
+            (BOOT0, std::vec![0x1370_00a1]),
+            (ITFEN, std::vec![4, 5]),
+            (DEBUG1, std::vec![0x40, 0x1_0040]),
+            (BIND_DONE, std::vec![1]),
+            (HWCFG, std::vec![0x400e_0100]),
+            (DMEM_BOUNDARY, std::vec![0x100]),
+            (CPUCTL, std::vec![0x50]),
+            (CPUCTL_ALIAS, std::vec![0]),
+        ]
+        .into_iter()
+        .collect(),
+        settings: pairs("fs13=0 fs7=0 clk=0 freq=83d60 fuse=0 fusev=1"),
+        ..Model::default()
+    };
+    let outcome = load(&mut model, &inputs).unwrap();
+    assert_eq!(outcome.status, NvStatus::OK);
+    assert_eq!(outcome.state, 2);
+
+    let words = [
+        0x202f_bf00u32,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0x400_0000,
+        0,
+        0x2020_7a00,
+        4,
+        0,
+    ];
+    assert_eq!(
+        outcome.arguments,
+        words.map(u32::to_le_bytes).as_flattened()
+    );
+    let port = model
+        .trace
+        .iter()
+        .position(|step| step == "w:10a1c0:100ffd0")
+        .expect("DMEM auto-increment at 0xffd0");
+    for (step, word) in model.trace[port + 1..port + 13].iter().zip(words) {
+        assert_eq!(step, &format!("w:10a1c4:{word:x}"));
+    }
+    assert_eq!(model.trace[port + 13], "w:10a104:5e00");
+    assert_eq!(model.trace.last().unwrap(), "w:10a080:2498436");
+}
+
+#[test]
 fn unsupported_inputs_are_refused_before_any_access() {
     let mut model = Model::default();
     let mut inputs = Inputs::traced_v100();
