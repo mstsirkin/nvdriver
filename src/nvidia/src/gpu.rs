@@ -90,6 +90,7 @@ pub mod gp107_clock_thermal;
 pub mod gp107_clock_transition;
 pub mod gp107_clock_vfe;
 pub mod gp107_clock_vin;
+pub mod gp107_pmu_init;
 pub mod gp107_sec2;
 pub mod gp107_voltage;
 pub mod gp107_wpr;
