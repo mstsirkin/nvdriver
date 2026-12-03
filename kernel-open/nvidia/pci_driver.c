@@ -175,6 +175,10 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
     if (!(lost ? nv_rs_gpu_owner_gp107_runtime_retired(owner)
                : nv_rs_gpu_owner_runtime_stop(owner))) {
         nv_rs_gpu_pm_suspend_rollback(gpu);
+        if (!lost)
+            nv_rs_modeset_notify_resume(gpu_id);
+        /* USERD remains revoked until the runtime has retired and a new
+         * activation installs a verified BAR1 mapping. */
         return -EIO;
     }
 
@@ -302,8 +306,10 @@ static int nv_rs_pmops_runtime_suspend(struct device *dev)
     if (decision < 0)
         return -EIO;
     if (decision == 1) {
-        if (!nv_rs_gpu_owner_runtime_stop(owner))
+        if (!nv_rs_gpu_owner_runtime_stop(owner)) {
+            nv_rs_gpu_pm_suspend_rollback(nv_rs_gpu_owner_state(owner));
             return -EIO;
+        }
         pci_save_state(pdev);
         pci_disable_device(pdev);
         pci_set_power_state(pdev, PCI_D3hot);
