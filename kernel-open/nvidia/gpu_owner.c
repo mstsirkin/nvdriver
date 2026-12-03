@@ -775,6 +775,14 @@ int nv_rs_runtime_request_gr_reset(struct nv_rs_pci *pci)
     return owner->runtime_gr_reset_rc;
 }
 
+/* runtime_lock serializes startup with the operation completing this stop. */
+static void reconcile_gp107_runtime_stop(struct nv_rs_gpu_owner *owner)
+{
+    if (owner->gp107 && READ_ONCE(owner->runtime_stopping) &&
+        !READ_ONCE(owner->runtime_task) && completion_done(&owner->runtime_stopped))
+        smp_store_release(&owner->runtime_stopping, false);
+}
+
 int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
 {
     struct nv_rs_pci *pci;
@@ -796,6 +804,7 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
         return err;
     }
     mutex_lock(&owner->runtime_lock);
+    reconcile_gp107_runtime_stop(owner);
     if (owner->gp107 && (READ_ONCE(owner->runtime_stopping) ||
                          nv_rs_gp107_runtime_quarantined(pci))) {
         mutex_unlock(&owner->runtime_lock);
@@ -923,9 +932,7 @@ bool nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner)
         if (stopped)
             smp_store_release(&owner->runtime_stopping, false);
     }
-    if (owner->gp107 && READ_ONCE(owner->runtime_stopping) &&
-        completion_done(&owner->runtime_stopped))
-        smp_store_release(&owner->runtime_stopping, false);
+    reconcile_gp107_runtime_stop(owner);
     retired = nv_rs_gpu_owner_gp107_runtime_retired(owner);
     mutex_unlock(&owner->runtime_lock);
     return retired;
