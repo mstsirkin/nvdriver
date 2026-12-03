@@ -2,10 +2,13 @@ use nv_rs_core::gpu::gp107_wpr::{self, Error, GraphicsFirmware, Sec2Firmware};
 use std::{path::Path, process::Command};
 
 fn firmware(name: &str) -> Vec<u8> {
-    let path = Path::new("/lib/firmware/nvidia/gp107").join(format!("{name}.bin.zst"));
+    let path = Path::new("/lib/firmware/nvidia/gp107").join(format!("{name}.bin"));
+    if path.is_file() {
+        return std::fs::read(&path).expect("read installed GP107 firmware");
+    }
     let output = Command::new("zstd")
         .args(["-dc"])
-        .arg(path.canonicalize().unwrap())
+        .arg(path.with_extension("bin.zst"))
         .output()
         .unwrap();
     assert!(output.status.success(), "failed to read firmware {name}");
