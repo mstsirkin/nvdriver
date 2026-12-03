@@ -124,14 +124,14 @@ fn pmu_entry_installed_stock_pack() {
 
 fn graphics_assets(falcon: &str) -> [Vec<u8>; 4] {
     ["bl", "inst", "data", "sig"].map(|part| {
-        let firmware = Path::new("/lib/firmware/nvidia/gp107/gr")
-            .join(std::format!("{falcon}_{part}.bin"));
+        let firmware =
+            Path::new("/lib/firmware/nvidia/gp107/gr").join(std::format!("{falcon}_{part}.bin"));
         if firmware.is_file() {
             return std::fs::read(&firmware).expect("read installed GP107 graphics firmware");
         }
         let result = Command::new("zstd")
             .arg("-dc")
-            .arg(firmware.with_extension("bin.zst"))
+            .arg(firmware.with_extension("bin.zst").canonicalize().unwrap())
             .output()
             .expect("read installed GP107 graphics firmware");
         assert!(result.status.success());

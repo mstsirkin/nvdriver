@@ -8,7 +8,7 @@ fn firmware(name: &str) -> Vec<u8> {
     }
     let output = Command::new("zstd")
         .args(["-dc"])
-        .arg(path.with_extension("bin.zst"))
+        .arg(path.with_extension("bin.zst").canonicalize().unwrap())
         .output()
         .unwrap();
     assert!(output.status.success(), "failed to read firmware {name}");
