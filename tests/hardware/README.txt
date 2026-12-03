@@ -36,7 +36,8 @@ cc -std=c11 -Wall -Wextra -Werror -I"$CUDA_HOME/include" \
   tests/hardware/gp107_cuda_clock.c -lcuda -o /tmp/gp107-clock
 
 With NVIDIA's driver bound, capture the CUDA workload and its replies for the
-selected PCI address. The capture requires permission to run bpftrace.
+selected PCI address. Set PCI_BDF to the target's full address from lspci.
+The capture requires permission to run bpftrace.
 
 python3 tests/hardware/gp107_cuda_controls.py capture --comm gp107-clock \
   --log nvidia-clock.log nvidia-controls.json -- /tmp/gp107-clock "$PCI_BDF"
