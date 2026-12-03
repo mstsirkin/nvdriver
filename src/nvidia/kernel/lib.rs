@@ -57,6 +57,8 @@ mod ga10x_objects;
 mod gpu;
 #[allow(dead_code)]
 mod gpu_registry;
+mod gp107_firmware;
+mod gp107_gr;
 mod gr_bringup;
 mod gsp_bringup;
 #[cfg(not(nv_rs_edu_guest))]
