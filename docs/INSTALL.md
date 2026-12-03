@@ -324,6 +324,15 @@ If a Tesla P4 or GTX 1070 logs `Devinit DMA retained`, close its clients and unb
 
 Binding the function to `nvidia_rs` retries the drain during PCI probe. The probe returns `EAGAIN` while the old owner finishes cleanup. Once the kernel logs `Devinit DMA cleanup complete; BAR0 released`, bind again. If the device remains connected and the drain keeps failing, arrange a maintenance power cycle. The driver can also release the buffers when PCI reports a physical disconnect.
 
+### Preparing a GP107 device for manual unbind
+
+Close GPU applications first. As root, write `1` to
+`/sys/bus/pci/devices/<BDF>/prepare_remove` before writing the device address
+to the driver's `unbind` file. Preparation stops the runtime worker and
+blocks new runtime starts until the next bind. Only proceed with unbind if
+preparation succeeds. If preparation is interrupted or times out, the driver
+keeps the device bound while the worker retires, and the write can be retried.
+
 ### Testing Safely Without Risking Your Host Desktop (VFIO VM)
 
 If you have an iGPU or second GPU and IOMMU enabled, test `nvdriver` inside a disposable QEMU/KVM VFIO VM instead of bare metal:
