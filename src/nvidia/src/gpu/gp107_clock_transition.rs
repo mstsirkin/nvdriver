@@ -264,7 +264,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires stock GP107 transition requests"]
+    #[ignore = "requires GP107 transition requests from NVIDIA's driver"]
     fn gp107_clock_transition_matches_stock() {
         let fixture =
             std::path::PathBuf::from(std::env::var_os("GP107_STOCK_CLOCK_REQUESTS").unwrap());
@@ -322,7 +322,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires the board ROM, stock FLL, and evaluated clock fixture"]
+    #[ignore = "requires the board ROM, the NVIDIA FLL group, and evaluated clock fixture"]
     fn gp107_boost_operating_point_matches_stock() {
         let file = |name| std::fs::read(std::env::var_os(name).unwrap()).unwrap();
         let rom = file("GP107_BOARD_ROM");

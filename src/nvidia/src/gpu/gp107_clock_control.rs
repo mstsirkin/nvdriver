@@ -93,7 +93,7 @@ mod tests {
     use super::*;
 
     #[test]
-    #[ignore = "requires the board ROM and the stock PMU controller group"]
+    #[ignore = "requires the board ROM and the NVIDIA PMU controller group"]
     fn gp107_frequency_controllers_match_stock() {
         let rom = std::fs::read(std::env::var("GP107_BOARD_ROM").unwrap()).unwrap();
         let captures =

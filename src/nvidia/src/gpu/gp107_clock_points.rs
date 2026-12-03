@@ -129,7 +129,7 @@ mod tests {
     use super::*;
 
     #[test]
-    #[ignore = "requires the board ROM and its stock voltage-frequency groups"]
+    #[ignore = "requires the board ROM and the NVIDIA voltage-frequency groups"]
     fn gp107_vf_groups_match_stock() {
         let rom = std::fs::read(std::env::var("GP107_BOARD_ROM").unwrap()).unwrap();
         let captures =
@@ -153,7 +153,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires the stock evaluated voltage-frequency surface"]
+    #[ignore = "requires the NVIDIA evaluated voltage-frequency surface"]
     fn gp107_vf_status_matches_stock() {
         let path = std::env::var_os("GP107_STOCK_VF_STATUS").unwrap();
         let status = std::fs::read(path).unwrap();

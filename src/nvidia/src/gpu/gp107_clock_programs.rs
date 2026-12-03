@@ -305,7 +305,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires the GP107 board ROM and its stock PMU capture"]
+    #[ignore = "requires the GP107 board ROM and a PMU capture from NVIDIA's driver"]
     fn gp107_clock_programs_match_stock() {
         let rom = std::fs::read(std::env::var_os("GP107_BOARD_ROM").unwrap()).unwrap();
         let dir = std::path::PathBuf::from(std::env::var_os("GP107_STOCK_BOARD_GROUPS").unwrap());
