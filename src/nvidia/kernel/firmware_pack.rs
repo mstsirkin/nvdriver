@@ -30,45 +30,68 @@ pub enum Error {
     Format(firmware_pack::Error),
 }
 
-pub struct LoadedPack {
+pub(crate) struct FirmwareBytes {
     handle: NonNull<c_void>,
     data: NonNull<u8>,
     size: usize,
 }
 
-impl LoadedPack {
-    /// Load and validate a named packed firmware container for this PCI function.
+impl FirmwareBytes {
+    /// Request one NUL-terminated firmware file through Linux.
     /// # Safety
-    /// `pci` is the live adapter token of the calling owner, `path_cstr` is NUL-terminated,
-    /// and the caller is in sleepable process context without spinlocks held.
-    pub unsafe fn request_named(pci: *mut c_void, path_cstr: &[u8]) -> Result<Self, Error> {
+    /// `pci` is the live adapter token of the calling owner and the caller is
+    /// in sleepable process context without spinlocks held.
+    pub(crate) unsafe fn request(pci: *mut c_void, name: &[u8]) -> Result<Self, i32> {
         unsafe {
+            if name.last() != Some(&0) {
+                return Err(-22);
+            }
             let mut data = core::ptr::null();
             let mut size = 0;
             let mut handle = core::ptr::null_mut();
             let error =
-                nv_rs_firmware_request(pci, path_cstr.as_ptr(), &mut data, &mut size, &mut handle);
+                nv_rs_firmware_request(pci, name.as_ptr(), &mut data, &mut size, &mut handle);
             if error != 0 {
-                return Err(Error::Request(error));
+                return Err(error);
             }
             let (Some(handle), Some(data)) = (NonNull::new(handle), NonNull::new(data.cast_mut()))
             else {
                 if !handle.is_null() {
                     nv_rs_firmware_release(handle);
                 }
-                return Err(Error::Request(-5));
+                return Err(-5);
             };
-            let loaded = Self { handle, data, size };
-            // Validate once here; `pack` relies on it.
-            Pack::parse(loaded.bytes()).map_err(Error::Format)?;
-            Ok(loaded)
+            Ok(Self { handle, data, size })
         }
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8] {
+        // The loader keeps the buffer alive and unchanged until release.
+        unsafe { core::slice::from_raw_parts(self.data.as_ptr(), self.size) }
+    }
+}
+
+impl Drop for FirmwareBytes {
+    fn drop(&mut self) {
+        unsafe { nv_rs_firmware_release(self.handle.as_ptr()) };
+    }
+}
+
+pub struct LoadedPack(FirmwareBytes);
+
+impl LoadedPack {
+    /// Load and validate a named packed firmware container for this PCI function.
+    /// # Safety
+    /// Same requirements as [`FirmwareBytes::request`].
+    pub unsafe fn request_named(pci: *mut c_void, path_cstr: &[u8]) -> Result<Self, Error> {
+        let loaded = Self(unsafe { FirmwareBytes::request(pci, path_cstr) }.map_err(Error::Request)?);
+        loaded.pack()?;
+        Ok(loaded)
     }
 
     /// Load and validate the GV100 container for this PCI function.
     /// # Safety
-    /// `pci` is the live adapter token of the calling owner and the caller is
-    /// in sleepable process context without spinlocks held.
+    /// Same requirements as [`FirmwareBytes::request`].
     pub unsafe fn request_gv100(pci: *mut c_void) -> Result<Self, Error> {
         unsafe { Self::request_named(pci, GV100) }
     }
@@ -89,22 +112,11 @@ impl LoadedPack {
         unsafe { Self::request_named(pci, path) }
     }
 
-    fn bytes(&self) -> &[u8] {
-        // The loader keeps the buffer alive and unchanged until release.
-        unsafe { core::slice::from_raw_parts(self.data.as_ptr(), self.size) }
-    }
-
     pub fn size(&self) -> usize {
-        self.size
+        self.0.size
     }
 
     pub fn pack(&self) -> Result<Pack<'_>, Error> {
-        Pack::parse(self.bytes()).map_err(Error::Format)
-    }
-}
-
-impl Drop for LoadedPack {
-    fn drop(&mut self) {
-        unsafe { nv_rs_firmware_release(self.handle.as_ptr()) };
+        Pack::parse(self.0.bytes()).map_err(Error::Format)
     }
 }
