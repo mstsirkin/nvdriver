@@ -46,14 +46,14 @@ fn decode(record: Record<'_>, workspace: &mut Workspace) -> Vec<u8> {
 
 fn stock_pack_bytes() -> Vec<u8> {
     let path = env::var_os("GP107_PMU_FIRMWARE_PACK").expect("set GP107_PMU_FIRMWARE_PACK");
-    fs::read(path).expect("read GP107 stock firmware pack")
+    fs::read(path).expect("read NVIDIA GP107 firmware pack")
 }
 
 #[test]
 #[ignore = "requires the GP107 PMU pack from a local NVIDIA installation"]
 fn pmu_entry_installed_stock_pack() {
     let bytes = stock_pack_bytes();
-    let pack = Pack::parse(&bytes).expect("parse GP107 stock PMU pack");
+    let pack = Pack::parse(&bytes).expect("parse NVIDIA GP107 PMU pack");
     let mut workspace = Workspace::new();
     let mut decode = |record| decode(record, &mut workspace);
     let layout = decode(pack.tagged(0x1143768, 0x12).unwrap());
@@ -146,10 +146,10 @@ fn graphics(assets: &[Vec<u8>; 4]) -> GraphicsFirmware<'_> {
 }
 
 #[test]
-#[ignore = "requires the GP107 stock PMU/SEC2 pack and installed GPU firmware"]
+#[ignore = "requires the NVIDIA GP107 PMU/SEC2 pack and installed GPU firmware"]
 fn pmu_entry_composes_with_matching_sec2() {
     let bytes = stock_pack_bytes();
-    let pack = Pack::parse(&bytes).expect("parse GP107 stock firmware pack");
+    let pack = Pack::parse(&bytes).expect("parse NVIDIA GP107 firmware pack");
     let mut workspace = Workspace::new();
     let mut decode = |record| decode(record, &mut workspace);
     let pmu = [0x114f680, 0x114f698, 0x114b120].map(|id| decode(pack.descriptor(id).unwrap()));
