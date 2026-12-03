@@ -63,7 +63,7 @@ fn write_u32(row: &mut [u8], offset: usize, value: u32) {
 /// supported version uses calibrated logic-rail VIN sensors and a
 /// single FLL descriptor table. Unsupported revisions fail before use.
 pub fn serialize_group(rom: &[u8], fuses: &Fuses, out: &mut [u8]) -> Result<(), NvStatus> {
-    if out.len() != GROUP_BYTES {
+    if out.len() != GROUP_BYTES || fuses.revision == u32::MAX {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
     let bit = rom_bit::locate(rom, 0).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
@@ -141,7 +141,7 @@ mod tests {
     #[test]
     #[ignore = "requires the board ROM, VIN fuse snapshot and a PMU capture from NVIDIA's driver"]
     fn gp107_vin_group_matches_stock() {
-        let rom = std::fs::read(std::env::var("GP107_BOARD_ROM").unwrap()).unwrap();
+        let mut rom = std::fs::read(std::env::var("GP107_BOARD_ROM").unwrap()).unwrap();
         let captures =
             std::path::PathBuf::from(std::env::var_os("GP107_STOCK_BOARD_GROUPS").unwrap());
         let capture = std::fs::read(captures.join("group_0d_03_079500.bin")).unwrap();
@@ -158,5 +158,20 @@ mod tests {
         for (offset, (actual, stock)) in output.into_iter().zip(capture).enumerate() {
             assert_eq!(actual, stock, "VIN at {offset:#x}");
         }
+
+        let bit = rom_bit::locate(&rom, 0).unwrap();
+        let clock = gp107_voltage::token_v2(&rom, bit.offset, rom_bit::BitTokenId::Clock).unwrap();
+        let vin = u32::from_le_bytes(clock[0x14..0x18].try_into().unwrap()) as usize;
+        rom[vin + 4] = (rom[vin + 4] & !7) | 3;
+        let mut fuses = Fuses {
+            revision: 3,
+            ..fuses
+        };
+        assert_eq!(serialize_group(&rom, &fuses, &mut output), Ok(()));
+        fuses.revision = u32::MAX;
+        assert_eq!(
+            serialize_group(&rom, &fuses, &mut output),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
     }
 }
