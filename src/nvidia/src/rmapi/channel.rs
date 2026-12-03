@@ -263,6 +263,11 @@ pub trait Engine {
     /// `_nv028020rm`). No hardware access.
     fn ramfc_policy(&mut self, gpu: u32) -> RamfcPolicy;
 
+    /// GP107's client RAMFC layout uses Pascal CONFIG and no VEID or method buffer.
+    fn uses_gp107_ramfc(&self, _gpu: u32) -> bool {
+        false
+    }
+
     /// `tmrGetCurrentTime` for a notification record: R 0x9410 (high word), R 0x9400 (low
     /// word), R 0x9410 again (the high word must not have changed). Returns the two words
     /// in the order the record stores them: `[high, low]`. Level 6 (the timer is running
@@ -1828,7 +1833,12 @@ impl<A: RmAlloc> Table<A> {
                     scatter_id: 0,
                     ..
                 } => {
-                    let Some(addr) = base.checked_add(userd_offset).filter(|_| in_bounds) else {
+                    let video_offset = if engine.uses_gp107_ramfc(request.gpu) {
+                        slot_offset
+                    } else {
+                        userd_offset
+                    };
+                    let Some(addr) = base.checked_add(video_offset).filter(|_| in_bounds) else {
                         cleanup_rm_group(self, engine);
                         return status::INVALID_ADDRESS;
                     };
@@ -2127,7 +2137,11 @@ impl<A: RmAlloc> Table<A> {
         }
         let mut result = engine.instance_zero(gpu, instance, 0, image::RAMFC_BYTES);
         if result == status::OK {
-            result = ramfc(&parameters, &mut |op| apply(engine, gpu, instance, op));
+            result = if engine.uses_gp107_ramfc(gpu) {
+                image::gp107_ramfc(parameters, &mut |op| apply(engine, gpu, instance, op))
+            } else {
+                ramfc(&parameters, &mut |op| apply(engine, gpu, instance, op))
+            };
         }
         engine.instance_end(gpu, instance, Phase::Ramfc);
         if result != status::OK {
