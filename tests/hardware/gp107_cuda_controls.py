@@ -166,7 +166,7 @@ def capture(args):
         wrapper.chmod(0o700)
         try:
             run = subprocess.run(
-                ["bpftrace", "-c", str(wrapper), str(program)],
+                ["bpftrace", "-c", f"/bin/sh {wrapper}", str(program)],
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=45,
             )
         except subprocess.TimeoutExpired as error:
