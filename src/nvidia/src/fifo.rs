@@ -65,7 +65,7 @@ fn service(result: Result<NvStatus, NvStatus>) -> Result<NvStatus, Error> {
 }
 /// Exact028157 mantissa/exponent reduction used by selected027984 acquire
 /// timeout policy. Inputs are an unsigned64 duration and16/4-bit field widths.
-fn acquire_word(p: RamfcParameters) -> u32 {
+pub(crate) fn acquire_word(p: RamfcParameters) -> u32 {
     if p.acquire_timeout_ms == 0 && !p.acquire_timeout_enabled {
         return 0x7ffff902;
     }
@@ -82,6 +82,13 @@ fn acquire_word(p: RamfcParameters) -> u32 {
     let mantissa = (ticks >> exponent).min(65535) as u32;
     0x80000102 | (exponent << 11) | (mantissa << 15)
 }
+pub(crate) fn gpfifo_base_words(va: u64, entries: u32) -> [u32; 2] {
+    [
+        va as u32,
+        ((va >> 32) as u32 & 0xff) | (entries.trailing_zeros() << 16),
+    ]
+}
+
 /// Original028300's selected ordinary creation path. Preserves MMU-owned PDB,
 /// VA-limit/ATS/subcontext words. Failure preserves all already-written bytes;
 /// the caller retains the unpublished instance for recovery, never schedules it.
@@ -99,12 +106,9 @@ pub fn initialize_ramfc(
         return Err(Error::Argument);
     }
     memory[..0x200].fill(0);
-    put(memory, 0x48, p.gpfifo_va as u32);
-    put(
-        memory,
-        0x4c,
-        ((p.gpfifo_va >> 32) as u32 & 0xff) | (p.gpfifo_entries.trailing_zeros() << 16),
-    );
+    let [base_lo, base_hi] = gpfifo_base_words(p.gpfifo_va, p.gpfifo_entries);
+    put(memory, 0x48, base_lo);
+    put(memory, 0x4c, base_hi);
     put(memory, 0x10, 0xface);
     put(memory, 0x84, 0x20400000);
     let mask = if p.device_mask == 0 {
