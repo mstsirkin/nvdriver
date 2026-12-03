@@ -2292,7 +2292,7 @@ fn park_legacy_runtime(
                 _ => break,
             }
             if let Some(clock) = clock.as_deref_mut() {
-                if !clock.is_uncertain() && nv_rs_runtime_clock_tick_due(pci) {
+                if nv_rs_runtime_clock_tick_due(pci) {
                     let _ = clock.service(None);
                 }
             }
