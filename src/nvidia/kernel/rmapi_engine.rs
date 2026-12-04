@@ -3592,9 +3592,13 @@ impl LiveEngine {
     }
 
     fn gp107_program_main_compute_preemption(&self, main: u64, mode: ComputePreemptMode) -> bool {
+        let effective = match mode {
+            ComputePreemptMode::Cilp => ComputePreemptMode::Cta,
+            other => other,
+        };
         write_pramin_word_verified(
             main + GP107_MAIN_COMPUTE_PREEMPTION_OFFSET,
-            mode as u32,
+            effective as u32,
             |reg| self.read_pci_checked(reg),
             |reg, value| self.write_pascal_register(reg, value).is_ok(),
             || self.flush_pascal_bar1().is_ok(),
