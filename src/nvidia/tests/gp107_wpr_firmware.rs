@@ -200,9 +200,9 @@ fn installed_acr_image_uses_the_correct_segments_and_regions() {
     let load = firmware("acr/ucode_load");
     let boot = firmware("acr/bl");
     let acr = AcrFirmware::parse(&load, &boot).unwrap();
-    assert_eq!(acr.non_secure_code, 0..0x100);
-    assert_eq!(acr.secure_code, 0x100..0x2900);
-    assert_eq!(acr.dmem, 0x2900..0x3900);
+    assert_eq!(acr.non_secure_code(), 0..0x100);
+    assert_eq!(acr.secure_code(), 0x100..0x2900);
+    assert_eq!(acr.dmem(), 0x2900..0x3900);
     assert_eq!(acr.boot_address, 0xfd00);
     assert_eq!(acr.bootloader, &boot[0x200..0x400]);
     let mut output = vec![0u8; acr.image_size()];
