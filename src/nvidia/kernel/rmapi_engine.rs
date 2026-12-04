@@ -2634,8 +2634,10 @@ impl LiveEngine {
                 }
             };
             if !self.copy_gr_context(vram, main_sz, mapping_size, runlists, compute_preemption) {
-                // Drop this cached slot while CE can still access its destination.
-                self.tsg_gr_ctxs.as_mut_slice()[pos].vram = 0;
+                // PRAMIN copies are synchronous. Keep the slot inactive for
+                // a complete rewrite, unless an asynchronous CE may own it.
+                self.tsg_gr_ctxs.as_mut_slice()[pos].vram =
+                    if compute_preemption.is_some() { vram } else { 0 };
                 return Err(NvStatus(0x65));
             }
             self.tsg_gr_ctxs.as_mut_slice()[pos] = TsgGrCtx {
@@ -2653,6 +2655,13 @@ impl LiveEngine {
             None => return Err(status::NO_MEMORY),
         };
         if !self.copy_gr_context(vram, main_sz, mapping_size, runlists, compute_preemption) {
+            if compute_preemption.is_some() {
+                let _ = self.tsg_gr_ctxs.push(TsgGrCtx {
+                    active: false,
+                    group_id: 0,
+                    vram,
+                });
+            }
             return Err(NvStatus(0x65));
         }
         let _ = self.tsg_gr_ctxs.push(TsgGrCtx {
