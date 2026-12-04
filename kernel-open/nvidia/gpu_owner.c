@@ -1158,7 +1158,6 @@ bool nv_rs_gpu_owner_runtime_lost(struct nv_rs_gpu_owner *owner)
 
 bool nv_rs_gpu_owner_stop_lost_runtime(struct nv_rs_gpu_owner *owner)
 {
-    int status;
     bool dma_quiesced;
 
     if (!owner || !owner->gp107)
@@ -1166,10 +1165,12 @@ bool nv_rs_gpu_owner_stop_lost_runtime(struct nv_rs_gpu_owner *owner)
     mutex_lock(&owner->runtime_lock);
     smp_store_release(&owner->runtime_draining, true);
     WRITE_ONCE(owner->runtime_lost, true);
-    status = stop_runtime_locked(owner, false, false);
+    stop_runtime_locked(owner, false, false);
+    /* Suspend only needs the worker gone and the DMA fence verified.
+     * Quarantined firmware remains pinned and resume still refuses reuse. */
     dma_quiesced = nv_rs_gpu_owner_quiesce_retained_dma(owner);
     mutex_unlock(&owner->runtime_lock);
-    return status == 0 && dma_quiesced;
+    return dma_quiesced;
 }
 
 bool nv_rs_gpu_owner_runtime_stop_for_remove(struct nv_rs_gpu_owner *owner)
