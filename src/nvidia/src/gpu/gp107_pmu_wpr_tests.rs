@@ -125,8 +125,7 @@ fn pmu_entry_installed_stock_pack() {
 
 fn graphics_assets(falcon: &str) -> [Vec<u8>; 4] {
     ["bl", "inst", "data", "sig"].map(|part| {
-        let firmware =
-            Path::new("/lib/firmware/nvidia/gp107/gr").join(std::format!("{falcon}_{part}.bin"));
+        let firmware = Path::new("nvidia/gp107/gr").join(std::format!("{falcon}_{part}.bin"));
         firmware_file::read(&firmware)
     })
 }

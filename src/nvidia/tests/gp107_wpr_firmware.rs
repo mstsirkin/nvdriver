@@ -5,7 +5,7 @@ use std::path::Path;
 mod firmware_file;
 
 fn firmware(name: &str) -> Vec<u8> {
-    firmware_file::read(&Path::new("/lib/firmware/nvidia/gp107").join(format!("{name}.bin")))
+    firmware_file::read(&Path::new("nvidia/gp107").join(format!("{name}.bin")))
 }
 
 fn signature(assets: &[Vec<u8>; 4]) -> GraphicsFirmware<'_> {
