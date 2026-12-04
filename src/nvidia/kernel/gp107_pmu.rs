@@ -827,6 +827,7 @@ pub(super) struct Session {
     framebuffer: Framebuffer,
     transport: pmu_fbq::Transport,
     gating: [u32; GATING_REGISTERS.len()],
+    reset_on_stop: bool,
 }
 
 pub(super) struct SessionStorage(ImageBuffer);
@@ -866,6 +867,7 @@ impl Session {
             framebuffer,
             transport: pmu_fbq::Transport::for_gp107(),
             gating: [0; GATING_REGISTERS.len()],
+            reset_on_stop: false,
         }
     }
 
@@ -897,7 +899,7 @@ impl Session {
             Ok(()) => Ok(()),
             Err(error) => {
                 io.note(0x4c47_00d2, error.0);
-                io.stop(&mut self.transport).map_err(|status| {
+                io.stop(&mut self.transport, false).map_err(|status| {
                     io.note(0x4c47_00d3, status.0);
                     StartError::Stop(errno(status))
                 })?;
@@ -939,6 +941,10 @@ impl Session {
                     io.note(0x4c47_01b6, status.0);
                     return Err(StartError::Stop(errno(status)));
                 }
+                // Before enabling VFE, a lost reply can only affect table
+                // upload. Reset and verify the Falcon with its backing still
+                // reserved if the queue can no longer acknowledge detach.
+                self.reset_on_stop = !vfe_touched && self.transport.has_failed();
                 io.note(0x4c47_01b5, error as u32);
                 Err(StartError::Init(error))
             }
@@ -1125,7 +1131,7 @@ impl Session {
             saved_gating: self.gating,
             clock: LinuxClock,
         };
-        io.stop(&mut self.transport).map_err(|status| {
+        io.stop(&mut self.transport, self.reset_on_stop).map_err(|status| {
             io.note(0x4c47_00d3, status.0);
             errno(status)
         })?;
@@ -1405,8 +1411,8 @@ impl PmuIo<'_, '_> {
         }
     }
 
-    fn stop(&mut self, transport: &mut pmu_fbq::Transport) -> Result<(), NvStatus> {
-        if transport.is_ready() {
+    fn stop(&mut self, transport: &mut pmu_fbq::Transport, reset: bool) -> Result<(), NvStatus> {
+        if transport.is_ready() && !reset {
             self.detach(transport)?;
         } else {
             self.stop_partial_start()?;
