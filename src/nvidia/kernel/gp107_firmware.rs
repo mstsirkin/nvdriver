@@ -172,9 +172,9 @@ struct PmuFirmwareRegisters {
 fn validate_acr_dma(acr: &AcrFirmware<'_>) -> Result<(), i32> {
     // The descriptor rounds the secure-code offset up in 256-byte units.
     // Validate that effective DMA range as well as the serialized image.
-    let secure_bytes = acr.secure_code.end - acr.secure_code.start;
+    let secure_bytes = acr.secure_code().end - acr.secure_code().start;
     let secure_end = acr
-        .secure_code
+        .secure_code()
         .start
         .checked_next_multiple_of(0x100)
         .and_then(|offset| offset.checked_add(secure_bytes))

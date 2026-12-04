@@ -16,9 +16,9 @@ pub enum Error {
 pub struct AcrFirmware<'a> {
     pub bootloader: &'a [u8],
     pub boot_address: u32,
-    pub non_secure_code: Range<u32>,
-    pub secure_code: Range<u32>,
-    pub dmem: Range<u32>,
+    non_secure_code: Range<u32>,
+    secure_code: Range<u32>,
+    dmem: Range<u32>,
     image: &'a [u8],
     signature_offset: usize,
     production: &'a [u8],
@@ -176,6 +176,18 @@ impl<'a> AcrFirmware<'a> {
             debug: load.debug,
             stock_load: true,
         })
+    }
+
+    pub fn non_secure_code(&self) -> Range<u32> {
+        self.non_secure_code.clone()
+    }
+
+    pub fn secure_code(&self) -> Range<u32> {
+        self.secure_code.clone()
+    }
+
+    pub fn dmem(&self) -> Range<u32> {
+        self.dmem.clone()
     }
 
     pub fn image_size(&self) -> usize {
