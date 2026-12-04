@@ -304,6 +304,10 @@ Some custom kernels (such as CachyOS or custom Gentoo kernels) disable `CONFIG_M
 - **GP107 CUDA:** Install the GP107 firmware from the Linux firmware project. The graphics initialization files belong under `/lib/firmware/nvidia/gp107/gr/`. The driver needs `sw_nonctx.bin`, `sw_ctx.bin`, `sw_bundle_init.bin` and `sw_method_init.bin` in addition to the signed GPU firmware. Compression is supported when enabled by your kernel. The matching NVIDIA driver object supplies the optional PMU packs for automatic boost.
 - **GSP-RM cards (Turing / Ampere / Ada / Hopper / Blackwell):** Ensure `/lib/firmware/nvidia/<version>/gsp_tu10x.bin` or `gsp_ga10x.bin` is installed (provided by your distro's `linux-firmware` or NVIDIA driver package).
 
+A GP107 bring-up note `4c470026` reports the usable VRAM in MiB when
+initialization stops for insufficient memory. A zero value can indicate that
+the platform firmware did not initialize the GPU.
+
 ### Preparing a GP107 device for manual unbind
 
 Close GPU applications first. As root, write `1` to
