@@ -14,7 +14,7 @@
     } \
 } while (0)
 
-/* GP107 SM cycle counts against the GPU-wide nanosecond timer.
+/* Pascal sm_61 cycle counts against the GPU-wide nanosecond timer.
  * The independent iteration limit bounds the kernel if the timer stalls. */
 static const char program[] =
     ".version 6.0\n"
@@ -55,9 +55,6 @@ int main(int argc, char **argv)
     CUdeviceptr destination;
     int major, minor;
     char address[32];
-    char device_path[80];
-    unsigned int pci_device;
-    FILE *device_id;
     uint64_t sample[3];
 
     if (argc != 2) {
@@ -67,18 +64,6 @@ int main(int argc, char **argv)
     CHECK(cuInit(0));
     CHECK(cuDeviceGetByPCIBusId(&device, argv[1]));
     CHECK(cuDeviceGetPCIBusId(address, sizeof(address), device));
-    snprintf(device_path, sizeof(device_path), "/sys/bus/pci/devices/%s/device", address);
-    device_id = fopen(device_path, "r");
-    if (!device_id) {
-        perror(device_path);
-        return 1;
-    }
-    int fields = fscanf(device_id, "%x", &pci_device);
-    fclose(device_id);
-    if (fields != 1 || pci_device != 0x1cba) {
-        fprintf(stderr, "Expected a Quadro P2000 Mobile at %s\n", address);
-        return 1;
-    }
     CHECK(cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, device));
     CHECK(cuDeviceGetAttribute(&minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, device));
     if (major != 6 || minor != 1) {
