@@ -2731,8 +2731,7 @@ impl LiveEngine {
             //    disable scheduling (`0x2630`), submit empty runlists (`entries = 0`),
             //    runlist preempt (`0x2638 = mask`, poll `0x2638 & mask == 0`), re-enable `0x2630`.
             if self.used_runlists != 0 {
-                let sched = self.rd32(SCHED_DISABLE_REG);
-                if sched != u32::MAX {
+                if let Some(sched) = self.read_pci_checked(SCHED_DISABLE_REG).filter(|&value| value != u32::MAX && (!verified || value >> 20 != 0xbad)) {
                     drained &= self.write_pascal_register(
                         SCHED_DISABLE_REG,
                         sched | self.used_runlists,
@@ -2762,8 +2761,9 @@ impl LiveEngine {
                     drained &= self.wait_teardown_mask_clear(
                         RUNLIST_PREEMPT_REG, self.used_runlists,
                     );
-                    let sched = self.rd32(SCHED_DISABLE_REG);
-                    if sched != u32::MAX && (!verified || drained) {
+                    if let Some(sched) = self.read_pci_checked(SCHED_DISABLE_REG).filter(|&value| {
+                        value != u32::MAX && (!verified || drained && value >> 20 != 0xbad)
+                    }) {
                         drained &= self.write_pascal_register(
                             SCHED_DISABLE_REG, sched & !self.used_runlists,
                         ).is_ok();
