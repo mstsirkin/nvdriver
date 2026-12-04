@@ -29,7 +29,7 @@ These are real user/kernel interface observations, not a trace of kernel MMIO
 or proof that each observed command is necessary. Preserve capture truncation,
 read errors, cleanup state and original-driver status when interpreting them.
 
-Quadro P2000 Mobile CUDA clock and control tests
+Pascal sm_61 CUDA clock and control tests
 
 CUDA_HOME=/usr/local/cuda
 cc -std=c11 -Wall -Wextra -Werror -I"$CUDA_HOME/include" \
