@@ -61,6 +61,7 @@ struct nv_rs_gpu_owner {
     bool runtime_stopping;
     bool runtime_draining;
     bool runtime_lost;
+    bool runtime_abandon;
     bool reboot_retained;
     bool aer_recovering;
     bool runtime_gr_reset_req;
@@ -739,7 +740,7 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
     if (!stopping)
         return 2;
     nv_rs_rm_api_lock();
-    return READ_ONCE(owner->runtime_lost) ? 5 : 0;
+    return READ_ONCE(owner->runtime_abandon) ? 5 : 0;
 }
 
 void nv_rs_runtime_park(struct nv_rs_pci *pci)
@@ -940,6 +941,8 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     int err, slot = -1, i;
     if (!owner || !runtime_engines)
         return 0;
+    if (owner->gp107 && smp_load_acquire(&owner->aer_recovering))
+        return -EBUSY;
     /* Acquire a runtime-PM power reference BEFORE taking runtime_lock so any
      * concurrent runtime suspend finishes first and no new runtime suspend can
      * start while startup waits on runtime_ready (breaks the AB-BA deadlock
@@ -961,7 +964,8 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
         return -EBUSY;
     }
     if (smp_load_acquire(&owner->runtime_draining) ||
-        (owner->gp107 && (READ_ONCE(owner->runtime_stopping) ||
+        (owner->gp107 && (smp_load_acquire(&owner->aer_recovering) ||
+                         READ_ONCE(owner->runtime_stopping) ||
                          nv_rs_gp107_runtime_quarantined(pci)))) {
         mutex_unlock(&owner->runtime_lock);
         nv_rs_pci_power_put(pci);
@@ -1170,12 +1174,29 @@ bool nv_rs_gpu_owner_stop_lost_runtime(struct nv_rs_gpu_owner *owner)
     mutex_lock(&owner->runtime_lock);
     smp_store_release(&owner->runtime_draining, true);
     WRITE_ONCE(owner->runtime_lost, true);
-    stop_runtime_locked(owner, false, false);
+    WRITE_ONCE(owner->runtime_abandon, true);
+    stop_runtime_locked(owner, jiffies + msecs_to_jiffies(10000), false, false);
     /* Suspend only needs the worker gone and the DMA fence verified.
      * Quarantined firmware remains pinned and resume still refuses reuse. */
     dma_quiesced = nv_rs_gpu_owner_quiesce_retained_dma(owner);
     mutex_unlock(&owner->runtime_lock);
     return dma_quiesced;
+}
+
+bool nv_rs_gpu_owner_stop_frozen_runtime(struct nv_rs_gpu_owner *owner, bool permanent)
+{
+    bool stopped;
+
+    mutex_lock(&owner->runtime_lock);
+    if (permanent) {
+        smp_store_release(&owner->runtime_draining, true);
+        WRITE_ONCE(owner->runtime_lost, true);
+    }
+    WRITE_ONCE(owner->runtime_abandon, true);
+    stop_runtime_locked(owner, jiffies + msecs_to_jiffies(10000), false, false);
+    stopped = !READ_ONCE(owner->runtime_task) && !READ_ONCE(owner->runtime_stopping);
+    mutex_unlock(&owner->runtime_lock);
+    return stopped;
 }
 
 bool nv_rs_gpu_owner_runtime_stop_for_remove(struct nv_rs_gpu_owner *owner)
@@ -1235,6 +1256,8 @@ void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool reco
 {
     if (!owner)
         return;
+    if (!recovering)
+        WRITE_ONCE(owner->runtime_abandon, false);
     smp_store_release(&owner->aer_recovering, recovering);
 }
 void nv_rs_bringup_note(struct nv_rs_pci *pci, u32 code, u32 value)

@@ -75,6 +75,7 @@ void nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner);
 bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *owner, unsigned int timeout_ms);
 bool nv_rs_gpu_owner_runtime_lost(struct nv_rs_gpu_owner *owner);
 bool nv_rs_gpu_owner_stop_lost_runtime(struct nv_rs_gpu_owner *owner);
+bool nv_rs_gpu_owner_stop_frozen_runtime(struct nv_rs_gpu_owner *owner, bool permanent);
 bool nv_rs_gpu_owner_runtime_stop_for_remove(struct nv_rs_gpu_owner *owner);
 bool nv_rs_gpu_owner_is_gp107(struct nv_rs_gpu_owner *owner);
 int nv_rs_gpu_owner_prepare_remove(struct nv_rs_gpu_owner *owner);
