@@ -366,10 +366,9 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
     lost = nv_rs_gpu_pm_verify_alive(gpu) != 0;
     nv_rs_rmapi_revoke_runtime_userd(gpu_id, lost);
     if (lost)
-        dev_warn(dev, "GPU appears lost during PM suspend; skipping engine teardown\n");
-    if (!(lost ? nv_rs_gpu_owner_gp107_runtime_retired(owner)
-               : (nv_rs_gpu_owner_runtime_stop(owner),
-                  nv_rs_gpu_owner_gp107_runtime_retired(owner)))) {
+        dev_warn(dev, "GPU appears lost during PM suspend\n");
+    if (!(lost ? nv_rs_gpu_owner_stop_lost_runtime(owner)
+               : nv_rs_gpu_owner_runtime_stop_for_remove(owner))) {
         nv_rs_gpu_pm_suspend_rollback(gpu);
         if (!lost)
             nv_rs_modeset_notify_resume(gpu_id);
@@ -395,6 +394,8 @@ static int nv_rs_pm_do_resume(struct device *dev)
 
     if (!owner)
         return 0;
+    if (nv_rs_gpu_owner_runtime_lost(owner))
+        return -EIO;
     gpu = nv_rs_gpu_owner_state(owner);
     decision = nv_rs_gpu_pm_resume_begin(gpu, &flags, &gpu_id);
     if (decision < 0)
@@ -448,7 +449,8 @@ static int nv_rs_pmops_suspend(struct device *dev)
         struct nv_rs_gpu_owner *owner = pci_get_drvdata(to_pci_dev(dev));
         if (owner)
             nv_rs_gpu_pm_suspend_rollback(nv_rs_gpu_owner_state(owner));
-        nv_rs_pm_do_resume(dev);
+        if (!nv_rs_gpu_owner_runtime_lost(owner))
+            nv_rs_pm_do_resume(dev);
     }
     return error ? -EIO : 0;
 }
@@ -502,7 +504,7 @@ static int nv_rs_pmops_runtime_suspend(struct device *dev)
     if (decision < 0)
         return -EIO;
     if (decision == 1) {
-        if (!nv_rs_gpu_owner_runtime_stop(owner)) {
+        if (!nv_rs_gpu_owner_runtime_stop_for_remove(owner)) {
             nv_rs_gpu_pm_suspend_rollback(nv_rs_gpu_owner_state(owner));
             return -EIO;
         }
@@ -523,6 +525,8 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
 
     if (!owner)
         return 0;
+    if (nv_rs_gpu_owner_runtime_lost(owner))
+        return -EIO;
     gpu = nv_rs_gpu_owner_state(owner);
     decision = nv_rs_gpu_pm_runtime_resume(gpu, &flags);
     if (decision < 0)
@@ -607,6 +611,8 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
 
 static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
 {
+    if (nv_rs_gpu_owner_runtime_lost(pci_get_drvdata(pdev)))
+        return PCI_ERS_RESULT_DISCONNECT;
     if (pci_enable_device_mem(pdev))
         return PCI_ERS_RESULT_DISCONNECT;
     pci_set_master(pdev);

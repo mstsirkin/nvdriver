@@ -2312,11 +2312,14 @@ pub(crate) unsafe fn legacy_bar1_retained(pci: *mut core::ffi::c_void) -> bool {
 /// `nv_rs_rm_api_lock` before returning so the caller's guard remains balanced.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) {
-    let _ = unsafe { deactivate_runtime_checked(pci) };
+    let _ = unsafe { deactivate_runtime_checked(pci, false) };
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn deactivate_runtime_checked(pci: *mut core::ffi::c_void) -> Result<(), i32> {
+pub(crate) unsafe fn deactivate_runtime_checked(
+    pci: *mut core::ffi::c_void,
+    lost: bool,
+) -> Result<(), i32> {
     unsafe {
         unsafe extern "C" {
             fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
@@ -2331,14 +2334,21 @@ pub(crate) unsafe fn deactivate_runtime_checked(pci: *mut core::ffi::c_void) -> 
             unsafe extern "C" {
                 fn nv_rs_rmapi_revoke_runtime_userd(gpu_id: u32, pm_lost: bool);
             }
-            nv_rs_rmapi_revoke_runtime_userd(gpu_id, false);
+            nv_rs_rmapi_revoke_runtime_userd(gpu_id, lost);
             nv_rs_rmapi_node_lock();
             if crate::gsp_bringup::has_active_session(gpu_id) {
                 crate::gsp_bringup::teardown_gsp_rm(gpu_id);
             }
             let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
             let gp107 = engines.by_gpu(gpu_id).is_some_and(|engine| engine.has_gp107_graphics());
-            let stopped = engines.deactivate_gpu(gpu_id);
+            let stopped = if lost {
+                if let Some(engine) = engines.by_gpu_mut(gpu_id) {
+                    engine.active = false;
+                }
+                Err(-19)
+            } else {
+                engines.deactivate_gpu(gpu_id)
+            };
             let node_ptr = RMAPI_NODE_PTR;
             if !node_ptr.is_null() {
                 let node = &mut *node_ptr;
