@@ -617,7 +617,11 @@ impl<'a> Aperture<'a> {
     fn register(&mut self, address: u64) -> Result<u32, i32> {
         let window = u32::try_from(address >> 16).map_err(|_| -22)?;
         if self.window != Some(window) {
+            self.window = None;
             self.guard.write(PRAMIN_WINDOW, window)?;
+            if read_pri_status(self.guard, PRAMIN_WINDOW)? != window {
+                return Err(-5);
+            }
             self.window = Some(window);
         }
         Ok(PRAMIN + (address as u32 & 0xffff))
