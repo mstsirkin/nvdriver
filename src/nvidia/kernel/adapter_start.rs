@@ -2260,7 +2260,7 @@ pub extern "C" fn nv_rs_gp107_runtime_quarantined(_pci: *mut core::ffi::c_void) 
 fn park_legacy_runtime(
     pci: *mut core::ffi::c_void,
     mut clock: Option<&mut crate::gp107_firmware::RuntimeClockControl<'_, '_>>,
-) {
+) -> bool {
     unsafe extern "C" {
         fn nv_rs_runtime_park_wait(pci: *mut core::ffi::c_void) -> i32;
         fn nv_rs_runtime_gr_reset_complete(pci: *mut core::ffi::c_void, rc: i32);
@@ -2303,7 +2303,8 @@ fn park_legacy_runtime(
                     };
                     nv_rs_runtime_complete_clock_request(pci, status);
                 }
-                _ => break,
+                5 => return false,
+                _ => return true,
             }
             if let Some(clock) = clock.as_deref_mut() {
                 // The node mutex also protects the PRAMIN window used by RM and UVM.
@@ -2343,8 +2344,9 @@ fn serve_gp107_runtime(
             };
         }
         nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
-        park_legacy_runtime(pci, clock);
-        crate::rmapi_node::deactivate_runtime_checked(pci).map_err(Gp107RuntimeError::Uncertain)
+        let stopped = park_legacy_runtime(pci, clock);
+        crate::rmapi_node::deactivate_runtime_checked(pci, !stopped)
+            .map_err(Gp107RuntimeError::Uncertain)
     }
 }
 

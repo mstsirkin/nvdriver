@@ -56,6 +56,7 @@ struct nv_rs_gpu_owner {
     bool runtime_stop_req;
     bool runtime_stopping;
     bool runtime_draining;
+    bool runtime_lost;
     bool reboot_retained;
     bool aer_recovering;
     bool runtime_gr_reset_req;
@@ -618,7 +619,7 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
     if (!stopping)
         return 2;
     nv_rs_rm_api_lock();
-    return 0;
+    return READ_ONCE(owner->runtime_lost) ? 5 : 0;
 }
 
 void nv_rs_runtime_park(struct nv_rs_pci *pci)
@@ -1006,6 +1007,27 @@ static bool stop_runtime(struct nv_rs_gpu_owner *owner, bool removing)
 bool nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner)
 {
     return stop_runtime(owner, false);
+}
+
+bool nv_rs_gpu_owner_runtime_lost(struct nv_rs_gpu_owner *owner)
+{
+    return owner && READ_ONCE(owner->runtime_lost);
+}
+
+bool nv_rs_gpu_owner_stop_lost_runtime(struct nv_rs_gpu_owner *owner)
+{
+    int status;
+    bool dma_quiesced;
+
+    if (!owner || !owner->gp107)
+        return true;
+    mutex_lock(&owner->runtime_lock);
+    smp_store_release(&owner->runtime_draining, true);
+    WRITE_ONCE(owner->runtime_lost, true);
+    status = stop_runtime_locked(owner, false, false);
+    dma_quiesced = nv_rs_gpu_owner_quiesce_retained_dma(owner);
+    mutex_unlock(&owner->runtime_lock);
+    return status == 0 && dma_quiesced;
 }
 
 bool nv_rs_gpu_owner_runtime_stop_for_remove(struct nv_rs_gpu_owner *owner)
