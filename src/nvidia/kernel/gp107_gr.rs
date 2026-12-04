@@ -272,7 +272,7 @@ fn gpc_register(gpc: usize, offset: u32) -> u32 {
 }
 
 fn set_bits(guard: &mut LockedGpuRegisters, register: u32, bits: u32) -> Result<(), i32> {
-    let value = guard.read(register)?;
+    let value = super::gp107_firmware::read_pri_status(guard, register)?;
     guard.write(register, value | bits)
 }
 
