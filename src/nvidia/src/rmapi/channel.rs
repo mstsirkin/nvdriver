@@ -1122,6 +1122,7 @@ pub struct Group {
     pub graphics_context: u32,
     compute_preemption: ComputePreemptMode,
     compute_preemption_unverified: bool,
+    compute_preemption_restore_pending: bool,
     /// The two context shares `kchangrpapiSetLegacyMode_IMPL` made (SYNC, ASYNC), internal
     /// 0x9067 children of the group; 0 outside legacy mode.
     pub legacy_shares: [u32; 2],
@@ -1644,6 +1645,7 @@ impl<A: RmAlloc> Table<A> {
             schedule_pending: false,
             compute_preemption: ComputePreemptMode::Wfi,
             compute_preemption_unverified: false,
+            compute_preemption_restore_pending: false,
         });
         status::OK
     }
@@ -3371,7 +3373,8 @@ impl<A: RmAlloc> Table<A> {
         let (st, _, submit_attempted) = self.submit_runlist_internal(engine, group.gpu, runlist);
         if st == status::OK {
             if let Some(group) = self.group_mut(client, handle) {
-                group.schedule_pending = false;
+                group.compute_preemption_restore_pending &= skip_enable;
+                group.schedule_pending = group.compute_preemption_restore_pending;
             }
         } else if !submit_attempted {
             self.rollback_schedule_state(
@@ -3560,7 +3563,8 @@ impl<A: RmAlloc> Table<A> {
                 group.compute_preemption = mode;
             }
             group.compute_preemption_unverified = mode_unverified;
-            group.schedule_pending |= restore_failed || mode_unverified;
+            group.compute_preemption_restore_pending |= restore_failed || mode_unverified;
+            group.schedule_pending |= group.compute_preemption_restore_pending;
         }
         result
     }
@@ -3991,6 +3995,7 @@ impl<A: RmAlloc> Table<A> {
         if let Some(group) = self.group_mut(client, group_handle) {
             group.in_use = false;
             group.schedule_pending = false;
+            group.compute_preemption_restore_pending = false;
         }
         let _ = self.submit_runlist(engine, gpu, runlist);
 
@@ -5105,6 +5110,7 @@ mod unit_tests {
                 schedule_pending: false,
                 compute_preemption: ComputePreemptMode::Wfi,
                 compute_preemption_unverified: false,
+                compute_preemption_restore_pending: false,
             });
             let c_slot = table.channels.alloc_slot().unwrap();
             table.channels[c_slot] = Some(Channel {
@@ -5434,6 +5440,7 @@ mod unit_tests {
             schedule_pending: false,
             compute_preemption: ComputePreemptMode::Wfi,
             compute_preemption_unverified: false,
+            compute_preemption_restore_pending: false,
         });
         let c_slot = table.channels.alloc_slot().unwrap();
         table.channels[c_slot] = Some(Channel {
@@ -5640,6 +5647,12 @@ mod unit_tests {
 
         engine.fail_enable = None;
         engine.preemption_ops.clear();
+        assert_eq!(
+            table.schedule(&mut engine, &DummyResolver, client, group, &[1, 0, 1]),
+            status::OK
+        );
+        assert!(engine.preemption_ops.is_empty());
+        assert!(table.group(client, group).unwrap().schedule_pending);
         assert_eq!(
             table.schedule(&mut engine, &DummyResolver, client, group, &[1, 0, 0]),
             status::OK
@@ -6018,6 +6031,7 @@ mod unit_tests {
                 schedule_pending: false,
                 compute_preemption: ComputePreemptMode::Wfi,
                 compute_preemption_unverified: false,
+                compute_preemption_restore_pending: false,
             });
             let c_slot = table.channels.alloc_slot().unwrap();
             table.channels[c_slot] = Some(Channel {
@@ -6262,6 +6276,7 @@ mod unit_tests {
             schedule_pending: false,
             compute_preemption: ComputePreemptMode::Wfi,
             compute_preemption_unverified: false,
+            compute_preemption_restore_pending: false,
         });
         let c_slot = table.channels.alloc_slot().unwrap();
         table.channels[c_slot] = Some(Channel {
@@ -6629,6 +6644,7 @@ mod unit_tests {
             schedule_pending: false,
             compute_preemption: ComputePreemptMode::Wfi,
             compute_preemption_unverified: false,
+            compute_preemption_restore_pending: false,
         });
 
         // Orphaned sysmem and video USERD records retained by memory::Table (handle == 0).
