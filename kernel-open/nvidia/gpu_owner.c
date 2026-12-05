@@ -1565,9 +1565,9 @@ void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
     nv_rs_pci_mark_removed(owner->pci);
     unlock_operation(owner);
     if (quarantined) {
-        /* The quarantined firmware already holds a permanent GPU lease
-         * and module reference. Retire the public registration and base,
-         * but exclude this owner from the queue used for recoverable work. */
+        /* The quarantined firmware retains the GPU lease and pins the
+         * module when it is still live. During module exit the joined
+         * worker still leaves the backing pinned for reboot. */
         owner->reboot_retained = true;
         owner_cleanup_finished();
         dev_err(nv_rs_pci_device(owner->pci),
