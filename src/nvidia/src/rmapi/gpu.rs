@@ -2682,6 +2682,9 @@ pub struct GpuFacts {
     pub gr_fs: Option<GrFloorsweeping>,
     /// Pre-GSP framebuffer, L2 cache, and DRAM bus geometry read from BAR0 (`0x20801301`/`0x20801303`).
     pub fb_geo: Option<FbGeometry>,
+    /// Pascal: PES masks the graphics bring-up read and made its SM order from
+    /// (`gpu::pascal_sm_order`); `0x2080121b` answers that order. `None` on other chips.
+    pub gr_pes: Option<crate::gpu::pascal_sm_order::PesMasks>,
     /// Hardware FBPA/L2 ECC enabled state from `0x9a050c` bit 0 (`NV_PFB_FBPA_ECC_CONTROL`).
     pub ecc_enabled: bool,
     /// Active GV100 NVLink link bitmask from `NV_PNVL_LINK_STATE` (`0xa10000 + 0x8000 * i`,
@@ -2962,6 +2965,7 @@ impl GpuFacts {
             fb_topology: None,
             gr_fs: None,
             fb_geo: None,
+            gr_pes: None,
             ecc_enabled: false,
             active_nvlink_mask: 0,
             nvlink_links: [crate::gpu::nvlink::NvlinkLiveLinkInfo {
@@ -3096,6 +3100,10 @@ impl GpuFacts {
         crate::rmapi::nvml_ctrl::pwr_limits_for_board(self.arch(), self.pci_device_id)
     }
 
+    /// Any Pascal GPU (`0x130`: GP100..GP108).
+    pub fn is_pascal(&self) -> bool {
+        self.arch()[0] == 0x130
+    }
     fn is_quadro_p2000_mobile(&self) -> bool {
         self.pci_device_id == 0x1cba_10de && matches!(self.arch(), [0x130, 7, _])
     }
@@ -4359,6 +4367,56 @@ pub fn gr_global_sm_order_for_arch(
     params[tail_offset + 2] = (num_tpc & 0xff) as u8;
     params[tail_offset + 3] = (num_tpc >> 8) as u8;
     status::OK
+}
+
+/// 0x2080121b on Pascal: the SM order the graphics bring-up programmed (`pascal_sm_order`), as
+/// NVIDIA's 580.178.04 answers it on Pascal: `gpcId`, `localTpcId` (the TPC's register index,
+/// `0..n-1` in its GPC), `localSmId` 0, `globalTpcId` = the SM id, `virtualTpcId` (the
+/// PES-aware TPC bit number); `virtualGpcId`, `migratableTpcId`, `ugpuId` and `physicalCpcId`
+/// stay 0 as in NVIDIA's answer. Returns `None` without modifying `params` when the masks give
+/// no valid order, so the caller can fall back to `gr_global_sm_order_for_arch`.
+/// Out of line so the control dispatcher's kernel stack frame does not grow by it.
+#[inline(never)]
+pub fn gr_global_sm_order_pascal(
+    pes: &crate::gpu::pascal_sm_order::PesMasks,
+    params: &mut [u8],
+) -> Option<NvStatus> {
+    if params.len() < 9240 {
+        return Some(status::INVALID_PARAM_STRUCT);
+    }
+    let order = pes.sm_order()?;
+    // R620 inserts virtualDpcId after virtualGpcId: virtualTpcId shifts from word 8 to word 9.
+    let (entry_stride, tail_offset, virtual_tpc_word) = if params.len() >= 10_264 {
+        (20usize, 0x2800usize, 9usize)
+    } else {
+        (18usize, 0x2400usize, 8usize)
+    };
+    let slot_of = |sm: usize| {
+        let slot = order.get(sm)?;
+        let tpc = pes.logical_tpc(usize::from(slot.gpc), u32::from(slot.pes_tpc))?;
+        Some((u16::from(slot.gpc), tpc as u16, u16::from(slot.pes_tpc)))
+    };
+    // Validate every entry before touching `params`, so a `None` leaves it for the fallback.
+    if (0..order.len()).any(|sm| slot_of(sm).is_none()) {
+        return None;
+    }
+    clear(params);
+    let mut put16 = |at: usize, value: u16| {
+        params[at] = value as u8;
+        params[at + 1] = (value >> 8) as u8;
+    };
+    for sm in 0..order.len() {
+        let (gpc, tpc, virtual_tpc) = slot_of(sm)?;
+        let base = sm * entry_stride;
+        put16(base, gpc);
+        put16(base + 2, tpc);
+        put16(base + 6, sm as u16);
+        put16(base + 2 * virtual_tpc_word, virtual_tpc);
+    }
+    let count = order.len() as u16;
+    put16(tail_offset, count);
+    put16(tail_offset + 2, count);
+    Some(status::OK)
 }
 
 /// 0x20802a0a `NV2080_CTRL_CMD_CE_GET_ALL_CAPS` (`_nv057478rm`, 136 bytes).
@@ -10886,7 +10944,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 None => status::NOT_SUPPORTED,
             },
             CMD_GR_GLOBAL_SM_ORDER => match &gpu.gr_fs {
-                Some(fs) => gr_global_sm_order_for_arch(gpu.arch(), fs, params),
+                Some(fs) => gpu
+                    .gr_pes
+                    .filter(|_| gpu.is_pascal())
+                    .and_then(|pes| gr_global_sm_order_pascal(&pes, params))
+                    .unwrap_or_else(|| gr_global_sm_order_for_arch(gpu.arch(), fs, params)),
                 None => status::NOT_SUPPORTED,
             },
             CMD_GR_SET_CTXSW_PREEMPTION_MODE

@@ -17141,3 +17141,195 @@ mod pr10_tests {
         );
     }
 }
+
+#[test]
+fn pascal_global_sm_order_matches_programmed_order_580_and_r620() {
+    use crate::gpu::pascal_sm_order::PesMasks;
+
+    let parse_entries = |params: &[u8], r620: bool| -> (String, Vec<u16>, u16) {
+        let half = |at: usize| u16::from_le_bytes([params[at], params[at + 1]]);
+        let (stride, tail, virt_word) = if r620 {
+            (20usize, 0x2800usize, 9usize)
+        } else {
+            (18usize, 0x2400usize, 8usize)
+        };
+        let count = half(tail);
+        assert_eq!(half(tail + 2), count, "numSm == numTpc");
+        let mut text = Vec::new();
+        let mut virt = Vec::new();
+        for sm in 0..usize::from(count) {
+            let e = sm * stride;
+            assert_eq!(
+                (half(e + 4), half(e + 6)),
+                (0, sm as u16),
+                "localSmId=0, globalTpcId=sm"
+            );
+            for w in 4..virt_word {
+                assert_eq!(half(e + 2 * w), 0);
+            }
+            text.push(std::format!("{}.{}", half(e), half(e + 2)));
+            virt.push(half(e + 2 * virt_word));
+        }
+        assert!(params[usize::from(count) * stride..tail]
+            .iter()
+            .all(|&b| b == 0));
+        (text.join(" "), virt, count)
+    };
+
+    let make_subdev = |boot0: u32, pci_dev: u32, fs: GrFloorsweeping, pes: Option<PesMasks>| {
+        let mut node = Box::new(Node::new());
+        let mut g = v100(0);
+        let mut facts = GpuFacts::new(boot0, pci_dev, pci_dev, 0xa1);
+        facts.gr_fs = Some(fs);
+        facts.gr_pes = pes;
+        g.facts = Some(facts);
+        node.gpus.add(g).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(0, true, 1);
+        let client = root(&mut node, &who);
+        let block = device_block(client);
+        let (st, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &block);
+        assert_eq!(st, 0);
+        let (st, subdev) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(st, 0);
+        (node, who, client, subdev)
+    };
+
+    let run_121b =
+        |node: &mut Node, who: Caller, client: u32, subdev: u32, len: usize| -> (u32, Vec<u8>) {
+            let mut params = std::vec![0xa5u8; len];
+            let mut req = [0u8; 32];
+            req[0..4].copy_from_slice(&client.to_le_bytes());
+            req[4..8].copy_from_slice(&subdev.to_le_bytes());
+            req[8..12].copy_from_slice(&CMD_GR_GLOBAL_SM_ORDER.to_le_bytes());
+            req[16..24].copy_from_slice(&0x2000u64.to_le_bytes());
+            req[24..28].copy_from_slice(&(len as u32).to_le_bytes());
+            let call = Call {
+                caller: who,
+                escape: escape::RM_CONTROL,
+                control_node: true,
+            };
+            let (rc, top) = escape_call(node, &call, &req, &mut params);
+            assert_eq!(rc, 0);
+            (word(&top, 28), params)
+        };
+
+    // 1. GTX 1080 Ti (GP102, 6 GPCs, 3 PES/GPC, 28 SMs) on both 580 and R620 layouts.
+    let ti_pes = PesMasks {
+        gpcs: 6,
+        ppc_nr: 3,
+        masks: [
+            [0x01, 0x0a, 0x04],
+            [0x01, 0x0a, 0x04],
+            [0x09, 0x12, 0x04],
+            [0x09, 0x12, 0x04],
+            [0x09, 0x12, 0x04],
+            [0x09, 0x12, 0x04],
+        ],
+    };
+    let ti_fs = GrFloorsweeping {
+        gpc_mask: 0x3f,
+        tpc_masks: [0x0f, 0x0f, 0x1f, 0x1f, 0x1f, 0x1f, 0, 0],
+    };
+    let ti_order = "2.0 3.0 4.0 5.0 0.1 1.1 2.2 3.2 4.2 5.2 0.0 1.0 2.4 3.4 4.4 5.4 \
+                    0.3 1.3 2.1 3.1 4.1 5.1 0.2 1.2 2.3 3.3 4.3 5.3";
+    let ti_virt: [u16; 28] = [
+        0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 0, 0, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4,
+    ];
+    let ti_expected: Vec<&str> = ti_order.split_whitespace().collect();
+    let (mut node, who, client, subdev) =
+        make_subdev(0x1320_00a1, 0x1b06_10de, ti_fs, Some(ti_pes));
+    for (len, r620) in [(9240usize, false), (10_264usize, true)] {
+        let (st, params) = run_121b(&mut node, who, client, subdev, len);
+        assert_eq!(st, 0);
+        assert_eq!(
+            parse_entries(&params, r620),
+            (ti_expected.join(" "), ti_virt.to_vec(), 28)
+        );
+    }
+
+    // 2. Tesla P100 (GP100, 6 GPCs, 2 PES/GPC) Card 0a:00.0 on 580 and R620 layouts.
+    let p100_0a = PesMasks {
+        gpcs: 6,
+        ppc_nr: 2,
+        masks: [
+            [0x15, 0x0a, 0],
+            [0x05, 0x0a, 0],
+            [0x05, 0x0a, 0],
+            [0x15, 0x0a, 0],
+            [0x15, 0x0a, 0],
+            [0x15, 0x0a, 0],
+        ],
+    };
+    let p100_fs = GrFloorsweeping {
+        gpc_mask: 0x3f,
+        tpc_masks: [0x1f, 0x0f, 0x0f, 0x1f, 0x1f, 0x1f, 0, 0],
+    };
+    let p100_order = "0.0 3.0 4.0 5.0 1.0 2.0 0.3 3.3 4.3 5.3 1.2 2.2 0.1 3.1 4.1 5.1 \
+                      1.1 2.1 0.4 3.4 4.4 5.4 0.2 1.3 2.3 3.2 4.2 5.2";
+    let p100_virt: [u16; 28] = [
+        0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 4, 3, 3, 4, 4, 4,
+    ];
+    let p100_expected: Vec<&str> = p100_order.split_whitespace().collect();
+    let (mut node, who, client, subdev) =
+        make_subdev(0x1300_00a1, 0x15f8_10de, p100_fs, Some(p100_0a));
+    for (len, r620) in [(9240usize, false), (10_264usize, true)] {
+        let (st, params) = run_121b(&mut node, who, client, subdev, len);
+        assert_eq!(st, 0);
+        assert_eq!(
+            parse_entries(&params, r620),
+            (p100_expected.join(" "), p100_virt.to_vec(), 28)
+        );
+    }
+
+    // 3. GP107 (single PES, 2 GPCs x 3 TPCs): round-robin gpcId.localTpcId, virtualTpcId == tpc.
+    let gp107_pes = PesMasks {
+        gpcs: 2,
+        ppc_nr: 1,
+        masks: [[0x07, 0, 0], [0x07, 0, 0], [0; 3], [0; 3], [0; 3], [0; 3]],
+    };
+    let gp107_fs = GrFloorsweeping {
+        gpc_mask: 0x03,
+        tpc_masks: [0x07, 0x07, 0, 0, 0, 0, 0, 0],
+    };
+    let (mut node, who, client, subdev) =
+        make_subdev(0x1370_00a1, 0x1c81_10de, gp107_fs, Some(gp107_pes));
+    let (st, params) = run_121b(&mut node, who, client, subdev, 9240);
+    assert_eq!(st, 0);
+    assert_eq!(
+        parse_entries(&params, false),
+        (
+            String::from("0.0 1.0 0.1 1.1 0.2 1.2"),
+            std::vec![0, 0, 1, 1, 2, 2],
+            6
+        )
+    );
+
+    // 4. Without gr_pes (or with invalid gr_pes) Pascal falls back cleanly; GV100 ignores gr_pes.
+    let (mut node, who, client, subdev) = make_subdev(0x1320_00a1, 0x1b06_10de, ti_fs, None);
+    let (st, fallback) = run_121b(&mut node, who, client, subdev, 9240);
+    assert_eq!(st, 0);
+    let mut invalid_pes = ti_pes;
+    invalid_pes.masks[5] = [0, 0, 0];
+    let (mut node, who, client, subdev) =
+        make_subdev(0x1320_00a1, 0x1b06_10de, ti_fs, Some(invalid_pes));
+    let (st, from_invalid) = run_121b(&mut node, who, client, subdev, 9240);
+    assert_eq!(st, 0);
+    assert_eq!(from_invalid, fallback);
+
+    let (mut node, who, client, subdev) = make_subdev(0x1400_00a1, 0x1db5_10de, ti_fs, None);
+    let (st, gv100_without) = run_121b(&mut node, who, client, subdev, 9240);
+    assert_eq!(st, 0);
+    let (mut node, who, client, subdev) =
+        make_subdev(0x1400_00a1, 0x1db5_10de, ti_fs, Some(ti_pes));
+    let (st, gv100_with) = run_121b(&mut node, who, client, subdev, 9240);
+    assert_eq!(st, 0);
+    assert_eq!(gv100_with, gv100_without);
+
+    // 5. Undersized buffer returns INVALID_PARAM_STRUCT directly.
+    let mut short = [0u8; 64];
+    assert_eq!(
+        gr_global_sm_order_pascal(&ti_pes, &mut short),
+        Some(status::INVALID_PARAM_STRUCT)
+    );
+}
