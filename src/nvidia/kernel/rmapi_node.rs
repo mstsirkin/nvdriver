@@ -2143,6 +2143,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
             facts.vram_total_bytes = total_vram;
             if let Some(resources) = graphics {
                 facts.gr_fs = Some(resources.floorsweeping);
+                facts.gr_pes = Some(resources.pes_masks);
             }
             facts.uuid = nv_rs_core::rmapi::gpu::try_compute_gpu_uuid_from_fuses(try_rd)
                 .unwrap_or([core::hint::black_box(0u8); 16]);
@@ -2254,6 +2255,7 @@ pub(crate) unsafe fn deactivate_runtime_checked(
                     facts.video = None;
                     if gp107 {
                         facts.gr_fs = None;
+                        facts.gr_pes = None;
                     }
                 }
             }
