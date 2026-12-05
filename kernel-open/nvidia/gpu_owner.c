@@ -1125,6 +1125,16 @@ static int stop_runtime_locked(struct nv_rs_gpu_owner *owner, unsigned long dead
     return 0;
 }
 
+static bool runtime_lock_until(struct nv_rs_gpu_owner *owner, unsigned long deadline)
+{
+    while (!mutex_trylock(&owner->runtime_lock)) {
+        if (time_after_eq(jiffies, deadline))
+            return false;
+        msleep(10);
+    }
+    return true;
+}
+
 static bool nv_rs_gpu_owner_runtime_stop_impl(struct nv_rs_gpu_owner *owner,
                                               unsigned int timeout_ms, bool wait_forever)
 {
@@ -1137,14 +1147,11 @@ static bool nv_rs_gpu_owner_runtime_stop_impl(struct nv_rs_gpu_owner *owner,
         mutex_lock(&owner->runtime_lock);
     } else {
         deadline = jiffies + msecs_to_jiffies(timeout_ms);
-        while (!mutex_trylock(&owner->runtime_lock)) {
-            if (time_after_eq(jiffies, deadline)) {
-                dev_warn(nv_rs_pci_device(owner->pci),
-                         "nvidia_rs: bounded runtime stop timed out after %ums waiting for runtime_lock\n",
-                         timeout_ms);
-                return false;
-            }
-            msleep(10);
+        if (!runtime_lock_until(owner, deadline)) {
+            dev_warn(nv_rs_pci_device(owner->pci),
+                     "nvidia_rs: bounded runtime stop timed out after %ums waiting for runtime_lock\n",
+                     timeout_ms);
+            return false;
         }
     }
     status = stop_runtime_locked(owner, deadline, wait_forever, false);
@@ -1187,15 +1194,17 @@ bool nv_rs_gpu_owner_stop_lost_runtime(struct nv_rs_gpu_owner *owner)
 
 bool nv_rs_gpu_owner_stop_frozen_runtime(struct nv_rs_gpu_owner *owner, bool permanent)
 {
+    unsigned long deadline = jiffies + msecs_to_jiffies(10000);
     bool stopped;
 
-    mutex_lock(&owner->runtime_lock);
+    if (!runtime_lock_until(owner, deadline))
+        return false;
     if (permanent) {
         smp_store_release(&owner->runtime_draining, true);
         WRITE_ONCE(owner->runtime_lost, true);
     }
     WRITE_ONCE(owner->runtime_abandon, true);
-    stop_runtime_locked(owner, jiffies + msecs_to_jiffies(10000), false, false);
+    stop_runtime_locked(owner, deadline, false, false);
     stopped = !READ_ONCE(owner->runtime_task) && !READ_ONCE(owner->runtime_stopping);
     mutex_unlock(&owner->runtime_lock);
     return stopped;
