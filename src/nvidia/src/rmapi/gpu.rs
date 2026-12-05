@@ -6352,6 +6352,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 admin: scope.caller.admin,
                 allow_sysmem_userd,
                 owner,
+                userd_owner: scope.caller.owner,
                 params,
                 internal: scope.internal,
             },
