@@ -668,8 +668,8 @@ mod tests {
         let mut reg = std::vec![std::vec![0xffu8; tpcs_per_gpc as usize]; gpcs];
         let mut sm = 0u32;
         for tpc in 0..tpcs_per_gpc {
-            for gpc in 0..gpcs {
-                reg[gpc][tpc as usize] = sm as u8;
+            for (gpc, row) in reg.iter_mut().enumerate() {
+                row[tpc as usize] = sm as u8;
                 dist[(sm / 4) as usize] |= ((gpc as u32) << 4 | tpc) << (8 * (sm % 4));
                 let slot = gpc + (gpc_stride * (tpc / 4)) as usize;
                 gpc_ids[slot] |= sm << (8 * (tpc % 4));
@@ -746,9 +746,9 @@ mod tests {
         assert_eq!(tables_102.dist_words().len(), MAX_DIST_WORDS);
         let reg_102 = full_gp102.reg_sm_ids(&order_102).unwrap();
         let mut seen = [false; MAX_TPCS];
-        for gpc in 0..6 {
-            for tpc in 0..5 {
-                let sm = reg_102[gpc][tpc] as usize;
+        for row in &reg_102[..6] {
+            for &sm in &row[..5] {
+                let sm = sm as usize;
                 assert!(sm < MAX_TPCS && !seen[sm]);
                 seen[sm] = true;
             }
