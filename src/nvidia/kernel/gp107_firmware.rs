@@ -1889,6 +1889,12 @@ impl FirmwareReservation {
     }
 
     fn retain(&self, allocation: ImageBuffer) {
+        // A normal runtime worker is joined by PCI removal and does not pin
+        // the module. Quarantine needs a separate pin while the module is live.
+        unsafe extern "C" {
+            fn nv_rs_gpu_module_get() -> bool;
+        }
+        let _ = unsafe { nv_rs_gpu_module_get() };
         with_reservations(|slots| slots[self.0].retained = allocation.ptr.as_ptr());
         // Preserve the exact backing and the rollback state. A caller that
         // observes quarantine must keep the GPU owner from being removed.
