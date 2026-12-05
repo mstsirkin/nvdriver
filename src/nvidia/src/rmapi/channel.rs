@@ -1217,6 +1217,8 @@ pub struct Channel {
     /// Teardown could not yet confirm runlist removal because an earlier runlist submission was
     /// still pending; `unbind` and `instance_free` are deferred until recovery completes both.
     pub retire_pending: bool,
+    // GP107 hardware TSG still referenced by a channel pending retirement.
+    retire_group: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1657,6 +1659,20 @@ impl<A: RmAlloc> Table<A> {
         }) else {
             return;
         };
+        let group = slot.as_mut().expect("slot is live");
+        if self
+            .channels
+            .iter()
+            .flatten()
+            .any(|ch| ch.gpu == group.gpu && ch.retire_group == Some(group.id))
+        {
+            // Keep the hardware ID and graphics context reserved until the
+            // last retired channel confirms its stop. The RM handles are dead.
+            group.client = 0;
+            group.handle = 0;
+            group.in_use = false;
+            return;
+        }
         let group = slot.take().expect("slot is live");
         engine.method_buffers_free(group.gpu, group.id);
     }
@@ -2285,6 +2301,7 @@ impl<A: RmAlloc> Table<A> {
             flag_3b0,
             rm_group,
             retire_pending: false,
+            retire_group: None,
         });
         if group.in_use && !flag_3b0 {
             // `_nv019338rm` step 5: a channel that joins a group in use is scheduled by
@@ -4331,11 +4348,33 @@ impl<A: RmAlloc> Table<A> {
                 continue;
             };
             if ch.retire_pending && ch.gpu == gpu && ch.runlist == runlist {
+                if engine.uses_gp107_ramfc(gpu)
+                    && !ch
+                        .retire_group
+                        .is_some_and(|id| engine.preempt_group(gpu, id, true, None) == status::OK)
+                {
+                    continue;
+                }
                 if ch.bound {
                     let _ = engine.unbind(ch.gpu, ch.id);
                 }
                 engine.instance_free(ch.gpu, ch.id, ch.instance);
                 self.channels[idx] = None;
+                if let Some(group_id) = ch.retire_group
+                    && !self
+                        .channels
+                        .iter()
+                        .flatten()
+                        .any(|other| other.gpu == gpu && other.retire_group == Some(group_id))
+                    && let Some(slot) = self.groups.iter_mut().find(|slot| {
+                        slot.is_some_and(|group| {
+                            group.gpu == gpu && group.id == group_id && group.handle == 0
+                        })
+                    })
+                {
+                    *slot = None;
+                    engine.method_buffers_free(gpu, group_id);
+                }
                 if ch.userd_aperture == Aperture::Video
                     || (ch.userd_aperture == Aperture::SystemCoherent && ch.userd_pages != 0)
                 {
@@ -4479,6 +4518,7 @@ impl<A: RmAlloc> Table<A> {
         // OBJFIFO+0x600: is the channel loaded?
         engine.channel_status(gpu, id);
         let mut removal_confirmed = true;
+        let mut preempt_confirmed = !engine.uses_gp107_ramfc(gpu) || (!bound && !on_runlist);
         if !flag_3b0 {
             if several {
                 self.for_each_member_in_order(client, group_handle, count, |member| {
@@ -4499,7 +4539,7 @@ impl<A: RmAlloc> Table<A> {
                 channel.enable_staged = false;
             }
             if let Some(group_id) = group_id {
-                let _ = engine.preempt_group(gpu, group_id, true, None);
+                preempt_confirmed |= engine.preempt_group(gpu, group_id, true, None) == status::OK;
                 engine.bus_flush(gpu);
             }
             if on_runlist {
@@ -4525,6 +4565,7 @@ impl<A: RmAlloc> Table<A> {
             } else if bound && engine.runlist_wait(gpu, runlist) != status::OK {
                 removal_confirmed = false;
             }
+            removal_confirmed &= preempt_confirmed;
             if removal_confirmed {
                 engine.runlist_flush(gpu);
                 engine.channel_status(gpu, id);
@@ -4535,7 +4576,7 @@ impl<A: RmAlloc> Table<A> {
             }
         }
         engine.bus_flush(gpu);
-        if several && !flag_3b0 {
+        if several && !flag_3b0 && preempt_confirmed {
             self.for_each_member_in_order(client, group_handle, count, |member| {
                 engine.channel_status(gpu, member.id);
                 if member.enabled && member.id != id {
@@ -4674,11 +4715,16 @@ impl<A: RmAlloc> Table<A> {
         let channel = self.channels[index].expect("slot is live");
         let group_handle = channel.group;
         if channel.bound {
-            // Removal from an in-flight runlist could not be confirmed yet; defer unbind and
-            // instance release until recovery waits for the pending runlist and submits an
-            // updated image without this channel.
+            // Retain the instance until recovery confirms runlist removal
+            // and, on GP107, preemption of its original hardware group.
+            let retire_group = if engine.uses_gp107_ramfc(channel.gpu) {
+                self.group(client, group_handle).map(|group| group.id)
+            } else {
+                None
+            };
             if let Some(ch) = self.channels[index].as_mut() {
                 ch.retire_pending = true;
+                ch.retire_group = retire_group;
                 ch.on_runlist = false;
                 ch.client = 0;
                 ch.handle = 0;
@@ -5161,6 +5207,7 @@ mod unit_tests {
                 context_bound: false,
                 rm_group: 0,
                 retire_pending: false,
+                retire_group: None,
             });
         }
 
@@ -5491,6 +5538,7 @@ mod unit_tests {
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
+            retire_group: None,
         });
     }
 
@@ -5940,6 +5988,7 @@ mod unit_tests {
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
+            retire_group: None,
         });
 
         eng2.fail_submit = None;
@@ -6170,6 +6219,7 @@ mod unit_tests {
                 context_bound: false,
                 rm_group: 0,
                 retire_pending: false,
+                retire_group: None,
             });
         }
 
@@ -6415,6 +6465,7 @@ mod unit_tests {
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
+            retire_group: None,
         });
 
         // 1. Ordinary rebuild hits the pending-runlist guard (returns 0x65).
@@ -6490,6 +6541,7 @@ mod unit_tests {
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
+            retire_group: None,
         });
         eng.pending_blocked = true;
         eng.wait_clears_pending = true;
@@ -6823,6 +6875,7 @@ mod unit_tests {
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
+            retire_group: None,
         });
         let c2 = table.channels.alloc_slot().unwrap();
         table.channels[c2] = Some(Channel {
@@ -6863,6 +6916,7 @@ mod unit_tests {
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
+            retire_group: None,
         });
 
         let mut eng = PendingRecoveryEngine {

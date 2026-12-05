@@ -4307,9 +4307,11 @@ fn gp107_allocates_both_pascal_copy_classes() {
 
 #[test]
 fn gp107_device_parent_channels_preempt_their_implicit_tsg_before_free() {
-    for (class, runlist) in [
-        (channel::CLASS_COMPUTE_PASCAL_B, 0),
-        (channel::CLASS_COPY_PASCAL_A, 5),
+    for (class, runlist, timeout) in [
+        (channel::CLASS_COMPUTE_PASCAL_B, 0, false),
+        (channel::CLASS_COPY_PASCAL_A, 5, false),
+        (channel::CLASS_COMPUTE_PASCAL_B, 0, true),
+        (channel::CLASS_COPY_PASCAL_A, 5, true),
     ] {
         let mut world = World::bare();
         let mut facts = GpuFacts::new(0x1370_00a1, 0x1cba_10de, 0x0000_10de, 0xa1);
@@ -4358,8 +4360,49 @@ fn gp107_device_parent_channels_preempt_their_implicit_tsg_before_free() {
         assert!(submit.iter().any(|op| op.starts_with("runlist-group ")));
         assert!(submit.iter().any(|op| op.starts_with("runlist-channel ")));
 
+        if timeout {
+            world.engine.fail = Some(("preempt", NvStatus(0x65)));
+        }
         assert_eq!(world.free(CH0), 0);
-        let ops = world.engine.take();
+        let mut ops = world.engine.take();
+        if timeout {
+            let unbind = format!("unbind ch={:x}", info.id);
+            let free = format!("instance-free ch={:x} {:x}", info.id, info.instance.address);
+            let group_free = format!("method-buffers-free group={:x}", info.group_id);
+            let assert_retained = |events: &[String]| {
+                assert!(!events.contains(&unbind));
+                assert!(!events.contains(&free));
+                assert!(!events.contains(&group_free));
+            };
+            assert_retained(&ops);
+            assert!(world
+                .node
+                .classes
+                .channels
+                .channels
+                .iter()
+                .flatten()
+                .any(|ch| {
+                    ch.retire_pending && ch.id == info.id && ch.instance == info.instance
+                }));
+            world
+                .node
+                .classes
+                .channels
+                .reap_retired_channels(&mut world.engine, GPU, runlist);
+            let retry = world.engine.take();
+            assert_retained(&retry);
+
+            world.engine.fail = None;
+            world
+                .node
+                .classes
+                .channels
+                .reap_retired_channels(&mut world.engine, GPU, runlist);
+            let recovery = world.engine.take();
+            assert!(recovery.contains(&group_free));
+            ops.extend(recovery);
+        }
         let first = |name: &str| {
             ops.iter().position(|op| op == name).unwrap_or_else(|| {
                 panic!("Missing {name} in {ops:?}");
