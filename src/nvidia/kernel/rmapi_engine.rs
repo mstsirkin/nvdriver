@@ -4654,6 +4654,16 @@ impl Engine for LiveEngine {
 
     fn disable(&mut self, _gpu: u32, channel: u32) -> NvStatus {
         let reg = CCSR_BASE + 4 + 8 * u64::from(channel);
+        if self.has_gp107_graphics() {
+            let Some(cur) = self.read_pascal_register(reg as u32) else {
+                return status::INVALID_STATE;
+            };
+            return if self.write_pascal_register(reg, cur | 0x800).is_ok() {
+                status::OK
+            } else {
+                status::INVALID_STATE
+            };
+        }
         let cur = self.rd32(reg);
         if self.arch_mode.is_legacy_8b_runlist() {
             self.exec_legacy_mmio(legacy_fifo::ccsr_disable_mmio(channel, cur));
@@ -4953,7 +4963,25 @@ impl Engine for LiveEngine {
                 return status::OK;
             }
         }
-        self.wr32(TSG_PREEMPT_REG, 0x0100_0000 | (group & 0xfff));
+        let command = 0x0100_0000 | (group & 0xfff);
+        if self.has_gp107_graphics() {
+            if self.write_pascal_register(TSG_PREEMPT_REG, command).is_err() {
+                return status::INVALID_STATE;
+            }
+            if !wait {
+                return status::OK;
+            }
+            let result = preempt_wait_loop(
+                timeout_us,
+                || self.read_pascal_register(TSG_PREEMPT_REG as u32).unwrap_or(u32::MAX),
+                || unsafe { nv_rs_os_busy_us(1) },
+            );
+            if result == status::OK && self.flush_pascal_bar1().is_err() {
+                return status::INVALID_STATE;
+            }
+            return result;
+        }
+        self.wr32(TSG_PREEMPT_REG, command);
         if wait {
             let st = preempt_wait_loop(
                 timeout_us,
