@@ -1102,7 +1102,9 @@ static int stop_runtime_locked(struct nv_rs_gpu_owner *owner, unsigned long dead
                                             msecs_to_jiffies(10000)))
             sched_show_task(task);
     } else {
-        remaining = time_before(jiffies, deadline) ? deadline - jiffies : 0;
+        unsigned long now = jiffies;
+
+        remaining = time_before(now, deadline) ? deadline - now : 0;
         if (interruptible)
             stopped = wait_for_completion_interruptible_timeout(&owner->runtime_stopped,
                                                                  remaining);
