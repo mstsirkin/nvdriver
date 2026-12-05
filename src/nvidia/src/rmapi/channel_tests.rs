@@ -4305,6 +4305,81 @@ fn gp107_allocates_both_pascal_copy_classes() {
 }
 
 #[test]
+fn gp107_device_parent_channels_preempt_their_implicit_tsg_before_free() {
+    for (class, runlist) in [
+        (channel::CLASS_COMPUTE_PASCAL_B, 0),
+        (channel::CLASS_COPY_PASCAL_A, 5),
+    ] {
+        let mut world = World::bare();
+        let mut facts = GpuFacts::new(0x1370_00a1, 0x1cba_10de, 0x0000_10de, 0xa1);
+        facts.video = v100().facts.unwrap().video;
+        world.node.gpus.set_facts(GPU, facts).unwrap();
+        world.engine.gp107_ramfc = true;
+        world.engine.ce2_runlist = Some(5);
+        let client = world.client;
+        world.populate(client);
+        let mut params = ChannelParams::workload(0, NOTIFIER, 0);
+        params.space = SPACE;
+        params.userd = 0;
+        params.userd_offset = 0;
+        assert_eq!(
+            world
+                .alloc(DEVICE, CH0, channel::CLASS_CHANNEL_PASCAL, &params.bytes())
+                .0,
+            0
+        );
+        let object_params = if class == channel::CLASS_COPY_PASCAL_A {
+            copy_params(0, 2).to_vec()
+        } else {
+            vec![0; 16]
+        };
+        assert_eq!(world.alloc(CH0, CH0 + 3, class, &object_params).0, 0);
+        // The fixture's address space is externally owned, as with a UVM client.
+        assert!(world
+            .node
+            .classes
+            .channels
+            .set_context_bound(client, CH0, true));
+        assert_eq!(
+            world
+                .control(CH0, channel::CMD_CHANNEL_SCHEDULE, &[1, 0, 0])
+                .0,
+            0
+        );
+        let info = world
+            .node
+            .classes
+            .channels
+            .channel_info(client, CH0)
+            .unwrap();
+        assert_eq!(info.runlist, runlist);
+        let submit = world.engine.take();
+        assert!(submit.iter().any(|op| op.starts_with("runlist-group ")));
+        assert!(submit.iter().any(|op| op.starts_with("runlist-channel ")));
+
+        assert_eq!(world.free(CH0), 0);
+        let ops = world.engine.take();
+        let first = |name: &str| {
+            ops.iter().position(|op| op == name).unwrap_or_else(|| {
+                panic!("Missing {name} in {ops:?}");
+            })
+        };
+        let preempt = first(&format!(
+            "preempt group={:x} wait=1 timeout=None",
+            info.group_id
+        ));
+        let remove = first(&format!("runlist-submit rl={runlist:x}"));
+        let unbind = first(&format!("unbind ch={:x}", info.id));
+        let free = first(&format!(
+            "instance-free ch={:x} {:x}",
+            info.id, info.instance.address
+        ));
+        assert!(first(&format!("disable ch={:x}", info.id)) < preempt);
+        assert!(preempt < remove && remove < unbind && unbind < free);
+    }
+}
+
+#[test]
 fn gp100_ce2_allocation_preserves_the_compute_channel_runlist() {
     let mut world = World::bare();
     let mut facts = GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x0000_10de, 0xa1);
