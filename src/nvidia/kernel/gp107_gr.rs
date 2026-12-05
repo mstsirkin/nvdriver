@@ -211,7 +211,7 @@ impl GoldenInit {
             }
             guard.write(0x404488, 0x8000_0000 | word(&record[..4]))?;
         }
-        let value = guard.read(0x419a3c)?;
+        let value = super::gp107_firmware::read_pri_status(guard, 0x419a3c)?;
         guard.write(0x419a3c, value & !0x14)?;
         wait_graphics(guard, GR_STATUS, 1)?;
 

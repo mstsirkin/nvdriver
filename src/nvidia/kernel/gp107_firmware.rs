@@ -685,7 +685,7 @@ fn masked_write(
     mask: u32,
     value: u32,
 ) -> Result<(), i32> {
-    let previous = guard.read(reg)?;
+    let previous = read_pri_status(guard, reg)?;
     guard.write(reg, (previous & !mask) | (value & mask))
 }
 
