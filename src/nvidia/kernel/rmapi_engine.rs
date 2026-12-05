@@ -4369,6 +4369,9 @@ impl Engine for LiveEngine {
             1 | 9 | 10 => Some(0),
             11..=17 => Some(engine - 5),
             0x13 => Some(1),
+            // The signed GP107 CUDA path has no verified encoder runlist or
+            // firmware setup. Reject encoder allocation before submitting DMA.
+            0x1b..=0x1d if matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp107)) => None,
             0x1b => Some(2),
             0x26 => Some(3),
             0x1c => Some(4),
