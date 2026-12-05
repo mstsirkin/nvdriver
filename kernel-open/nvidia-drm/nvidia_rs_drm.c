@@ -72,8 +72,9 @@
 #include <drm/drm_client_setup.h>
 #endif
 
-#ifdef NV_RS_HAVE_DRM_FBDEV_TTM_H
+#if defined(NV_RS_HAVE_DRM_FBDEV_TTM_H) && IS_REACHABLE(CONFIG_DRM_TTM_HELPER)
 #include <drm/drm_fbdev_ttm.h>
+#define NV_RS_USE_DRM_FBDEV_TTM
 #elif defined(NV_RS_HAVE_DRM_FBDEV_GENERIC_H)
 #include <drm/drm_fbdev_generic.h>
 #endif
@@ -3083,7 +3084,7 @@ static void nv_rs_drm_setup_fbdev(struct drm_device *dev)
 		return;
 #if defined(NV_RS_HAVE_DRM_CLIENTS_CLIENT_SETUP_H) || defined(NV_RS_HAVE_DRM_CLIENT_SETUP_H)
 	drm_client_setup(dev, NULL);
-#elif defined(NV_RS_HAVE_DRM_FBDEV_TTM_H)
+#elif defined(NV_RS_USE_DRM_FBDEV_TTM)
 	drm_fbdev_ttm_setup(dev, 32);
 #elif defined(NV_RS_HAVE_DRM_FBDEV_GENERIC_H)
 	drm_fbdev_generic_setup(dev, 32);
