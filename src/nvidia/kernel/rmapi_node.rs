@@ -1783,6 +1783,9 @@ pub(crate) unsafe fn stop_channel_context(
             if let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(info.gpu) {
                 if eng.active {
                     let gp107 = eng.has_gp107_graphics();
+                    if gp107 {
+                        node.classes.channels.mark_gp107_context_stopped(client, handle);
+                    }
                     let stop = stop_retained_channel(eng, info, !gp107 || info.has_graphics_object);
                     if gp107 && stop != nv_rs_core::rmapi::status::OK {
                         return ChannelStop::Unconfirmed;

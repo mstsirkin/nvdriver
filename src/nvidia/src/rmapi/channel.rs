@@ -4795,6 +4795,14 @@ impl<A: RmAlloc> Table<A> {
             })
     }
 
+    /// Keep an evicted GP107 channel out of preemption and sibling restore.
+    pub fn mark_gp107_context_stopped(&mut self, client: u32, handle: u32) {
+        if let Some(channel) = self.channel_mut(client, handle) {
+            channel.enabled = false;
+            channel.enable_staged = false;
+        }
+    }
+
     /// `bIsContextBound`: `nvGpuOpsBindChannelResources` sets it, `nvGpuOpsStopChannel`
     /// clears it. Returns false when the client has no such channel.
     pub fn set_context_bound(&mut self, client: u32, channel: u32, bound: bool) -> bool {
@@ -5729,6 +5737,18 @@ mod unit_tests {
             table.gp107_compute_preemption(0, 1),
             Some(ComputePreemptMode::Cta)
         );
+
+        table.mark_gp107_context_stopped(client, channel);
+        engine.preemption_ops.clear();
+        assert_eq!(
+            table.set_gp107_compute_preemption(&mut engine, 0, client, &params),
+            status::OK
+        );
+        assert_eq!(
+            engine.preemption_ops,
+            [Preempt(1), Write(1, ComputePreemptMode::Cta)]
+        );
+        assert!(!table.channel(client, channel).unwrap().enabled);
 
         // Out-of-range compute preemption modes still fail with INVALID_ARGUMENT.
         engine.preemption_ops.clear();
