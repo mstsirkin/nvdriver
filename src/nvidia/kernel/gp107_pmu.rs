@@ -603,9 +603,10 @@ impl BoardGroups {
         vid: &gp107_voltage::ThermalVid,
         rail: LogicRail,
         packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES],
+        voltage_changed: &mut bool,
     ) -> Result<u32, NvStatus> {
         let duty = vid.expected_duty(rail.target_uv)?;
-        Self::set_logic_voltage(io, transport, rail, packet)?;
+        Self::set_logic_voltage(io, transport, rail, packet, voltage_changed)?;
         Self::verify_voltage(io, transport, vid, duty, rail.target_uv)?;
         Ok(duty)
     }
@@ -631,9 +632,14 @@ impl BoardGroups {
         transport: &mut pmu_fbq::Transport,
         rail: LogicRail,
         packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES],
+        voltage_changed: &mut bool,
     ) -> Result<(), NvStatus> {
         for action in [VoltageAction::Validate, VoltageAction::Set] {
             rail.voltage_request(action, packet)?;
+            if matches!(action, VoltageAction::Set) {
+                // A lost reply cannot prove that the firmware left the rail unchanged.
+                *voltage_changed = true;
+            }
             let status = transport
                 .execute(io, packet)
                 .inspect_err(|status| io.note(0x4c47_01ca, status.0))?;
@@ -1259,7 +1265,6 @@ impl ClockHardware {
             },
         };
         io.note(0x4c47_01a6, duty);
-        self.voltage_changed = true;
         let result = (|| {
             let raised = BoardGroups::set_verified_voltage(
                 io,
@@ -1267,6 +1272,7 @@ impl ClockHardware {
                 &self.vid,
                 self.peak.rail,
                 packet,
+                &mut self.voltage_changed,
             )?;
             io.note(0x4c47_01a7, raised);
             io.note(0x4c47_01aa, 1);
@@ -1347,8 +1353,14 @@ impl ClockHardware {
             let target = self.baseline.rail.target_uv;
             let duty = self.vid.expected_duty(target)?;
             if !self.voltage_restore_accepted {
-                BoardGroups::set_logic_voltage(io, transport, self.baseline.rail, packet)
-                    .inspect_err(|status| io.note(0x4c47_01ba, status.0))?;
+                BoardGroups::set_logic_voltage(
+                    io,
+                    transport,
+                    self.baseline.rail,
+                    packet,
+                    &mut self.voltage_changed,
+                )
+                .inspect_err(|status| io.note(0x4c47_01ba, status.0))?;
                 self.voltage_restore_accepted = true;
             }
             BoardGroups::verify_voltage(io, transport, &self.vid, duty, target)
