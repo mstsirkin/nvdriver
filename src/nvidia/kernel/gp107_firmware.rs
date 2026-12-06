@@ -1998,7 +1998,13 @@ impl RuntimeClockControl<'_, '_> {
         if self.aperture_to_restore.is_some() || (request.is_some() && self.clock.has_pending_rollback()) {
             return 0x40;
         }
+        unsafe extern "C" {
+            fn nv_rs_runtime_clock_mmio_allowed(pci: *mut c_void) -> bool;
+        }
         let pci = self.lease.pci_token();
+        if !unsafe { nv_rs_runtime_clock_mmio_allowed(pci) } {
+            return 0x40;
+        }
         let mut guard = match unsafe { self.lease.lock_register_io() } {
             Ok(guard) => guard,
             Err(error) => {
@@ -2006,6 +2012,9 @@ impl RuntimeClockControl<'_, '_> {
                 return 0x40;
             }
         };
+        if !unsafe { nv_rs_runtime_clock_mmio_allowed(pci) } {
+            return 0x40;
+        }
         let mut aperture = match Aperture::open(&mut guard) {
             Ok(aperture) => aperture,
             Err(error) => {
