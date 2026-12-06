@@ -1176,15 +1176,17 @@ bool nv_rs_gpu_owner_runtime_lost(struct nv_rs_gpu_owner *owner)
 
 bool nv_rs_gpu_owner_stop_lost_runtime(struct nv_rs_gpu_owner *owner)
 {
+    unsigned long deadline = jiffies + msecs_to_jiffies(10000);
     bool dma_quiesced;
 
     if (!owner || !owner->gp107)
         return true;
-    mutex_lock(&owner->runtime_lock);
+    if (!runtime_lock_until(owner, deadline))
+        return false;
     smp_store_release(&owner->runtime_draining, true);
     WRITE_ONCE(owner->runtime_lost, true);
     WRITE_ONCE(owner->runtime_abandon, true);
-    stop_runtime_locked(owner, jiffies + msecs_to_jiffies(10000), false, false);
+    stop_runtime_locked(owner, deadline, false, false);
     /* Suspend only needs the worker gone and the DMA fence verified.
      * Quarantined firmware remains pinned and resume still refuses reuse. */
     dma_quiesced = nv_rs_gpu_owner_quiesce_retained_dma(owner);
