@@ -5344,7 +5344,7 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
 #ifdef CONFIG_PROC_FS
     struct proc_dir_entry *caps_dir = NULL;
 #endif
-    bool retired, dma_quiesced = false;
+    bool dma_quiesced;
     int minor;
     if (!nv_rs_rmapi_state)
         return;
@@ -5405,13 +5405,13 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
         nv_rs_rmapi_revoke_gpu_plat_io(minor, generation);
         wait_event(nv_rs_rmapi_owner_wq, nv_rs_rmapi_node_start_idle(minor));
     }
-    retired = nv_rs_gpu_owner_runtime_stop_for_remove(owner);
-    if (nv_rs_gpu_owner_is_gp107(owner))
-        dma_quiesced = nv_rs_gpu_owner_quiesce_retained_dma(owner);
+    nv_rs_gpu_owner_runtime_stop_for_remove(owner);
+    dma_quiesced = !nv_rs_gpu_owner_is_gp107(owner) ||
+                   nv_rs_gpu_owner_quiesce_retained_dma(owner);
     if (dev) {
-        nv_rs_rmapi_allocs_retire_dev(dev, retired || dma_quiesced);
-        nv_rs_uvm_retire_gpu_dma(dev, retired || dma_quiesced);
-        if (!retired && !dma_quiesced)
+        nv_rs_rmapi_allocs_retire_dev(dev, dma_quiesced);
+        nv_rs_uvm_retire_gpu_dma(dev, dma_quiesced);
+        if (!dma_quiesced)
             dev_err(dev, "nvidia_rs: retaining DMA backing until reboot\n");
         put_device(dev);
     }
