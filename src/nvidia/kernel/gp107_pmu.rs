@@ -1463,14 +1463,11 @@ impl PmuIo<'_, '_> {
     }
 
     fn stop(&mut self, transport: &mut pmu_fbq::Transport, reset: bool) -> Result<(), NvStatus> {
-        if transport.is_ready() && !transport.has_failed() && !reset {
-            if let Err(status) = self.detach(transport) {
-                if !transport.has_unretired_reply() {
-                    return Err(status);
-                }
-                self.stop_partial_start()?;
-            }
-        } else {
+        let detached = transport.is_ready()
+            && !transport.has_failed()
+            && !reset
+            && self.detach(transport).is_ok();
+        if !detached {
             self.stop_partial_start()?;
         }
         for (register, value) in GATING_REGISTERS.into_iter().zip(self.saved_gating) {
