@@ -3,9 +3,11 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import shlex
+import signal
 from statistics import median
 import subprocess
 import tempfile
@@ -164,19 +166,29 @@ def capture(args):
         wrapper = Path(temp) / "workload"
         wrapper.write_text("#!/bin/sh\nexec " + shlex.join(command) + "\n")
         wrapper.chmod(0o700)
-        try:
-            run = subprocess.run(
-                ["bpftrace", "-c", f"/bin/sh {wrapper}", str(program)],
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=45,
-            )
-        except subprocess.TimeoutExpired as error:
-            output = error.output or b""
-            args.log.write_bytes(output if isinstance(output, bytes) else output.encode())
-            raise ValueError(f"CUDA trace timed out, see {args.log}") from error
-    args.log.write_text(run.stdout)
-    if run.returncode or args.success not in run.stdout.splitlines():
+        with subprocess.Popen(
+            ["bpftrace", "-c", f"/bin/sh {wrapper}", str(program)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            start_new_session=True,
+        ) as run:
+            try:
+                output, _ = run.communicate(timeout=45)
+            except (subprocess.TimeoutExpired, KeyboardInterrupt) as error:
+                try:
+                    os.killpg(run.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                output, _ = run.communicate()
+                args.log.write_text(output)
+                if isinstance(error, KeyboardInterrupt):
+                    raise
+                raise ValueError(f"CUDA trace timed out, see {args.log}") from error
+    args.log.write_text(output)
+    if run.returncode or args.success not in output.splitlines():
         raise ValueError(f"CUDA trace failed, see {args.log}")
-    args.output.write_text(json.dumps(parse_capture(run.stdout), indent=2) + "\n")
+    args.output.write_text(json.dumps(parse_capture(output), indent=2) + "\n")
 
 
 def comparable_preemption(expected, actual):
