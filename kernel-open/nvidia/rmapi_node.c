@@ -532,6 +532,7 @@ struct nv_rs_rmapi_gpu_node {
     char name[32];
     char bdf[32];
     bool live;
+    bool dma_retired;
     bool pascal_userd_gpu;
     bool userd_runtime_live;
     bool userd_pm_lost;
@@ -1920,6 +1921,24 @@ bool nv_rs_rmapi_gpu_device_live(u32 gpu_id, struct device *dev)
     return live;
 }
 
+bool nv_rs_rmapi_gpu_dma_retired(u32 gpu_id)
+{
+    unsigned long flags;
+    bool retired = false;
+    int i;
+
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
+        if (nv_rs_rmapi_gpu_nodes[i].dma_retired &&
+            nv_rs_rmapi_gpu_nodes[i].gpu_id == gpu_id) {
+            retired = true;
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    return retired;
+}
+
 unsigned int nv_rs_rmapi_gpu_dma_bits(u32 gpu_id)
 {
     unsigned long flags;
@@ -2902,6 +2921,11 @@ u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out)
         return 0;
     }
     if (!dev) {
+        /* Synthetic GPUs can use identity addresses. A removed PCI device cannot. */
+        if (nv_rs_rmapi_gpu_dma_retired(gpu_id)) {
+            mutex_unlock(&nv_rs_rmapi_alloc_lock);
+            return NV_RS_STATUS_INVALID_ARGUMENT;
+        }
         *dma_out = (u64)page_to_phys(alloc->pages[page_index]);
         mutex_unlock(&nv_rs_rmapi_alloc_lock);
         return 0;
@@ -2999,6 +3023,11 @@ u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 cou
         return 0;
     }
     if (!dev) {
+        /* Synthetic GPUs can use identity addresses. A removed PCI device cannot. */
+        if (nv_rs_rmapi_gpu_dma_retired(gpu_id)) {
+            mutex_unlock(&nv_rs_rmapi_alloc_lock);
+            return NV_RS_STATUS_INVALID_ARGUMENT;
+        }
         for (i = 0; i < count; i++)
             dmas_out[i] = (u64)page_to_phys(alloc->pages[start_page + i]);
         mutex_unlock(&nv_rs_rmapi_alloc_lock);
@@ -5294,6 +5323,7 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         node->dev = desc->dev;
         node->pdev = pdev;
         node->gpu_id = gpu_id;
+        node->dma_retired = false;
         node->boot0 = desc->boot0;
         node->dma_bits = desc->dma_bits ? desc->dma_bits
                                         : nv_rs_uvm_dma_bits_for_boot0(desc->boot0);
@@ -5555,6 +5585,7 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
         unsigned long flags;
         spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
         nv_rs_rmapi_gpu_nodes[minor].live = false;
+        nv_rs_rmapi_gpu_nodes[minor].dma_retired = dma_retirement.dev != NULL;
         dev = nv_rs_rmapi_gpu_nodes[minor].dev ? get_device(nv_rs_rmapi_gpu_nodes[minor].dev) : NULL;
         nv_rs_rmapi_gpu_nodes[minor].dev = NULL;
         nv_rs_rmapi_gpu_nodes[minor].pdev = NULL;

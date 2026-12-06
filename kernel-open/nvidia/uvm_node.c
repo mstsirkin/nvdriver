@@ -315,7 +315,7 @@ u64 nv_rs_uvm_cpu_to_dma(u32 gpu_id, void *cpu_ptr)
     page = virt_to_page(cpu_ptr);
     dev = nv_rs_uvm_dev_get(gpu_id);
     if (!dev)
-        return (u64)PFN_PHYS(page_to_pfn(page));
+        return nv_rs_rmapi_gpu_dma_retired(gpu_id) ? 0 : (u64)PFN_PHYS(page_to_pfn(page));
     mutex_lock(&nv_rs_uvm_cpu_dma_lock);
     if (nv_rs_uvm_dma_retiring(dev) || !nv_rs_rmapi_gpu_device_live(gpu_id, dev))
         goto put_dev;
