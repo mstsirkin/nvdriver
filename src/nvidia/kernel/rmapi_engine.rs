@@ -4505,7 +4505,14 @@ impl Engine for LiveEngine {
 
     fn instance_begin(&mut self, _gpu: u32, _instance: Instance, _phase: Phase) -> NvStatus {
         if self.pramin_depth == 0 {
-            self.saved_pramin = self.rd32(PRAMIN_WIN_REG);
+            self.saved_pramin = if self.has_gp107_graphics() {
+                let Some(saved) = self.read_pascal_register(PRAMIN_WIN_REG as u32) else {
+                    return status::INVALID_STATE;
+                };
+                saved
+            } else {
+                self.rd32(PRAMIN_WIN_REG)
+            };
         }
         self.pramin_depth += 1;
         status::OK
