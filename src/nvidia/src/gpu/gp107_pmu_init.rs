@@ -71,7 +71,9 @@ pub enum Error {
 }
 
 fn valid_inputs(inputs: &pmu_ls_start::Inputs) -> bool {
-    inputs.surface_bytes == SURFACE_BYTES && inputs.instance_address & (PAGE - 1) == 0
+    inputs.surface_bytes == SURFACE_BYTES
+        && inputs.instance_address & (PAGE - 1) == 0
+        && inputs.instance_address >> 40 == 0
 }
 
 /// Start a signed GP107 PMU on the caller's framebuffer and take a real INIT
