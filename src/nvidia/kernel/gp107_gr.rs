@@ -413,7 +413,7 @@ impl Topology {
         }
         guard.write(0x41bfd4, zcull_limit)?;
         for (source, target) in [(0x100800, 0x4188ac), (0x100804, 0x41833c)] {
-            let value = guard.read(source)?;
+            let value = super::gp107_firmware::read_pri_status(guard, source)?;
             guard.write(target, value)?;
         }
         for register in [0x408850, 0x408958] {
