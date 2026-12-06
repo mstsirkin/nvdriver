@@ -179,6 +179,17 @@ extern void nv_rs_uvm_dma_release_storage(void);
 
 /* Leaf mutex serializing Rust's `UvmCpuDmaLedger` (never acquires uvm or rmapi locks). */
 static DEFINE_MUTEX(nv_rs_uvm_cpu_dma_lock);
+static LIST_HEAD(nv_rs_uvm_dma_retirements);
+
+static bool nv_rs_uvm_dma_retiring(struct device *dev)
+{
+    struct nv_rs_uvm_dma_retirement *retirement;
+
+    list_for_each_entry(retirement, &nv_rs_uvm_dma_retirements, pending)
+        if (retirement->dev == dev)
+            return true;
+    return false;
+}
 
 void *nv_rs_uvm_dev_get(u32 gpu_id)
 {
@@ -306,7 +317,7 @@ u64 nv_rs_uvm_cpu_to_dma(u32 gpu_id, void *cpu_ptr)
     if (!dev)
         return (u64)PFN_PHYS(page_to_pfn(page));
     mutex_lock(&nv_rs_uvm_cpu_dma_lock);
-    if (!nv_rs_rmapi_gpu_device_live(gpu_id, dev))
+    if (nv_rs_uvm_dma_retiring(dev) || !nv_rs_rmapi_gpu_device_live(gpu_id, dev))
         goto put_dev;
     /* Hold a page reference until DMA is unmapped or the backing is retained. */
     get_page(page);
@@ -347,19 +358,37 @@ static void nv_rs_uvm_unmap_cpu_dma(void *cpu_ptr)
     mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
 }
 
-void nv_rs_uvm_retire_gpu_dma(struct device *dev, bool dma_quiesced)
+void nv_rs_uvm_begin_dma_retirement(struct nv_rs_uvm_dma_retirement *retirement,
+                                    struct device *dev)
+{
+    mutex_lock(&nv_rs_uvm_cpu_dma_lock);
+    retirement->dev = dev;
+    retirement->detached = nv_rs_uvm_dma_detach_dev(dev);
+    list_add(&retirement->pending, &nv_rs_uvm_dma_retirements);
+    mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
+}
+
+void nv_rs_uvm_finish_dma_retirement(struct nv_rs_uvm_dma_retirement *retirement,
+                                     bool dma_quiesced)
 {
     struct nv_rs_uvm_cpu_dma_record rec;
-    u32 dead_head;
 
     mutex_lock(&nv_rs_uvm_cpu_dma_lock);
-    dead_head = nv_rs_uvm_dma_detach_dev(dev);
-    while (nv_rs_uvm_dma_pop_detached(&dead_head, &rec)) {
+    while (nv_rs_uvm_dma_pop_detached(&retirement->detached, &rec)) {
         /* An unfenced GPU may still use this page. Keep its reference. */
         if (dma_quiesced)
             nv_rs_uvm_unmap_dma_record(&rec);
     }
+    list_del(&retirement->pending);
     mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
+}
+
+void nv_rs_uvm_retire_gpu_dma(struct device *dev, bool dma_quiesced)
+{
+    struct nv_rs_uvm_dma_retirement retirement;
+
+    nv_rs_uvm_begin_dma_retirement(&retirement, dev);
+    nv_rs_uvm_finish_dma_retirement(&retirement, dma_quiesced);
 }
 
 void nv_rs_uvm_write32(void *cpu_ptr, u32 offset, u32 val)
