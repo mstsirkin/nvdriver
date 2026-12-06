@@ -4374,8 +4374,11 @@ impl<A: RmAlloc> Table<A> {
         // OBJFIFO+0x600: is the channel loaded?
         engine.channel_status(gpu, id);
         let mut removal_confirmed = true;
-        let mut preempt_confirmed = !engine.uses_gp107_ramfc(gpu) || (!bound && !on_runlist);
-        if !flag_3b0 {
+        let gp107 = engine.uses_gp107_ramfc(gpu);
+        let mut preempt_confirmed = !gp107 || (!bound && !on_runlist);
+        // The allocation-time skip cannot override explicit scheduling.
+        let skip_hardware_stop = flag_3b0 && !(gp107 && (bound || on_runlist));
+        if !skip_hardware_stop {
             if several {
                 self.for_each_member_in_order(client, group_handle, count, |member| {
                     let _ = engine.disable(gpu, member.id);
@@ -4432,7 +4435,7 @@ impl<A: RmAlloc> Table<A> {
             }
         }
         engine.bus_flush(gpu);
-        if several && !flag_3b0 && !preempt_confirmed && engine.uses_gp107_ramfc(gpu) {
+        if several && !skip_hardware_stop && !preempt_confirmed && gp107 {
             let mut restore_pending = false;
             for sibling in self.channels.iter_mut().flatten().filter(|sibling| {
                 !sibling.retire_pending
@@ -4450,7 +4453,7 @@ impl<A: RmAlloc> Table<A> {
                 group.compute_preemption_restore_pending = true;
             }
         }
-        if several && !flag_3b0 && preempt_confirmed {
+        if several && !skip_hardware_stop && preempt_confirmed {
             self.for_each_member_in_order(client, group_handle, count, |member| {
                 engine.channel_status(gpu, member.id);
                 if member.enabled && !member.uvm_stop_pending && member.id != id {
@@ -4475,7 +4478,7 @@ impl<A: RmAlloc> Table<A> {
         }
         // `_nv028129rm`: the release check.
         engine.channel_status(gpu, id);
-        if (flag_3b0 || removal_confirmed)
+        if (skip_hardware_stop || removal_confirmed)
             && let Some(channel) = self.channels[index].as_mut()
         {
             channel.physical = 0;
@@ -4589,7 +4592,7 @@ impl<A: RmAlloc> Table<A> {
         let channel = self.channels[index].expect("slot is live");
         let group_handle = channel.group;
         let gp107 = engine.uses_gp107_ramfc(channel.gpu);
-        if channel.bound || (gp107 && channel.physical != 0) {
+        if channel.bound || (gp107 && (channel.physical != 0 || channel.on_runlist)) {
             // The physical handle survives an unconfirmed stop even when a prior
             // context eviction already cleared the software binding.
             let retire_group = if gp107 {
