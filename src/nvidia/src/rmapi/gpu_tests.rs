@@ -1520,10 +1520,19 @@ fn nv50_p2p_alloc_and_free_matches_nv049876rm() {
 
 #[test]
 fn p2000_mobile_reports_nvidia_copy_capabilities_and_engine_list() {
+    check_gp107_copy_controls(0x1cba_10de);
+}
+
+#[test]
+fn gtx_1050_ti_reports_nvidia_copy_capabilities_and_engine_list() {
+    check_gp107_copy_controls(0x1c82_10de);
+}
+
+fn check_gp107_copy_controls(pci: u32) {
     let mut node = Box::new(Node::new());
     let mut gpu = v100(0);
-    gpu.card.pci_info.device_id = 0x1cba;
-    gpu.facts = Some(GpuFacts::new(0x1370_00a1, 0x1cba_10de, 0x10de, 0xa1));
+    gpu.card.pci_info.device_id = (pci >> 16) as u16;
+    gpu.facts = Some(GpuFacts::new(0x1370_00a1, pci, 0x10de, 0xa1));
     node.gpus.add(gpu).unwrap();
     node.gpu_open(0).unwrap();
     let mut registers = [0xbadf_5040u32; super::node::ATTACH_REGISTERS.len()];
