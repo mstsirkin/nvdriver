@@ -173,7 +173,9 @@ impl State {
         };
         policy.update_demand(demand)?;
         for slot in &mut self.slots {
-            slot.countdown = slot.countdown.saturating_sub(1);
+            if !slot.permanent {
+                slot.countdown = slot.countdown.saturating_sub(1);
+            }
         }
         Ok(demand)
     }
