@@ -9337,9 +9337,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 // object that was freed meanwhile gives its frames back with the last
                 // such channel.
                 if let Some(channel) = channel {
-                    if channel.userd_aperture != Aperture::Video
-                        || (!channel.internal_userd && channel.userd_memory == 0)
-                    {
+                    // A different handle for the same backing may have
+                    // been freed while this channel still held it.
+                    if channel.userd_aperture != Aperture::Video || !channel.internal_userd {
                         channel::release_userd_orphan(
                             &self.classes.channels,
                             &mut self.classes.memory,
