@@ -65,7 +65,7 @@ impl NonContextInit {
         &self,
         guard: &mut LockedGpuRegisters,
     ) -> Result<(GrFloorsweeping, PesMasks), i32> {
-        let fifo_access = guard.read(FIFO_ACCESS)?;
+        let fifo_access = super::gp107_firmware::read_pri_status(guard, FIFO_ACCESS)?;
         guard.write(FIFO_ACCESS, fifo_access & !FIFO_ACCESS_ENABLE)?;
         let result = self.program(guard);
         if result.is_err() {
@@ -75,7 +75,7 @@ impl NonContextInit {
     }
 
     fn program(&self, guard: &mut LockedGpuRegisters) -> Result<(GrFloorsweeping, PesMasks), i32> {
-        let fb_mmu = guard.read(HUB_MMU_CONTROL)?;
+        let fb_mmu = super::gp107_firmware::read_pri_status(guard, HUB_MMU_CONTROL)?;
         guard.write(GPC_MMU_CONTROL, fb_mmu & 0xf000_1fff)?;
         guard.write(0x418890, 0)?;
         guard.write(0x418894, 0)?;
@@ -84,7 +84,7 @@ impl NonContextInit {
             (0x100ccc, 0x4188b8),
             (0x100cc4, 0x4188b0),
         ] {
-            let value = guard.read(hub)?;
+            let value = super::gp107_firmware::read_pri_status(guard, hub)?;
             guard.write(gpc, value)?;
         }
 
