@@ -749,6 +749,27 @@ fn transient_reply_payload_read_failure_is_retried_after_tail_advance() {
 }
 
 #[test]
+fn halt_is_serviced_when_the_acknowledged_reply_read_fails() {
+    use pmu_irq_service::*;
+    let (mut model, mut transport) = ready();
+    transport.interrupt_entry = Some(Gate::running(STATE_INIT_DONE));
+    for addr in [IRQSTAT, IRQMASK, IRQDEST] {
+        model.registers.insert(addr, BIT_MESSAGE | BIT_HALT);
+    }
+    model.registers.insert(MAILBOX0, 0);
+    let tail = model.registers[&MSGQ_TAIL];
+    model.fail_payload_reads = 1;
+    model.replies.push((1, tail, 1, 0, 0, 0, 4));
+    let mut request = bootstrap_request(FALCON_FECS, true);
+    assert_eq!(
+        transport.execute(&mut model, &mut request),
+        Err(NOT_SUPPORTED)
+    );
+    assert_eq!(model.fail_payload_reads, 0);
+    assert!(transport.has_failed());
+}
+
+#[test]
 fn repeated_reply_payload_read_failures_stop_at_the_request_deadline() {
     let (mut model, mut transport) = ready();
     let tail = model.registers[&MSGQ_TAIL];

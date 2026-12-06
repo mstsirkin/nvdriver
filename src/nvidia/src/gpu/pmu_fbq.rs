@@ -592,7 +592,11 @@ impl Transport {
                 ..pending
             };
             self.pending = Some(pending);
-            self.read_reply_payload(io, reply, pending)?;
+            if !self.read_reply_payload(io, reply, pending)? {
+                // Yield to the IRQ handler so it can service HALT and acknowledge
+                // the interrupt before the command wait retries the payload.
+                return Ok(());
+            }
         }
     }
 
@@ -601,22 +605,26 @@ impl Transport {
         io: &mut S,
         reply: &mut [u8],
         pending: Pending,
-    ) -> Result<(), NvStatus> {
+    ) -> Result<bool, NvStatus> {
         // The message tail has advanced. The command still owns its
         // request buffer until retire_reply releases the heap slot.
         let source = pending.queue.offset() + pending.index * COMMAND_ELEMENT + REQUEST_OFFSET;
-        if pending.reply_short.ok_or(INVALID_STATE)? {
+        let read = if pending.reply_short.ok_or(INVALID_STATE)? {
             let mut short = [0u8; 0x10];
-            io.surface_read(source, &mut short)?;
+            io.surface_read(source, &mut short)
         } else {
             let target = reply.get_mut(..pending.bytes).ok_or(INVALID_STATE)?;
-            io.surface_read(source, target)?;
+            io.surface_read(source, target)
+        };
+        if read.is_err() {
+            return Ok(false);
         }
         self.pending = Some(Pending {
             reply_read: true,
             ..pending
         });
-        self.retire_reply(io, pending)
+        self.retire_reply(io, pending)?;
+        Ok(true)
     }
 
     fn retire_reply<S: Io>(&mut self, io: &mut S, pending: Pending) -> Result<(), NvStatus> {
@@ -830,20 +838,12 @@ impl Transport {
     fn reply_pass<S: Io>(&mut self, io: &mut S, request: &mut [u8]) -> Result<(), NvStatus> {
         let needs_payload =
             |pending: &Pending| pending.reply_short.is_some() && !pending.reply_read;
-        let result = if let Some(pending) = self.pending.filter(needs_payload) {
-            self.read_reply_payload(io, request, pending)
+        if let Some(pending) = self.pending.filter(needs_payload) {
+            self.read_reply_payload(io, request, pending)?;
         } else if io.interrupt_pass()? {
-            self.pass(io, request)
-        } else {
-            Ok(())
-        };
-        if self.pending.as_ref().is_some_and(needs_payload) {
-            // Retry under execute's existing deadline while its reply buffer
-            // and the command's heap slot are still owned by this request.
-            Ok(())
-        } else {
-            result
+            self.pass(io, request)?;
         }
+        Ok(())
     }
 
     /// _nv043191rm -> _nv016743rm for a GPU without SEC2-managed bootstrap:
