@@ -2455,15 +2455,21 @@ fn try_gp107_signed_runtime(
         )
     };
     let fb_bytes = nv_rs_core::mmu::vram::clamp_vram_bytes(fb_bytes, effective_vram_limit_mb(pci));
+    let (runtime_cursor, runtime_floor, _) =
+        nv_rs_core::mmu::vram::legacy_vram_window(fb_bytes);
     if fb_bytes <= 512 << 20 {
         const NOTE_GP107_INSUFFICIENT_VRAM_MIB: u32 = 0x4c47_0026;
         unsafe {
             nv_rs_bringup_note(pci, NOTE_GP107_INSUFFICIENT_VRAM_MIB, (fb_bytes >> 20) as u32)
         };
-        return Err(-19);
+        // A cap can exclude the signed layout while leaving room for legacy allocations.
+        return if fb_bytes != 0 && runtime_cursor > runtime_floor {
+            Ok(false)
+        } else {
+            Err(-19)
+        };
     }
     let shadow = fb_bytes.checked_sub(0x0800_0000).ok_or(-19)?;
-    let (_, runtime_floor, _) = nv_rs_core::mmu::vram::legacy_vram_window(fb_bytes);
     if shadow <= runtime_floor {
         return Ok(false);
     }
