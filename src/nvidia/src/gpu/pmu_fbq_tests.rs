@@ -19,6 +19,7 @@ struct Model {
     passes: u32,
     reply_queue: (Queue, u32),
     fail_head_after_reply: Option<u32>,
+    fail_payload_reads: u32,
 }
 
 impl Model {
@@ -32,6 +33,7 @@ impl Model {
             passes: 0,
             reply_queue: (Queue::Low, LPQ_HEAD),
             fail_head_after_reply: None,
+            fail_payload_reads: 0,
         }
     }
 
@@ -104,6 +106,10 @@ impl Io for Model {
     }
 
     fn surface_read(&mut self, offset: u32, out: &mut [u8]) -> Result<(), NvStatus> {
+        if offset == LPQ_OFFSET + REQUEST_OFFSET && self.fail_payload_reads != 0 {
+            self.fail_payload_reads -= 1;
+            return Err(NvStatus(0x999));
+        }
         self.trace.push(format!(
             "l:{:x}+{:x}",
             SURFACE + u64::from(offset),
@@ -667,6 +673,7 @@ fn a_reply_for_a_longer_request_is_refused_not_indexed() {
         index: 0,
         heap_offset: 0,
         bytes: 0x18,
+        reply_short: None,
         reply_read: false,
         done: false,
     });
@@ -723,6 +730,35 @@ impl Io for Broken {
     fn falcon_lookup(&mut self, falcon: u32) -> Result<Option<bool>, NvStatus> {
         self.0.falcon_lookup(falcon)
     }
+}
+
+#[test]
+fn transient_reply_payload_read_failure_is_retried_after_tail_advance() {
+    let (mut model, mut transport) = ready();
+    let tail = model.registers[&MSGQ_TAIL];
+    model.fail_payload_reads = 1;
+    model.replies.push((1, tail, 1, 0, 0, 0, 4));
+    let mut request = bootstrap_request(FALCON_FECS, true);
+    assert_eq!(
+        transport.execute(&mut model, &mut request),
+        Ok(NvStatus::OK)
+    );
+    assert_eq!(model.registers[&MSGQ_TAIL], (tail + 1) % ELEMENTS);
+    assert_eq!(model.fail_payload_reads, 0);
+    assert!(!transport.has_failed());
+}
+
+#[test]
+fn repeated_reply_payload_read_failures_stop_at_the_request_deadline() {
+    let (mut model, mut transport) = ready();
+    let tail = model.registers[&MSGQ_TAIL];
+    model.fail_payload_reads = 3;
+    model.checks.push(TIMEOUT.0);
+    model.replies.push((1, tail, 1, 0, 0, 0, 4));
+    let mut request = bootstrap_request(FALCON_FECS, true);
+    assert_eq!(transport.execute(&mut model, &mut request), Ok(TIMEOUT));
+    assert_eq!(model.fail_payload_reads, 1);
+    assert!(transport.has_failed());
 }
 
 #[test]

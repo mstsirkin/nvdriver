@@ -335,6 +335,7 @@ struct Pending {
     index: u32,
     heap_offset: u16,
     bytes: usize,
+    reply_short: Option<bool>,
     reply_read: bool,
     done: bool,
 }
@@ -582,24 +583,40 @@ impl Transport {
                 Some(pending) if sequence == pending.sequence && !pending.done => pending,
                 _ => return Err(NOT_SUPPORTED),
             };
-            // With flags bit 1 the original copies 0x10 bytes into a buffer
-            // of its own: the caller's request keeps what was posted.
-            let source = pending.queue.offset() + pending.index * COMMAND_ELEMENT + REQUEST_OFFSET;
-            if flags & 2 != 0 {
-                let mut short = [0u8; 0x10];
-                io.surface_read(source, &mut short)?;
-            } else {
-                // A caller's buffer shorter than the pending request is a
-                // refusal, never an index past its end.
-                let target = reply.get_mut(..pending.bytes).ok_or(INVALID_STATE)?;
-                io.surface_read(source, target)?;
+            let short = flags & 2 != 0;
+            if !short && reply.len() < pending.bytes {
+                return Err(INVALID_STATE);
             }
-            self.pending = Some(Pending {
-                reply_read: true,
+            let pending = Pending {
+                reply_short: Some(short),
                 ..pending
-            });
-            self.retire_reply(io, pending)?;
+            };
+            self.pending = Some(pending);
+            self.read_reply_payload(io, reply, pending)?;
         }
+    }
+
+    fn read_reply_payload<S: Io>(
+        &mut self,
+        io: &mut S,
+        reply: &mut [u8],
+        pending: Pending,
+    ) -> Result<(), NvStatus> {
+        // The message tail has advanced. The command still owns its
+        // request buffer until retire_reply releases the heap slot.
+        let source = pending.queue.offset() + pending.index * COMMAND_ELEMENT + REQUEST_OFFSET;
+        if pending.reply_short.ok_or(INVALID_STATE)? {
+            let mut short = [0u8; 0x10];
+            io.surface_read(source, &mut short)?;
+        } else {
+            let target = reply.get_mut(..pending.bytes).ok_or(INVALID_STATE)?;
+            io.surface_read(source, target)?;
+        }
+        self.pending = Some(Pending {
+            reply_read: true,
+            ..pending
+        });
+        self.retire_reply(io, pending)
     }
 
     fn retire_reply<S: Io>(&mut self, io: &mut S, pending: Pending) -> Result<(), NvStatus> {
@@ -758,6 +775,7 @@ impl Transport {
             index,
             heap_offset,
             bytes: request.len(),
+            reply_short: None,
             reply_read: false,
             done: false,
         });
@@ -794,22 +812,37 @@ impl Transport {
     ) -> Result<NvStatus, NvStatus> {
         let done = |transport: &Self| transport.pending.is_some_and(|pending| pending.done);
         loop {
-            if io.interrupt_pass()? {
-                self.pass(io, request)?;
-            }
+            self.reply_pass(io, request)?;
             if done(self) {
                 return Ok(NvStatus::OK);
             }
             let status = io.timeout_check(timeout, REPLY_CHECK_LINE)?;
             if status == TIMEOUT {
-                if io.interrupt_pass()? {
-                    self.pass(io, request)?;
-                }
+                self.reply_pass(io, request)?;
                 return Ok(if done(self) { NvStatus::OK } else { TIMEOUT });
             }
             if status != NvStatus::OK {
                 return Err(NOT_SUPPORTED);
             }
+        }
+    }
+
+    fn reply_pass<S: Io>(&mut self, io: &mut S, request: &mut [u8]) -> Result<(), NvStatus> {
+        let needs_payload =
+            |pending: &Pending| pending.reply_short.is_some() && !pending.reply_read;
+        let result = if let Some(pending) = self.pending.filter(needs_payload) {
+            self.read_reply_payload(io, request, pending)
+        } else if io.interrupt_pass()? {
+            self.pass(io, request)
+        } else {
+            Ok(())
+        };
+        if self.pending.as_ref().is_some_and(needs_payload) {
+            // Retry under execute's existing deadline while its reply buffer
+            // and the command's heap slot are still owned by this request.
+            Ok(())
+        } else {
+            result
         }
     }
 
