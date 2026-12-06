@@ -4453,7 +4453,18 @@ fn gp107_device_parent_channels_preempt_their_implicit_tsg_before_free() {
                 .channels
                 .reap_retired_channels(&mut world.engine, GPU, runlist);
             let recovery = world.engine.take();
-            assert!(recovery.contains(&group_free));
+            let preempt = format!("preempt group={:x} wait=1 timeout=None", info.group_id);
+            let position = |event: &str| {
+                recovery
+                    .iter()
+                    .position(|op| op == event)
+                    .unwrap_or_else(|| {
+                        panic!("Missing {event} in {recovery:?}");
+                    })
+            };
+            assert!(position(&preempt) < position(&unbind));
+            assert!(position(&unbind) < position(&free));
+            assert!(position(&free) < position(&group_free));
             ops.extend(recovery);
         }
         let first = |name: &str| {
