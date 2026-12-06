@@ -3040,11 +3040,14 @@ impl<A: RmAlloc> Table<A> {
             return status::INVALID_STATE;
         }
         if group.compute_preemption_restore_pending && params[0] != 0 && params[1] == 0 {
-            return if params[2] == 0 {
-                self.restore_gp107_enables(engine, client, handle)
-            } else {
-                status::OK
-            };
+            if params[2] != 0 {
+                return status::OK;
+            }
+            self.reap_retired_channels(engine, group.gpu, group.runlist);
+            if self.has_retired_gp107_group(group.gpu, group.id) {
+                return status::INVALID_STATE;
+            }
+            return self.restore_gp107_enables(engine, client, handle);
         }
         // kchannelIsSchedulable for every member, before anything else is done: a
         // graphics channel in an externally owned space must be context-bound.
@@ -4158,6 +4161,13 @@ impl<A: RmAlloc> Table<A> {
         self.retired_userds.clear();
     }
 
+    fn has_retired_gp107_group(&self, gpu: u32, group: u32) -> bool {
+        self.channels
+            .iter()
+            .flatten()
+            .any(|channel| channel.gpu == gpu && channel.retire_group == Some(group))
+    }
+
     fn finalize_retired_on_runlist_with(
         &mut self,
         engine: &mut dyn Engine,
@@ -4183,19 +4193,20 @@ impl<A: RmAlloc> Table<A> {
                 engine.instance_free(ch.gpu, ch.id, ch.instance);
                 self.channels[idx] = None;
                 if let Some(group_id) = ch.retire_group
-                    && !self
-                        .channels
-                        .iter()
-                        .flatten()
-                        .any(|other| other.gpu == gpu && other.retire_group == Some(group_id))
+                    && !self.has_retired_gp107_group(gpu, group_id)
                     && let Some(slot) = self.groups.iter_mut().find(|slot| {
-                        slot.is_some_and(|group| {
-                            group.gpu == gpu && group.id == group_id && group.handle == 0
-                        })
+                        slot.is_some_and(|group| group.gpu == gpu && group.id == group_id)
                     })
                 {
-                    *slot = None;
-                    engine.method_buffers_free(gpu, group_id);
+                    let group = slot.expect("matched group");
+                    if group.handle == 0 {
+                        *slot = None;
+                        engine.method_buffers_free(gpu, group_id);
+                    } else if group.compute_preemption_restore_pending
+                        && !group.compute_preemption_unverified
+                    {
+                        let _ = self.restore_gp107_enables(engine, group.client, group.handle);
+                    }
                 }
                 if ch.userd_aperture == Aperture::Video
                     || (ch.userd_aperture == Aperture::SystemCoherent && ch.userd_pages != 0)
@@ -4398,6 +4409,24 @@ impl<A: RmAlloc> Table<A> {
             }
         }
         engine.bus_flush(gpu);
+        if several && !flag_3b0 && !preempt_confirmed && engine.uses_gp107_ramfc(gpu) {
+            let mut restore_pending = false;
+            for sibling in self.channels.iter_mut().flatten().filter(|sibling| {
+                !sibling.retire_pending
+                    && sibling.client == client
+                    && sibling.group == group_handle
+                    && sibling.id != id
+                    && sibling.enabled
+            }) {
+                sibling.enabled = false;
+                sibling.enable_staged = false;
+                sibling.restore_enable_pending = true;
+                restore_pending = true;
+            }
+            if restore_pending && let Some(group) = self.group_mut(client, group_handle) {
+                group.compute_preemption_restore_pending = true;
+            }
+        }
         if several && !flag_3b0 && preempt_confirmed {
             self.for_each_member_in_order(client, group_handle, count, |member| {
                 engine.channel_status(gpu, member.id);
