@@ -159,10 +159,11 @@ pub fn unload<S: Io>(
             _ => return Err(NOT_SUPPORTED),
         }
         outcome.kernel_state = STATE_NONE;
-        transport.shut_down();
         if outcome.reset {
             io.reset_after_failure()?;
         }
+        // A failed reset must leave enough state for another unload attempt.
+        transport.shut_down();
     }
     io.surface_cpu_unmap()?;
     io.surface_unmap()?;
