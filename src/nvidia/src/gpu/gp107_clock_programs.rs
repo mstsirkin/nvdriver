@@ -128,13 +128,16 @@ impl<'a> ClockPrograms<'a> {
     ) -> Result<(), NvStatus> {
         let mut next = 0u16;
         let mut visited = [0u8; SLOT_COUNT.div_ceil(8)];
-        for domain in domains
-            .domains()
-            .filter(|domain| domain.master_index.is_none())
-        {
+        for domain in domains.domains() {
             let Some((first, last)) = domain.program_range else {
                 continue;
             };
+            if first > last || usize::from(last) >= self.records.len() {
+                return Err(invalid());
+            }
+            if domain.master_index.is_some() {
+                continue;
+            }
             let mut previous_max = 0u16;
             for program_index in first..=last {
                 let index = usize::from(program_index);
