@@ -160,6 +160,8 @@ def capture(args):
         command = command[1:]
     if not command:
         raise ValueError("a CUDA workload is required after --")
+    args.output.unlink(missing_ok=True)
+    args.log.write_text("")
     with tempfile.TemporaryDirectory(prefix="nv-gp107-") as temp:
         program = Path(temp) / "trace.bt"
         program.write_text(TRACE.replace("COMM", json.dumps(args.comm)))
