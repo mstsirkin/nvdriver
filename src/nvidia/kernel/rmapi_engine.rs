@@ -4675,6 +4675,18 @@ impl Engine for LiveEngine {
     fn enable(&mut self, _gpu: u32, channel: u32) -> NvStatus {
         self.record_channel(channel);
         let reg = CCSR_BASE + 4 + 8 * u64::from(channel);
+        if self.has_gp107_graphics() {
+            let Some(current) = self.read_pascal_register(reg as u32) else {
+                return status::INVALID_STATE;
+            };
+            return if self.write_pascal_register(reg, current | 0x400).is_ok()
+                && self.read_pascal_register(reg as u32).is_some()
+            {
+                status::OK
+            } else {
+                status::INVALID_STATE
+            };
+        }
         let cur = self.rd32(reg);
         if self.arch_mode.is_legacy_8b_runlist() && !self.arch_mode.is_pascal() {
             self.exec_legacy_mmio(legacy_fifo::ccsr_enable_mmio(channel, cur));
