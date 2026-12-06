@@ -1768,7 +1768,7 @@ pub(crate) unsafe fn stop_channel_context(
     handle: u32,
     immediate: bool,
 ) -> nv_rs_core::uvm::channel_stop::ChannelStop {
-    use nv_rs_core::uvm::channel_stop::ChannelStop;
+    use nv_rs_core::{rmapi::channel::{Engine, ENGINE_GR0}, uvm::channel_stop::ChannelStop};
     unsafe {
         // a GA10x channel lives in GSP-RM; it is stopped and its context evicted there
         if let Some(stop) = crate::gsp_route::ga10x_stop_channel(client, handle, immediate) {
@@ -1790,7 +1790,10 @@ pub(crate) unsafe fn stop_channel_context(
                 if gp107 {
                     node.classes.channels.mark_gp107_context_stopped(client, handle);
                 }
-                let stop = stop_retained_channel(engine, info, !gp107 || info.has_graphics_object);
+                let evict_main = !gp107
+                    || info.has_graphics_object
+                    || engine.engine_runlist(info.gpu, ENGINE_GR0) == Some(info.runlist);
+                let stop = stop_retained_channel(engine, info, evict_main);
                 if gp107 && stop != nv_rs_core::rmapi::status::OK {
                     return ChannelStop::Unconfirmed;
                 }
