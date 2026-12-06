@@ -328,7 +328,14 @@ fn write_sec2(
     output: &mut [u8],
     boot: Bootstrap,
 ) -> Result<u32, Error> {
-    write_entry(&sec2(input)?, cursor, index, wpr_address, output, boot)
+    let client = sec2(input)?;
+    if boot
+        .arguments
+        .is_some_and(|offset| offset < client.loader.data_size)
+    {
+        return Err(Error::Placement);
+    }
+    write_entry(&client, cursor, index, wpr_address, output, boot)
 }
 
 /// Builds the signed GP107 shadow image for a caller-provided final WPR
