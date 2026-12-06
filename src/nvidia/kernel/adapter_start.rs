@@ -2326,10 +2326,10 @@ fn park_legacy_runtime(
                     }
                     nv_rs_rmapi_node_unlock();
                 }
-                if clock.rollback_requires_retirement() {
-                    // The runtime owns the saved operating point even when
-                    // the failed acquire has no userspace reference. Cancel
-                    // queued requests before park_wait reacquires the RM lock.
+                if clock.service_requires_retirement() {
+                    // Teardown owns any saved selector or operating point
+                    // still waiting for restoration. Cancel queued requests
+                    // before park_wait reacquires the RM lock.
                     nv_rs_runtime_stop_from_worker(pci);
                 }
             }
