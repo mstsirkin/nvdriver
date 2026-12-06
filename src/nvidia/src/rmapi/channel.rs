@@ -4477,10 +4477,11 @@ impl<A: RmAlloc> Table<A> {
         }
         let channel = self.channels[index].expect("slot is live");
         let group_handle = channel.group;
-        if channel.bound {
-            // Retain the instance until recovery confirms runlist removal
-            // and, on GP107, preemption of its original hardware group.
-            let retire_group = if engine.uses_gp107_ramfc(channel.gpu) {
+        let gp107 = engine.uses_gp107_ramfc(channel.gpu);
+        if channel.bound || (gp107 && channel.physical != 0) {
+            // The physical handle survives an unconfirmed stop even when a prior
+            // context eviction already cleared the software binding.
+            let retire_group = if gp107 {
                 self.group(client, group_handle).map(|group| group.id)
             } else {
                 None
