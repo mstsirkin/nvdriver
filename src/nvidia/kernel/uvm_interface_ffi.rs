@@ -1194,6 +1194,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel(
                     user_client,
                     user_channel,
                     iface.vas_hw_info(va_space).map(|(gpu, _, _, _)| gpu),
+                    None,
                 ) {
                     Ok(v) => Some(v),
                     // Only the missing native channel case uses the bridge's
