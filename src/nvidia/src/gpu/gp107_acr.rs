@@ -299,6 +299,15 @@ impl<'a> AcrFirmware<'a> {
             .start
             .checked_next_multiple_of(0x100)
             .ok_or(Error::Firmware)?;
+        let secure_size = self.secure_code.end - self.secure_code.start;
+        // The boot descriptor uses the rounded offset with the original byte
+        // count. The ROM range check alone does not cover that encoded span.
+        if secure_offset
+            .checked_add(secure_size)
+            .is_none_or(|end| end as usize > self.image_size())
+        {
+            return Err(Error::Firmware);
+        }
         for word in output.as_chunks_mut::<4>().0 {
             word.copy_from_slice(&core::hint::black_box(0u32).to_le_bytes());
         }
@@ -309,7 +318,7 @@ impl<'a> AcrFirmware<'a> {
             (44, self.non_secure_code.start),
             (48, self.non_secure_code.end - self.non_secure_code.start),
             (52, secure_offset),
-            (56, self.secure_code.end - self.secure_code.start),
+            (56, secure_size),
             (64, data_address as u32),
             (68, (data_address >> 32) as u32),
             (72, self.dmem.end - self.dmem.start),
