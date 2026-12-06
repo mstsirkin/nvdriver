@@ -644,12 +644,16 @@ impl<'a> Aperture<'a> {
         self.guard.write(register, value)
     }
 
-    fn close(self) -> Result<(), i32> {
-        self.guard.write(PRAMIN_WINDOW, self.original)?;
-        if self.guard.read(PRAMIN_WINDOW)? != self.original {
+    fn restore_window(guard: &mut LockedGpuRegisters, original: u32) -> Result<(), i32> {
+        guard.write(PRAMIN_WINDOW, original)?;
+        if read_pri_status(guard, PRAMIN_WINDOW)? != original {
             return Err(-5);
         }
         Ok(())
+    }
+
+    fn close(self) -> Result<(), i32> {
+        Self::restore_window(self.guard, self.original)
     }
 }
 
@@ -1965,7 +1969,7 @@ pub(crate) struct RuntimeClockControl<'lease, 'runtime> {
     lease: &'lease GpuLease,
     session: &'runtime mut pmu::Session,
     clock: &'runtime mut pmu::RuntimeClock,
-    aperture_lost: bool,
+    aperture_to_restore: Option<u32>,
 }
 
 impl RuntimeClockControl<'_, '_> {
@@ -1979,7 +1983,7 @@ impl RuntimeClockControl<'_, '_> {
                     .map_or(0, |status| status.0);
             }
         }
-        if self.aperture_lost || (request.is_some() && self.clock.has_pending_rollback()) {
+        if self.aperture_to_restore.is_some() || (request.is_some() && self.clock.has_pending_rollback()) {
             return 0x40;
         }
         let pci = self.lease.pci_token();
@@ -2000,9 +2004,10 @@ impl RuntimeClockControl<'_, '_> {
         let result = self
             .session
             .service_runtime_clock(&mut aperture, self.clock, request);
+        let original = aperture.original;
         if let Err(error) = aperture.close() {
             unsafe { nv_rs_bringup_note(pci, 0x4c47_01bc, error as u32) };
-            self.aperture_lost = true;
+            self.aperture_to_restore = Some(original);
             return 0xffff;
         }
         result.err().map_or(0, |status| status.0)
@@ -2133,7 +2138,7 @@ impl PreparedFirmware {
             return result;
         }
 
-        let mut aperture_lost = false;
+        let mut aperture_to_restore = None;
         let result = cycle
             .resources()
             .map_err(Gp107RuntimeError::Clean)
@@ -2144,22 +2149,18 @@ impl PreparedFirmware {
                         lease,
                         session: session.get(),
                         clock,
-                        aperture_lost: false,
+                        aperture_to_restore: None,
                     })
                 });
                 let result = run(&resources, golden, control.as_mut());
-                aperture_lost = control.is_some_and(|control| control.aperture_lost);
+                aperture_to_restore = control.and_then(|control| control.aperture_to_restore);
                 result
             });
         if let Err(Gp107RuntimeError::Uncertain(error)) = result {
             reservation.retain(allocation);
             return Err(Fatal(error));
         }
-        if aperture_lost {
-            reservation.retain(allocation);
-            return Err(Fatal(-5));
-        }
-        if let Err(error) = cycle.stop(lease) {
+        if let Err(error) = cycle.stop(lease, aperture_to_restore) {
             unsafe { nv_rs_bringup_note(pci, 0x4c47_01bf, error as u32) };
             reservation.retain(allocation);
             return Err(Fatal(error));
@@ -2412,8 +2413,13 @@ impl ActiveAcrCycle {
     }
 
     #[inline(never)]
-    fn stop(&mut self, lease: &GpuLease) -> Result<(), i32> {
+    fn stop(&mut self, lease: &GpuLease, aperture_to_restore: Option<u32>) -> Result<(), i32> {
         let mut guard = unsafe { lease.lock_register_io()? };
+        if let Some(original) = aperture_to_restore {
+            // The live clock path saved this selector before the failed close.
+            // Establish it again before the clock, PMU and ACR cleanup touches VRAM.
+            Aperture::restore_window(&mut guard, original)?;
+        }
         let mut aperture = Aperture::open(&mut guard)?;
         let restored = self.restore(&mut aperture);
         aperture.close().and(restored)
