@@ -1170,7 +1170,7 @@ impl Backend for KernelUvmBackend {
 
     fn retain_channel_into(
         &mut self,
-        _gpu_va_space: u64,
+        gpu_va_space: u64,
         channel: &RmUserObject,
         out: &mut ChannelInfo,
     ) -> Result<NvStatus, Unavailable> {
@@ -1185,8 +1185,14 @@ impl Backend for KernelUvmBackend {
         if crate::gsp_route::ga10x_retain_into(channel.client, channel.object, out) {
             return Ok(status::OK);
         }
+        let Some(tree) = find_tree(gpu_va_space) else {
+            return Ok(status::INVALID_STATE);
+        };
+        let lookup = unsafe {
+            rmapi_node::lookup_channel(channel.client, channel.object, Some(tree.gpu_id))
+        };
         let (runlist_id, group_id, _chid, _inst_addr, graphics, ctx_vram, ctx_size) =
-            match unsafe { rmapi_node::lookup_channel(channel.client, channel.object) } {
+            match lookup {
                 Ok(found) => found,
                 Err(st) => return Ok(st),
             };
