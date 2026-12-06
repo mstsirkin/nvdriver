@@ -18,7 +18,7 @@ struct Model {
     replies: Vec<Reply>,
     passes: u32,
     reply_queue: (Queue, u32),
-    fail_head_after_reply: bool,
+    fail_head_after_reply: Option<u32>,
 }
 
 impl Model {
@@ -31,7 +31,7 @@ impl Model {
             replies: Vec::new(),
             passes: 0,
             reply_queue: (Queue::Low, LPQ_HEAD),
-            fail_head_after_reply: false,
+            fail_head_after_reply: None,
         }
     }
 
@@ -82,12 +82,11 @@ impl Io for Model {
     type Timeout = ();
 
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-        if self.fail_head_after_reply
-            && offset == MSGQ_HEAD
+        if self.fail_head_after_reply == Some(offset)
             && self.passes != 0
             && self.registers[&MSGQ_HEAD] == self.registers[&MSGQ_TAIL]
         {
-            self.fail_head_after_reply = false;
+            self.fail_head_after_reply = None;
             return Err(NvStatus(0x999));
         }
         let value = *self
@@ -668,6 +667,7 @@ fn a_reply_for_a_longer_request_is_refused_not_indexed() {
         index: 0,
         heap_offset: 0,
         bytes: 0x18,
+        reply_read: false,
         done: false,
     });
     let tail = model.registers[&MSGQ_TAIL];
@@ -729,7 +729,7 @@ impl Io for Broken {
 fn a_read_failure_after_reply_retirement_preserves_the_transport() {
     let (mut model, mut transport) = ready();
     let tail = model.registers[&MSGQ_TAIL];
-    model.fail_head_after_reply = true;
+    model.fail_head_after_reply = Some(MSGQ_HEAD);
     model.replies.push((1, tail, 1, 0, 0, 0, 4));
     let mut request = bootstrap_request(FALCON_FECS, true);
     assert_eq!(
@@ -738,6 +738,29 @@ fn a_read_failure_after_reply_retirement_preserves_the_transport() {
     );
     assert_eq!(transport.pending, None);
     assert!(!transport.has_failed());
+}
+
+#[test]
+fn a_command_head_failure_can_retire_a_read_reply_before_retrying() {
+    let (mut model, mut transport) = ready();
+    let tail = model.registers[&MSGQ_TAIL];
+    model.fail_head_after_reply = Some(LPQ_HEAD);
+    model.replies.push((1, tail, 1, 0, 0, 0, 4));
+    let mut request = bootstrap_request(FALCON_FECS, true);
+    assert_eq!(
+        transport.execute(&mut model, &mut request),
+        Err(NvStatus(0x999))
+    );
+    assert!(transport.pending.is_some_and(|p| p.reply_read && !p.done));
+    assert!(!transport.has_failed());
+
+    let tail = model.registers[&MSGQ_TAIL];
+    model.replies.push((2, tail, 2, 0, 0, 0, 4));
+    assert_eq!(
+        transport.execute(&mut model, &mut request),
+        Ok(NvStatus::OK)
+    );
+    assert_eq!(transport.pending, None);
 }
 
 #[test]

@@ -335,6 +335,7 @@ struct Pending {
     index: u32,
     heap_offset: u16,
     bytes: usize,
+    reply_read: bool,
     done: bool,
 }
 
@@ -573,17 +574,27 @@ impl Transport {
                 let target = reply.get_mut(..pending.bytes).ok_or(INVALID_STATE)?;
                 io.surface_read(source, target)?;
             }
-            io.read32(self.command_head(pending.queue))?;
-            if let Some(memory) = self.memory.as_mut() {
-                memory
-                    .release(u32::from(pending.heap_offset))
-                    .map_err(|_| INVALID_STATE)?;
-            }
             self.pending = Some(Pending {
-                done: true,
+                reply_read: true,
                 ..pending
             });
+            self.retire_reply(io, pending)?;
         }
+    }
+
+    fn retire_reply<S: Io>(&mut self, io: &mut S, pending: Pending) -> Result<(), NvStatus> {
+        io.read32(self.command_head(pending.queue))?;
+        if let Some(memory) = self.memory.as_mut() {
+            memory
+                .release(u32::from(pending.heap_offset))
+                .map_err(|_| INVALID_STATE)?;
+        }
+        self.pending = Some(Pending {
+            reply_read: true,
+            done: true,
+            ..pending
+        });
+        Ok(())
     }
 
     /// What a wait pass runs when the PMU interrupt was pending.
@@ -655,6 +666,13 @@ impl Transport {
         if self.failed {
             return Err(INVALID_STATE);
         }
+        if let Some(pending) = self.pending {
+            if !pending.reply_read || pending.done {
+                return Err(INVALID_STATE);
+            }
+            self.retire_reply(io, pending)?;
+            self.pending = None;
+        }
         if request.len() < 0x10 {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
@@ -720,14 +738,22 @@ impl Transport {
             index,
             heap_offset,
             bytes: request.len(),
+            reply_read: false,
             done: false,
         });
-        // The pending record ends with this call on every exit: a provider
-        // failure inside the wait must not leave it for a later caller's
-        // shorter buffer.
         let waited = self.wait_reply(io, request, &mut timeout);
-        let retired = self.pending.take().is_some_and(|pending| pending.done);
-        let status = waited.inspect_err(|_| self.failed |= !retired)?;
+        let retired = self.pending.is_some_and(|pending| pending.done);
+        // A fully read reply needs only the queue-head check and heap
+        // release. Retrying those operations never touches a caller buffer.
+        if waited.is_ok()
+            || !self
+                .pending
+                .is_some_and(|pending| pending.reply_read && !pending.done)
+        {
+            self.pending = None;
+            self.failed |= waited.is_err() && !retired;
+        }
+        let status = waited?;
         if status != NvStatus::OK {
             // The original cancels the sequence and keeps the PMU's memory.
             self.failed = true;
