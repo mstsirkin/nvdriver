@@ -3082,7 +3082,8 @@ static void nv_rs_drm_setup_fbdev(struct drm_device *dev)
 {
 	if (!modeset || !fbdev)
 		return;
-#if defined(NV_RS_HAVE_DRM_CLIENTS_CLIENT_SETUP_H) || defined(NV_RS_HAVE_DRM_CLIENT_SETUP_H)
+#if (defined(NV_RS_HAVE_DRM_CLIENTS_CLIENT_SETUP_H) || defined(NV_RS_HAVE_DRM_CLIENT_SETUP_H)) && \
+    defined(DRM_FBDEV_TTM_DRIVER_OPS)
 	drm_client_setup(dev, NULL);
 #elif defined(NV_RS_USE_DRM_FBDEV_TTM)
 	drm_fbdev_ttm_setup(dev, 32);
