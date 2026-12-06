@@ -65,6 +65,7 @@ pub(super) struct RecordingEngine {
     gp107_ramfc: bool,
     ce2_runlist: Option<u32>,
     unavailable_userd_block: Option<u32>,
+    userd_block_owners: BTreeMap<(u32, u32), u64>,
     instances: u64,
 }
 
@@ -95,6 +96,7 @@ impl Default for RecordingEngine {
             gp107_ramfc: false,
             ce2_runlist: None,
             unavailable_userd_block: None,
+            userd_block_owners: BTreeMap::new(),
             instances: 0,
         }
     }
@@ -239,8 +241,12 @@ impl Engine for RecordingEngine {
         *word = *word & !clear | set;
         self.result("modify")
     }
-    fn userd_block_available(&self, _: u32, block: u32, _: u64) -> bool {
+    fn userd_block_available(&self, gpu: u32, block: u32, token: u64) -> bool {
         self.unavailable_userd_block != Some(block)
+            && self
+                .userd_block_owners
+                .get(&(gpu, block))
+                .is_none_or(|owner| *owner == token)
     }
 
     fn pascal_userd_slot(&self, _: u32, id: u32) -> Result<Option<(u64, u64)>, NvStatus> {
@@ -4547,6 +4553,72 @@ fn gp100_ce2_allocation_preserves_the_compute_channel_runlist() {
         .unwrap();
     assert!(channel.runlist_set);
     assert_eq!(channel.runlist, 0);
+}
+
+#[test]
+fn pascal_channel_ids_share_userd_blocks_by_control_file() {
+    let mut world = World::bare();
+    let mut facts = GpuFacts::new(0x1320_00a1, 0x1b06_10de, 0x0000_10de, 0xa1);
+    facts.video = v100().facts.unwrap().video;
+    world.node.gpus.set_facts(GPU, facts).unwrap();
+    world.engine.pascal_pool = Some(0x3_fce0_0000);
+    world.who.pid = 42;
+    let first_owner = world.who.owner;
+    assert_ne!(u64::from(world.who.pid), first_owner);
+    world.client = world.root(first_owner);
+    world.populate(world.client);
+    world.compute_group(TSG, SHARE);
+
+    let mut params = ChannelParams::workload(0, NOTIFIER, SHARE);
+    params.userd = 0;
+    params.userd_offset = 0;
+    let mut first_block = None;
+    for slot in 0..4 {
+        assert_eq!(
+            world
+                .alloc(
+                    TSG,
+                    CH0 + slot,
+                    channel::CLASS_CHANNEL_PASCAL,
+                    &params.bytes()
+                )
+                .0,
+            status::OK.0
+        );
+        let block = world.id(CH0 + slot) / channel::CHID_BLOCK;
+        assert_eq!(block, *first_block.get_or_insert(block));
+        world
+            .engine
+            .userd_block_owners
+            .insert((GPU, block), first_owner);
+    }
+
+    // The same process opens another control file, so PID isolation alone cannot protect the block.
+    let second_owner = first_owner + 1;
+    world.client = world.root(second_owner);
+    world.populate(world.client);
+    world.compute_group(TSG, SHARE);
+    let mut second_block = None;
+    for slot in 0..4 {
+        assert_eq!(
+            world
+                .alloc(
+                    TSG,
+                    CH0 + slot,
+                    channel::CLASS_CHANNEL_PASCAL,
+                    &params.bytes()
+                )
+                .0,
+            status::OK.0
+        );
+        let block = world.id(CH0 + slot) / channel::CHID_BLOCK;
+        assert_ne!(Some(block), first_block);
+        assert_eq!(block, *second_block.get_or_insert(block));
+        world
+            .engine
+            .userd_block_owners
+            .insert((GPU, block), second_owner);
+    }
 }
 
 #[test]
