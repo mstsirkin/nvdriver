@@ -2638,7 +2638,7 @@ fn restore_acr_transaction(
 ) -> Result<(), i32> {
     if let Some(mask) = state.graphics_state {
         masked_write(aperture.guard, PMC_ENABLE, mask, 0)?;
-        if aperture.guard.read(PMC_ENABLE)? & mask != 0 {
+        if read_pri_status(aperture.guard, PMC_ENABLE)? & mask != 0 {
             return Err(-5);
         }
     }
@@ -2650,7 +2650,7 @@ fn restore_acr_transaction(
     if state.touched_sec2 {
         reset_falcon(aperture.guard, SEC2)?;
         masked_write(aperture.guard, PMC_ENABLE, sec2_mask, 0)?;
-        if aperture.guard.read(PMC_ENABLE)? & sec2_mask != 0 {
+        if read_pri_status(aperture.guard, PMC_ENABLE)? & sec2_mask != 0 {
             return Err(-5);
         }
     }
