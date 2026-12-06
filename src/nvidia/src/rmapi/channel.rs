@@ -2107,11 +2107,17 @@ impl<A: RmAlloc> Table<A> {
         let Some(channel) = self.channel(client, handle) else {
             return status::INVALID_STATE;
         };
-        if self
-            .group(client, channel.group)
-            .is_some_and(|group| group.compute_preemption_unverified)
-        {
+        let Some(group) = self.group(client, channel.group) else {
             return status::INVALID_STATE;
+        };
+        if group.compute_preemption_unverified {
+            return status::INVALID_STATE;
+        }
+        if self.has_retired_gp107_group(group.gpu, group.id) {
+            self.reap_retired_channels(engine, group.gpu, channel.runlist);
+            if self.has_retired_gp107_group(group.gpu, group.id) {
+                return status::INVALID_STATE;
+            }
         }
         if Self::is_graphics(engine, &channel) != Some(false) {
             // The runlist add `_nv028159rm` refuses a channel for which `_nv040004rm` is
@@ -3109,6 +3115,9 @@ impl<A: RmAlloc> Table<A> {
             }
         }
         self.reap_retired_channels(engine, group.gpu, runlist);
+        if self.has_retired_gp107_group(group.gpu, group.id) {
+            return status::INVALID_STATE;
+        }
         let (enable, skip_submit, skip_enable) = (params[0] != 0, params[1] != 0, params[2] != 0);
         // `_nv028267rm` entry: both skips with an enable are refused.
         if enable && skip_submit && skip_enable {
