@@ -833,14 +833,10 @@ u32 nv_rs_runtime_request_clock(struct nv_rs_pci *pci, u32 client, u32 handle,
         mutex_unlock(&owner->runtime_clock_lock);
         return 0x56;
     }
-    if (!gp107_pmu_runtime_clock_control) {
-        /* The module parameter leaves the original successful no-op ABI. */
+    if (!owner->runtime_clock_available) {
+        /* A running session at default clocks keeps the original no-op ABI. */
         mutex_unlock(&owner->runtime_clock_lock);
         return 0;
-    }
-    if (!owner->runtime_clock_available) {
-        mutex_unlock(&owner->runtime_clock_lock);
-        return 0x56;
     }
     reinit_completion(&owner->runtime_clock_done);
     owner->runtime_clock_busy = true;
