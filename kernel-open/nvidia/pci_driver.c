@@ -624,8 +624,8 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
 
     if (nv_rs_gpu_owner_runtime_lost(owner) ||
         !nv_rs_gpu_owner_gp107_runtime_retired(owner)) {
-        /* A link or slot reset does not prove that the quarantined PMU
-         * and channel state has been reset. Keep its backing pinned. */
+        /* slot_reset confirms PCI recovery only. Keep GPU backing pinned
+         * until the Falcon state and the channel state are verified reset. */
         nv_rs_gpu_owner_stop_frozen_runtime(owner, true);
         pci_clear_master(pdev);
         return PCI_ERS_RESULT_DISCONNECT;
