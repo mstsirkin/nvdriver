@@ -1037,7 +1037,7 @@ impl Session {
             .restore_with_retries(&mut io, &mut self.transport)
             .map_err(errno)?;
         match BoardGroups::set_vfe_active(&mut io, &mut self.transport, false) {
-            Err(_) if self.transport.has_unretired_reply() => {
+            Err(_) if self.transport.has_failed() || self.transport.has_unretired_reply() => {
                 // The saved operating point is verified. Use the Falcon reset
                 // path if the command queue cannot finish retiring a reply.
                 self.reset_on_stop = true;
