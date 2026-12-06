@@ -33,6 +33,18 @@
 #else
 #include <asm/unaligned.h>
 #endif
+void nv_rs_uvm_begin_dma_retirement(struct nv_rs_uvm_dma_retirement *retirement,
+                                    struct device *dev)
+{
+    (void)retirement;
+    (void)dev;
+}
+void nv_rs_uvm_finish_dma_retirement(struct nv_rs_uvm_dma_retirement *retirement,
+                                     bool dma_quiesced)
+{
+    (void)retirement;
+    (void)dma_quiesced;
+}
 void nv_rs_uvm_retire_gpu_dma(struct device *dev, bool dma_quiesced)
 {
     (void)dev;
