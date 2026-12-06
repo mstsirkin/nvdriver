@@ -1142,9 +1142,9 @@ static int stop_runtime_locked(struct nv_rs_gpu_owner *owner, unsigned long dead
     return 0;
 }
 
-static bool runtime_lock_until(struct nv_rs_gpu_owner *owner, unsigned long deadline)
+static bool lock_until(struct mutex *lock, unsigned long deadline)
 {
-    while (!mutex_trylock(&owner->runtime_lock)) {
+    while (!mutex_trylock(lock)) {
         if (time_after_eq(jiffies, deadline))
             return false;
         msleep(10);
@@ -1164,7 +1164,7 @@ static bool nv_rs_gpu_owner_runtime_stop_impl(struct nv_rs_gpu_owner *owner,
         mutex_lock(&owner->runtime_lock);
     } else {
         deadline = jiffies + msecs_to_jiffies(timeout_ms);
-        if (!runtime_lock_until(owner, deadline)) {
+        if (!lock_until(&owner->runtime_lock, deadline)) {
             dev_warn(nv_rs_pci_device(owner->pci),
                      "nvidia_rs: bounded runtime stop timed out after %ums waiting for runtime_lock\n",
                      timeout_ms);
@@ -1198,8 +1198,13 @@ bool nv_rs_gpu_owner_stop_lost_runtime(struct nv_rs_gpu_owner *owner)
 
     if (!owner || !owner->gp107)
         return true;
-    if (!runtime_lock_until(owner, deadline))
+    /* A direct diagnostic open can still issue MMIO without a worker. */
+    if (!lock_until(&owner->diagnostic_open_lock, deadline))
         return false;
+    if (!lock_until(&owner->runtime_lock, deadline)) {
+        mutex_unlock(&owner->diagnostic_open_lock);
+        return false;
+    }
     smp_store_release(&owner->runtime_draining, true);
     WRITE_ONCE(owner->runtime_lost, true);
     WRITE_ONCE(owner->runtime_abandon, true);
@@ -1208,6 +1213,7 @@ bool nv_rs_gpu_owner_stop_lost_runtime(struct nv_rs_gpu_owner *owner)
      * Quarantined firmware remains pinned and resume still refuses reuse. */
     dma_quiesced = nv_rs_gpu_owner_quiesce_retained_dma(owner);
     mutex_unlock(&owner->runtime_lock);
+    mutex_unlock(&owner->diagnostic_open_lock);
     return dma_quiesced;
 }
 
@@ -1216,8 +1222,13 @@ bool nv_rs_gpu_owner_stop_frozen_runtime(struct nv_rs_gpu_owner *owner, bool per
     unsigned long deadline = jiffies + msecs_to_jiffies(10000);
     bool stopped;
 
-    if (!runtime_lock_until(owner, deadline))
+    /* A direct diagnostic open can still issue MMIO without a worker. */
+    if (!lock_until(&owner->diagnostic_open_lock, deadline))
         return false;
+    if (!lock_until(&owner->runtime_lock, deadline)) {
+        mutex_unlock(&owner->diagnostic_open_lock);
+        return false;
+    }
     if (permanent) {
         smp_store_release(&owner->runtime_draining, true);
         WRITE_ONCE(owner->runtime_lost, true);
@@ -1226,6 +1237,7 @@ bool nv_rs_gpu_owner_stop_frozen_runtime(struct nv_rs_gpu_owner *owner, bool per
     stop_runtime_locked(owner, deadline, false, false);
     stopped = !READ_ONCE(owner->runtime_task) && !READ_ONCE(owner->runtime_stopping);
     mutex_unlock(&owner->runtime_lock);
+    mutex_unlock(&owner->diagnostic_open_lock);
     return stopped;
 }
 
@@ -1516,7 +1528,8 @@ static int open_gpu(struct inode *inode, struct file *file)
         return nv_rs_gpu_first_open(&owner->key);
     if (!mutex_trylock(&owner->diagnostic_open_lock))
         return -EBUSY;
-    if (smp_load_acquire(&owner->runtime_draining))
+    if (smp_load_acquire(&owner->runtime_draining) ||
+        smp_load_acquire(&owner->aer_recovering))
         status = -EBUSY;
     else
         status = nv_rs_gpu_first_open(&owner->key);
