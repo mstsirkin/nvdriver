@@ -26,6 +26,10 @@ use nv_rs_core::uvm::interface_dispatch::{
 unsafe extern "C" {
     fn nv_rs_rm_api_lock();
     fn nv_rs_rm_api_unlock();
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_node_lock();
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_node_unlock();
     fn nv_rs_uvm_fault_poll_stop();
     fn nv_rs_rmapi_gpu_dma_bits(gpu_id: u32) -> u32;
     #[cfg(not(nv_rs_edu_guest))]
@@ -51,6 +55,24 @@ impl Drop for LockGuard {
     #[inline(always)]
     fn drop(&mut self) {
         unsafe { nv_rs_rm_api_unlock() };
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+struct NodeLockGuard;
+
+#[cfg(not(nv_rs_edu_guest))]
+impl NodeLockGuard {
+    unsafe fn acquire() -> Self {
+        unsafe { nv_rs_rmapi_node_lock() };
+        Self
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl Drop for NodeLockGuard {
+    fn drop(&mut self) {
+        unsafe { nv_rs_rmapi_node_unlock() };
     }
 }
 
@@ -1182,6 +1204,10 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel(
         if retained_out.is_null() {
             return NvStatus::INVALID_ARGUMENT.0;
         }
+        // Native RM and UVM share the PRAMIN selector. Acquire their node
+        // lock before the interface lock so no other caller can move it mid-access.
+        #[cfg(not(nv_rs_edu_guest))]
+        let _node_guard = NodeLockGuard::acquire();
         let _guard = LockGuard::acquire();
         let iface = iface_mut();
         match iface.retain_channel(va_space, user_client, user_channel) {
@@ -1259,6 +1285,10 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_bind_channel_resources(
         if count > 0 && (resource_ids.is_null() || resource_vas.is_null()) {
             return NvStatus::INVALID_ARGUMENT.0;
         }
+        // Native RM and UVM share the PRAMIN selector. Acquire their node
+        // lock before the interface lock so no other caller can move it mid-access.
+        #[cfg(not(nv_rs_edu_guest))]
+        let _node_guard = NodeLockGuard::acquire();
         let _guard = LockGuard::acquire();
         let iface = iface_mut();
         let st = iface.bind_channel_resources(retained_channel, count);
@@ -1302,6 +1332,10 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_stop_channel(
     immediate: bool,
 ) -> u32 {
     unsafe {
+        // Native RM and UVM share the PRAMIN selector. Acquire their node
+        // lock before the interface lock so no other caller can move it mid-access.
+        #[cfg(not(nv_rs_edu_guest))]
+        let _node_guard = NodeLockGuard::acquire();
         let _guard = LockGuard::acquire();
         let iface = iface_mut();
         #[cfg(not(nv_rs_edu_guest))]
