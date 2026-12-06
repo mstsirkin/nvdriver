@@ -3322,6 +3322,13 @@ static int __init nv_rs_drm_init(void)
 	u32 count, i;
 	int ret;
 
+#if !IS_ENABLED(CONFIG_DRM_FBDEV_EMULATION) || \
+    (!defined(NV_RS_USE_DRM_FBDEV_TTM) && !defined(NV_RS_HAVE_DRM_FBDEV_GENERIC_H))
+	if (modeset && fbdev) {
+		pr_err("nvidia_rs_drm: fbdev emulation requested but no kernel helper is available\n");
+		return -EOPNOTSUPP;
+	}
+#endif
 	nv_rs_drm_exiting = false;
 	ret = nv_rs_kms_get_ops(&nv_kms);
 	if (ret)
