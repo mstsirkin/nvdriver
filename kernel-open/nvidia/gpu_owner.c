@@ -824,8 +824,17 @@ u32 nv_rs_runtime_request_clock(struct nv_rs_pci *pci, u32 client, u32 handle,
     if (!owner)
         return 0x56; /* NV_ERR_NOT_SUPPORTED */
     mutex_lock(&owner->runtime_clock_lock);
-    if (!READ_ONCE(owner->runtime_parked) || !owner->runtime_clock_available ||
-        READ_ONCE(owner->runtime_stop_req) || owner->runtime_clock_busy) {
+    if (!READ_ONCE(owner->runtime_parked) || READ_ONCE(owner->runtime_stop_req) ||
+        smp_load_acquire(&owner->aer_recovering) || owner->runtime_clock_busy) {
+        mutex_unlock(&owner->runtime_clock_lock);
+        return 0x56;
+    }
+    if (!gp107_pmu_runtime_clock_control) {
+        /* The module parameter leaves the original successful no-op ABI. */
+        mutex_unlock(&owner->runtime_clock_lock);
+        return 0;
+    }
+    if (!owner->runtime_clock_available) {
         mutex_unlock(&owner->runtime_clock_lock);
         return 0x56;
     }
