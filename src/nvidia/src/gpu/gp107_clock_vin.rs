@@ -26,7 +26,7 @@ impl Fuses {
             10 => self.sram,
             _ => return Err(NvStatus::NOT_SUPPORTED),
         };
-        if self.gpc0 == u32::MAX || delta == u32::MAX {
+        if super::gr_golden::is_pri_error(self.gpc0) || super::gr_golden::is_pri_error(delta) {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
         let slope = (self.gpc0 & 0x3fff) * 1000 / 1024;
