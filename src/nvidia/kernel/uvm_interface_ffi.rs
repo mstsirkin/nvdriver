@@ -1164,7 +1164,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel(
             Ok(h) => {
                 *retained_out = h;
                 #[cfg(not(nv_rs_edu_guest))]
-                let ch_lookup = match crate::rmapi_node::lookup_channel(user_client, user_channel) {
+                let ch_lookup = match crate::rmapi_node::lookup_channel(user_client, user_channel, None) {
                     Ok(v) => Some(v),
                     Err(st)
                         if st == NvStatus(0x65) || st == nv_rs_core::rmapi::status::NO_MEMORY =>

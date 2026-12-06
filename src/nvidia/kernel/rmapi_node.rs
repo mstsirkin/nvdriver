@@ -1605,6 +1605,7 @@ pub(crate) unsafe fn set_vaspace_page_directory_full(
 pub(crate) unsafe fn lookup_channel(
     client: u32,
     handle: u32,
+    expected_gpu: Option<u32>,
 ) -> Result<(u32, u32, u32, u64, bool, u64, u64), nv_rs_abi::NvStatus> {
     unsafe {
         let ptr = RMAPI_NODE_PTR;
@@ -1615,6 +1616,9 @@ pub(crate) unsafe fn lookup_channel(
         let Some(info) = node.classes.channels.channel_info(client, handle) else {
             return Err(nv_rs_core::rmapi::status::INVALID_CHANNEL);
         };
+        if expected_gpu.is_some_and(|gpu| gpu != info.gpu) {
+            return Err(nv_rs_core::rmapi::status::INVALID_DEVICE);
+        }
         let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
         let engine = engines.by_gpu_mut(info.gpu);
         let graphics = if engine.as_ref().is_some_and(|engine| engine.has_gp107_graphics()) {
