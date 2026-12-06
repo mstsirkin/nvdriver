@@ -1180,11 +1180,11 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel(
         if retained_out.is_null() {
             return NvStatus::INVALID_ARGUMENT.0;
         }
-        // Native RM and UVM share the PRAMIN selector. Acquire their node
-        // lock before the interface lock so no other caller can move it mid-access.
+        // The node lock serializes PRAMIN access. Acquire it after the RM
+        // API lock, which modeset also takes before entering the node.
+        let _guard = LockGuard::acquire();
         #[cfg(not(nv_rs_edu_guest))]
         let _node_guard = NodeLockGuard::acquire();
-        let _guard = LockGuard::acquire();
         let iface = iface_mut();
         match iface.retain_channel(va_space, user_client, user_channel) {
             Ok(h) => {
@@ -1261,11 +1261,11 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_bind_channel_resources(
         if count > 0 && (resource_ids.is_null() || resource_vas.is_null()) {
             return NvStatus::INVALID_ARGUMENT.0;
         }
-        // Native RM and UVM share the PRAMIN selector. Acquire their node
-        // lock before the interface lock so no other caller can move it mid-access.
+        // The node lock serializes PRAMIN access. Acquire it after the RM
+        // API lock, which modeset also takes before entering the node.
+        let _guard = LockGuard::acquire();
         #[cfg(not(nv_rs_edu_guest))]
         let _node_guard = NodeLockGuard::acquire();
-        let _guard = LockGuard::acquire();
         let iface = iface_mut();
         let st = iface.bind_channel_resources(retained_channel, count);
         if st != NvStatus::OK {
@@ -1308,11 +1308,11 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_stop_channel(
     immediate: bool,
 ) -> u32 {
     unsafe {
-        // Native RM and UVM share the PRAMIN selector. Acquire their node
-        // lock before the interface lock so no other caller can move it mid-access.
+        // The node lock serializes PRAMIN access. Acquire it after the RM
+        // API lock, which modeset also takes before entering the node.
+        let _guard = LockGuard::acquire();
         #[cfg(not(nv_rs_edu_guest))]
         let _node_guard = NodeLockGuard::acquire();
-        let _guard = LockGuard::acquire();
         let iface = iface_mut();
         #[cfg(not(nv_rs_edu_guest))]
         if let Some((_va_space, user_client, user_channel)) =
