@@ -1031,14 +1031,11 @@ impl Session {
             saved_gating: self.gating,
             clock: LinuxClock,
         };
-        let hardware = &mut clock.data().hardware;
-        let mut restored = hardware.restore(&mut io, &mut self.transport);
-        // The runtime loop is no longer servicing rollback. Retry verification
-        // here while the PMU can still finish the accepted clock requests.
-        while restored.is_err() && hardware.can_retry_rollback(&self.transport) {
-            restored = hardware.retry_rollback(&mut io, &mut self.transport);
-        }
-        restored.map_err(errno)?;
+        clock
+            .data()
+            .hardware
+            .restore_with_retries(&mut io, &mut self.transport)
+            .map_err(errno)?;
         match BoardGroups::set_vfe_active(&mut io, &mut self.transport, false) {
             Err(_) if self.transport.has_unretired_reply() => {
                 // The saved operating point is verified. Use the Falcon reset
@@ -1048,6 +1045,11 @@ impl Session {
             }
             result => result.map_err(errno),
         }
+    }
+
+    pub(super) fn rollback_requires_retirement(&self, clock: &mut RuntimeClock) -> bool {
+        let hardware = &clock.data().hardware;
+        hardware.has_pending_rollback() && !hardware.can_retry_rollback(&self.transport)
     }
 
     #[inline(never)]
@@ -1291,7 +1293,7 @@ impl ClockHardware {
             Ok(())
         })();
         if let Err(error) = result {
-            self.restore(io, transport)?;
+            self.restore_with_retries(io, transport)?;
             return Err(error);
         }
         self.raised = true;
@@ -1305,6 +1307,19 @@ impl ClockHardware {
 
     fn can_retry_rollback(&self, transport: &pmu_fbq::Transport) -> bool {
         !transport.has_failed() && self.rollback_retries < LIVE_ROLLBACK_RETRIES
+    }
+
+    #[inline(never)]
+    fn restore_with_retries(
+        &mut self,
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+    ) -> Result<(), NvStatus> {
+        let mut restored = self.restore(io, transport);
+        while restored.is_err() && self.can_retry_rollback(transport) {
+            restored = self.retry_rollback(io, transport);
+        }
+        restored
     }
 
     #[inline(never)]
