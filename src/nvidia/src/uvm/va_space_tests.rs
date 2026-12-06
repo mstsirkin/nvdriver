@@ -242,6 +242,7 @@ impl Backend for Mock {
     }
     fn bind_channel(
         &mut self,
+        _gpu_va_space: u64,
         channel: u64,
         bindings: &[(u32, u64)],
     ) -> Result<NvStatus, Unavailable> {
