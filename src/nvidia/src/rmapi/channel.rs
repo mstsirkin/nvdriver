@@ -3064,14 +3064,20 @@ impl<A: RmAlloc> Table<A> {
             }
         }
         if group.compute_preemption_restore_pending && params[0] != 0 && params[1] == 0 {
-            if params[2] != 0 {
+            if params[2] == 0 {
+                self.reap_retired_channels(engine, group.gpu, group.runlist);
+                if self.has_retired_gp107_group(group.gpu, group.id) {
+                    return status::INVALID_STATE;
+                }
+                let restored = self.restore_gp107_enables(engine, client, handle);
+                if restored != status::OK {
+                    return restored;
+                }
+            }
+            // An earlier runlist submission may still need its own retry.
+            if !group.schedule_pending {
                 return status::OK;
             }
-            self.reap_retired_channels(engine, group.gpu, group.runlist);
-            if self.has_retired_gp107_group(group.gpu, group.id) {
-                return status::INVALID_STATE;
-            }
-            return self.restore_gp107_enables(engine, client, handle);
         }
         // The runlist: the group's, else the first one a member has, else the default.
         let mut runlist = group.runlist_assigned.then_some(group.runlist);
@@ -5598,11 +5604,13 @@ mod unit_tests {
             .channel_mut(client, second_channel)
             .unwrap()
             .uvm_stop_pending = false;
+        table.group_mut(client, group).unwrap().schedule_pending = true;
         assert_eq!(
             table.schedule(&mut engine, &DummyResolver, client, group, &[1, 0, 1]),
             status::OK
         );
         assert!(engine.preemption_ops.is_empty());
+        assert!(!table.group(client, group).unwrap().schedule_pending);
         assert!(
             table
                 .group(client, group)
