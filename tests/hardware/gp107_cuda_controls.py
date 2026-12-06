@@ -168,26 +168,30 @@ def capture(args):
         wrapper = Path(temp) / "workload"
         wrapper.write_text("#!/bin/sh\nexec " + shlex.join(command) + "\n")
         wrapper.chmod(0o700)
-        with subprocess.Popen(
-            ["bpftrace", "-c", f"/bin/sh {wrapper}", str(program)],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            start_new_session=True,
-        ) as run:
+        with args.log.open("w") as trace:
+            run = subprocess.Popen(
+                ["bpftrace", "-c", f"/bin/sh {wrapper}", str(program)],
+                stdout=trace,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
             try:
-                output, _ = run.communicate(timeout=45)
+                run.wait(timeout=45)
             except (subprocess.TimeoutExpired, KeyboardInterrupt) as error:
                 try:
                     os.killpg(run.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
-                output, _ = run.communicate()
-                args.log.write_text(output)
+                try:
+                    run.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    pass
+                # A blocked workload can retain stdout after the tracer exits.
+                # A file keeps the partial trace without waiting for pipe EOF.
                 if isinstance(error, KeyboardInterrupt):
                     raise
                 raise ValueError(f"CUDA trace timed out, see {args.log}") from error
-    args.log.write_text(output)
+    output = args.log.read_text()
     if run.returncode or args.success not in output.splitlines():
         raise ValueError(f"CUDA trace failed, see {args.log}")
     args.output.write_text(json.dumps(parse_capture(output), indent=2) + "\n")
