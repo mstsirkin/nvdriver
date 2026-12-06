@@ -140,7 +140,13 @@ pub fn unload<S: Io>(
         match inputs.kernel_state {
             STATE_INIT_DONE if transport.is_ready() => {
                 io.memory_system_quiesce()?;
-                outcome.detached = detach(io, transport)?;
+                if !transport.has_failed() {
+                    match detach(io, transport) {
+                        Ok(detached) => outcome.detached = detached,
+                        Err(_) if transport.has_failed() => {}
+                        Err(error) => return Err(error),
+                    }
+                }
                 if outcome.detached {
                     io.write32(IRQMCLR, MESSAGE_INTERRUPT)?;
                 }

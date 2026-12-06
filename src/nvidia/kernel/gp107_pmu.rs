@@ -1412,7 +1412,7 @@ impl PmuIo<'_, '_> {
     }
 
     fn stop(&mut self, transport: &mut pmu_fbq::Transport, reset: bool) -> Result<(), NvStatus> {
-        if transport.is_ready() && !reset {
+        if transport.is_ready() && !transport.has_failed() && !reset {
             self.detach(transport)?;
         } else {
             self.stop_partial_start()?;
