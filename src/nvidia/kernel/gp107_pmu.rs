@@ -1016,11 +1016,14 @@ impl Session {
             saved_gating: self.gating,
             clock: LinuxClock,
         };
-        clock
-            .data()
-            .hardware
-            .restore(&mut io, &mut self.transport)
-            .map_err(errno)?;
+        let hardware = &mut clock.data().hardware;
+        let mut restored = hardware.restore(&mut io, &mut self.transport);
+        // The runtime loop is no longer servicing rollback. Retry verification
+        // here while the PMU can still finish the accepted clock requests.
+        while restored.is_err() && hardware.can_retry_rollback(&self.transport) {
+            restored = hardware.retry_rollback(&mut io, &mut self.transport);
+        }
+        restored.map_err(errno)?;
         BoardGroups::set_vfe_active(&mut io, &mut self.transport, false).map_err(errno)
     }
 
@@ -1277,13 +1280,17 @@ impl ClockHardware {
         !self.raised && (self.clock_changed || self.voltage_changed)
     }
 
+    fn can_retry_rollback(&self, transport: &pmu_fbq::Transport) -> bool {
+        !transport.has_failed() && self.rollback_retries < LIVE_ROLLBACK_RETRIES
+    }
+
     #[inline(never)]
     fn retry_rollback(
         &mut self,
         io: &mut PmuIo<'_, '_>,
         transport: &mut pmu_fbq::Transport,
     ) -> Result<(), NvStatus> {
-        if transport.has_failed() || self.rollback_retries == LIVE_ROLLBACK_RETRIES {
+        if !self.can_retry_rollback(transport) {
             return Err(INVALID_STATE);
         }
         self.rollback_retries += 1;
