@@ -998,7 +998,7 @@ fn start_graphics_falcons(guard: &mut LockedGpuRegisters) -> Result<usize, i32> 
     let mut clock = crate::clock::LinuxClock;
     let start = clock.monotonic_ns();
     while clock.monotonic_ns().wrapping_sub(start) < 2_000_000_000 {
-        let value = guard.read(mailbox)?;
+        let value = read_pri_status(guard, mailbox)?;
         if value & 1 != 0 {
             note(0x4c47_0046, value);
             return verify_context_sizes(guard);
@@ -1032,7 +1032,7 @@ fn verify_context_sizes(guard: &mut LockedGpuRegisters) -> Result<usize, i32> {
         let mut clock = crate::clock::LinuxClock;
         let start = clock.monotonic_ns();
         let size = loop {
-            let reply = guard.read(FECS_MAILBOX0)?;
+            let reply = read_pri_status(guard, FECS_MAILBOX0)?;
             if reply != 0 {
                 break reply;
             }
