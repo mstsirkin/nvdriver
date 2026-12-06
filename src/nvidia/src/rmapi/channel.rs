@@ -1199,6 +1199,8 @@ pub struct Channel {
     pub physical: u32,
     /// `bIsContextBound` (KernelChannel+0x28e): set by UVM's `bind_channel_resources`.
     pub context_bound: bool,
+    /// An unconfirmed native UVM stop must prevent further scheduling.
+    uvm_stop_pending: bool,
     /// Physical channel +0x3d8: disables that an enable has not undone yet.
     pub disables: u32,
     /// Physical channel +0x378: bound, enabled, member of the submitted runlist.
@@ -2293,6 +2295,7 @@ impl<A: RmAlloc> Table<A> {
             entries,
             physical,
             context_bound: false,
+            uvm_stop_pending: false,
             disables: 0,
             bound: false,
             enabled: false,
@@ -3242,6 +3245,9 @@ impl<A: RmAlloc> Table<A> {
         // kchannelIsSchedulable for every member, before anything else is done: a
         // graphics channel in an externally owned space must be context-bound.
         for channel in self.members(client, handle) {
+            if channel.uvm_stop_pending {
+                return status::INVALID_STATE;
+            }
             let Some(graphics) = Self::is_graphics(engine, channel) else {
                 return status::INVALID_STATE;
             };
@@ -3508,6 +3514,12 @@ impl<A: RmAlloc> Table<A> {
             }
         };
 
+        if self
+            .members(client, group.handle)
+            .any(|channel| channel.uvm_stop_pending)
+        {
+            return status::INVALID_STATE;
+        }
         let has_main = match engine.gp107_has_gr_main(gpu, group.id) {
             Ok(has_main) => has_main,
             Err(status) => return status,
@@ -4851,8 +4863,15 @@ impl<A: RmAlloc> Table<A> {
     }
 
     /// Keep an evicted GP107 channel out of preemption and sibling restore.
+    pub fn mark_gp107_context_stop_pending(&mut self, client: u32, handle: u32) {
+        if let Some(channel) = self.channel_mut(client, handle) {
+            channel.uvm_stop_pending = true;
+        }
+    }
+
     pub fn mark_gp107_context_stopped(&mut self, client: u32, handle: u32) {
         if let Some(channel) = self.channel_mut(client, handle) {
+            channel.uvm_stop_pending = false;
             channel.enabled = false;
             channel.enable_staged = false;
         }
@@ -5214,6 +5233,7 @@ mod unit_tests {
                 on_runlist: false,
                 enable_staged: false,
                 context_bound: false,
+                uvm_stop_pending: false,
                 rm_group: 0,
                 retire_pending: false,
                 retire_group: None,
@@ -5545,6 +5565,7 @@ mod unit_tests {
             on_runlist: false,
             enable_staged: false,
             context_bound: false,
+            uvm_stop_pending: false,
             rm_group: 0,
             retire_pending: false,
             retire_group: None,
@@ -5995,6 +6016,7 @@ mod unit_tests {
             on_runlist: false,
             enable_staged: false,
             context_bound: false,
+            uvm_stop_pending: false,
             rm_group: 0,
             retire_pending: false,
             retire_group: None,
@@ -6226,6 +6248,7 @@ mod unit_tests {
                 on_runlist: true,
                 enable_staged: true,
                 context_bound: false,
+                uvm_stop_pending: false,
                 rm_group: 0,
                 retire_pending: false,
                 retire_group: None,
@@ -6472,6 +6495,7 @@ mod unit_tests {
             on_runlist: true,
             enable_staged: true,
             context_bound: false,
+            uvm_stop_pending: false,
             rm_group: 0,
             retire_pending: false,
             retire_group: None,
@@ -6548,6 +6572,7 @@ mod unit_tests {
             on_runlist: true,
             enable_staged: true,
             context_bound: false,
+            uvm_stop_pending: false,
             rm_group: 0,
             retire_pending: false,
             retire_group: None,
@@ -6882,6 +6907,7 @@ mod unit_tests {
             on_runlist: true,
             enable_staged: true,
             context_bound: false,
+            uvm_stop_pending: false,
             rm_group: 0,
             retire_pending: false,
             retire_group: None,
@@ -6923,6 +6949,7 @@ mod unit_tests {
             on_runlist: true,
             enable_staged: true,
             context_bound: false,
+            uvm_stop_pending: false,
             rm_group: 0,
             retire_pending: false,
             retire_group: None,

@@ -1780,26 +1780,25 @@ pub(crate) unsafe fn stop_channel_context(
         }
         let node = &mut *ptr;
         if let Some(info) = node.classes.channels.channel_info(client, handle) {
-            let _ = node
-                .classes
-                .channels
-                .set_context_bound(client, handle, false);
             let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
             if let Some(engine) = engines.by_gpu_mut(info.gpu) {
                 let gp107 = engine.has_gp107_graphics();
-                if gp107 {
-                    node.classes.channels.mark_gp107_context_stopped(client, handle);
-                }
                 let evict_main = !gp107
                     || info.has_graphics_object
                     || engine.engine_runlist(info.gpu, ENGINE_GR0) == Some(info.runlist);
                 let stop = stop_retained_channel(engine, info, evict_main);
-                if gp107 && stop != nv_rs_core::rmapi::status::OK {
-                    return ChannelStop::Unconfirmed;
+                if gp107 {
+                    if stop != nv_rs_core::rmapi::status::OK {
+                        node.classes.channels.mark_gp107_context_stop_pending(client, handle);
+                        return ChannelStop::Unconfirmed;
+                    }
+                    node.classes.channels.mark_gp107_context_stopped(client, handle);
                 }
             } else if engines.has_unretired_gp107(info.gpu) {
+                node.classes.channels.mark_gp107_context_stop_pending(client, handle);
                 return ChannelStop::Unconfirmed;
             }
+            let _ = node.classes.channels.set_context_bound(client, handle, false);
         }
         ChannelStop::Stopped
     }
