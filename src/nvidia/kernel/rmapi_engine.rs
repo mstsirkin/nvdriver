@@ -685,10 +685,9 @@ impl LiveEngine {
         }
     }
 
-    fn record_channel(&mut self, channel: u32) {
-        if !self.tracked_channels.as_slice().contains(&channel) {
-            let _ = self.tracked_channels.push(channel);
-        }
+    fn record_channel(&mut self, channel: u32) -> bool {
+        self.tracked_channels.as_slice().contains(&channel)
+            || self.tracked_channels.push(channel).is_some()
     }
 
     fn record_tsg(&mut self, tsg_id: u32, runlist: u8) {
@@ -4667,13 +4666,19 @@ impl Engine for LiveEngine {
     }
 
     fn bind(&mut self, _gpu: u32, channel: u32, word: u32) -> NvStatus {
-        self.record_channel(channel);
+        if !self.record_channel(channel) && self.has_gp107_graphics() {
+            // GP107 teardown requires an entry for every programmed channel.
+            return status::NO_MEMORY;
+        }
         self.wr32(CCSR_BASE + 8 * u64::from(channel), word);
         status::OK
     }
 
     fn enable(&mut self, _gpu: u32, channel: u32) -> NvStatus {
-        self.record_channel(channel);
+        if !self.record_channel(channel) && self.has_gp107_graphics() {
+            // GP107 teardown requires an entry for every programmed channel.
+            return status::NO_MEMORY;
+        }
         let reg = CCSR_BASE + 4 + 8 * u64::from(channel);
         if self.has_gp107_graphics() {
             let Some(current) = self.read_pascal_register(reg as u32) else {
