@@ -1196,16 +1196,15 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel(
                     iface.vas_hw_info(va_space).map(|(gpu, _, _, _)| gpu),
                 ) {
                     Ok(v) => Some(v),
-                    Err(st)
-                        if st == NvStatus(0x65)
-                            || st == nv_rs_core::rmapi::status::NO_MEMORY
-                            || st == nv_rs_core::rmapi::status::INVALID_DEVICE =>
-                    {
+                    // Only the missing native channel case uses the bridge's
+                    // synthetic context. A failed native context lookup must
+                    // release the reference and return the actual error.
+                    Err(st) if st == nv_rs_core::rmapi::status::INVALID_CHANNEL => None,
+                    Err(st) => {
                         let _ = iface.release_channel(h);
                         *retained_out = 0;
                         return st.0;
                     }
-                    Err(_) => None,
                 };
                 #[cfg(nv_rs_edu_guest)]
                 let ch_lookup: Option<(u32, u32, u32, u64, bool, u64, u64)> = None;
