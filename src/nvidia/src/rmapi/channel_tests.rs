@@ -4305,6 +4305,59 @@ fn gp107_allocates_both_pascal_copy_classes() {
 }
 
 #[test]
+fn gp107_caller_video_userd_remains_reserved_until_the_last_channel_is_freed() {
+    let mut world = World::bare();
+    let mut facts = GpuFacts::new(0x1370_00a1, 0x1cba_10de, 0x0000_10de, 0xa1);
+    facts.video = v100().facts.unwrap().video;
+    world.node.gpus.set_facts(GPU, facts).unwrap();
+    world.engine.gp107_ramfc = true;
+    let client = world.client;
+    world.populate(client);
+    let backing = world
+        .node
+        .classes
+        .memory
+        .find(client, USERD)
+        .unwrap()
+        .backing;
+    let mut params = ChannelParams::workload(0, NOTIFIER, 0);
+    params.space = SPACE;
+    for (channel, offset) in [(CH0, 0), (CH1, 0x200)] {
+        params.userd_offset = offset;
+        assert_eq!(
+            world
+                .alloc(
+                    DEVICE,
+                    channel,
+                    channel::CLASS_CHANNEL_PASCAL,
+                    &params.bytes()
+                )
+                .0,
+            0
+        );
+    }
+
+    let reserved = world
+        .node
+        .classes
+        .memory
+        .video_allocated_bytes(GPU)
+        .unwrap();
+    assert_eq!(world.free(USERD), 0);
+    assert!(world.node.classes.memory.find(client, USERD).is_none());
+    assert!(world.node.classes.memory.has_backing_ref(GPU, backing));
+    assert_eq!(
+        world.node.classes.memory.video_allocated_bytes(GPU),
+        Ok(reserved)
+    );
+
+    assert_eq!(world.free(CH0), 0);
+    assert!(world.node.classes.memory.has_backing_ref(GPU, backing));
+    assert_eq!(world.free(CH1), 0);
+    assert!(!world.node.classes.memory.has_backing_ref(GPU, backing));
+}
+
+#[test]
 fn gp107_device_parent_channels_preempt_their_implicit_tsg_before_free() {
     for (class, runlist, timeout) in [
         (channel::CLASS_COMPUTE_PASCAL_B, 0, false),

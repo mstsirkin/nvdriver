@@ -7293,14 +7293,34 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             _ => {}
         }
-        // A video memory object that still holds the USERD of a live channel: the frames
-        // Freeing a USERD memory object immediately returns its frames to the allocator
-        // (verified against the executed original in chan-channel-free line 38818).
         let held_by_channel = self
             .classes
             .channels
             .userd_released(object.client, object.handle);
-        if let Some(memory) = self.classes.memory.remove(object.client, object.handle) {
+        let retain_video_userd = self
+            .classes
+            .memory
+            .find(object.client, object.handle)
+            .is_some_and(|memory| {
+                let Backing::Video {
+                    offset,
+                    scatter_id: 0,
+                    ..
+                } = memory.backing
+                else {
+                    return false;
+                };
+                self.classes.channels.has_video_userd(memory.gpu, offset)
+                    && self.gpus.facts_mut(memory.gpu).is_some_and(|facts| {
+                        let arch = facts.arch();
+                        arch[0] == 0x130 && arch[1] == 7
+                    })
+            });
+        if let Some(memory) = self.classes.memory.remove_with_video_userd(
+            object.client,
+            object.handle,
+            retain_video_userd,
+        ) {
             // The object's CPU mappings end with it, in the order they were made.
             let os = &mut *self.os;
             self.classes
