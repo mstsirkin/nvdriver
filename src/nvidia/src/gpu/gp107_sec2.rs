@@ -112,7 +112,10 @@ impl Queues {
                 (1, 0) => (second, first),
                 _ => return Err(Error::Malformed),
             };
-            if (command.start < message.end && message.start < command.end)
+            // A 16-byte request needs a spare word on either side of
+            // the wrap marker. Two 16-byte slots alone can deadlock on wrap.
+            if command.end - command.start < 36
+                || (command.start < message.end && message.start < command.end)
                 || !message.contains(tail)
                 || !message.contains(head)
             {
@@ -305,6 +308,17 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    #[test]
+    fn gp107_sec2_rejects_a_command_ring_without_wrap_space() {
+        let mut controller = Sec2::new();
+        controller.memory[0x8c] = 32;
+        assert_eq!(
+            bootstrap_graphics(&mut controller, 10, || {}),
+            Err(Error::Malformed)
+        );
+        assert_eq!(controller.started, 0);
     }
 
     #[test]
