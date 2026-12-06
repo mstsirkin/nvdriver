@@ -4208,6 +4208,74 @@ u32 nv_rs_rmapi_os_pages_dma(u32 gpu_id, u64 token, u64 start_page, u64 count, u
     return nv_rs_rmapi_os_page_dma_batch(gpu_id, token, start_page, count, dma_out);
 }
 #ifdef NV_RS_PCI_TEST_EDU
+static void nv_rs_rmapi_test_external_release(void *cookie)
+{
+    bool *released = cookie;
+
+    *released = true;
+}
+
+static int nv_rs_rmapi_test_external_dma_retirement(struct device *dev, u32 gpu_id,
+                                                   bool dma_quiesced)
+{
+    struct nv_rs_rmapi_dma_retirement retirement;
+    struct nv_rs_rmapi_alloc *alloc;
+    struct nv_rs_ext_release_work *work;
+    bool released = false;
+    bool inserted;
+    u64 token;
+    int status = 0;
+
+    alloc = kvzalloc(sizeof(*alloc), GFP_KERNEL);
+    work = kzalloc(sizeof(*work), GFP_KERNEL);
+    if (!alloc || !work) {
+        kvfree(alloc);
+        kfree(work);
+        return -ENOMEM;
+    }
+
+    INIT_WORK(&work->work, nv_rs_ext_release_work_fn);
+    work->release_fn = nv_rs_rmapi_test_external_release;
+    work->release_priv = &released;
+    alloc->external_rel_work = work;
+    alloc->external_dma = true;
+    alloc->user_pinned = true;
+    alloc->external_gpu_id = gpu_id;
+    alloc->count = 1;
+    INIT_LIST_HEAD(&alloc->external_dma_link);
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    inserted = nv_rs_alloc_reg_insert(alloc, 1, true, &token);
+    if (inserted)
+        list_add(&alloc->external_dma_link, &nv_rs_rmapi_external_dma);
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    if (!inserted) {
+        kfree(work);
+        kvfree(alloc);
+        return -ENOMEM;
+    }
+    alloc->token = token;
+
+    nv_rs_rmapi_dma_begin_retirement(&retirement, dev, gpu_id);
+    nv_rs_rmapi_os_unlock_user_pages(token);
+    if (nv_rs_ext_release_wq)
+        flush_workqueue(nv_rs_ext_release_wq);
+    if (released)
+        status = -EIO;
+    nv_rs_rmapi_dma_finish_retirement(&retirement, dma_quiesced);
+    if (nv_rs_ext_release_wq)
+        flush_workqueue(nv_rs_ext_release_wq);
+    if (released != dma_quiesced)
+        status = -EIO;
+    /* No GPU accessed the synthetic allocation. Reclaim a test quarantine. */
+    if (!released) {
+        alloc->dma_quarantined = false;
+        nv_rs_rmapi_alloc_destroy(alloc);
+        if (nv_rs_ext_release_wq)
+            flush_workqueue(nv_rs_ext_release_wq);
+    }
+    return status;
+}
+
 /* Simulate an unverified DMA fence on an idle test-only allocation. The EDU
  * device is never given the DMA address, so the fixture can reclaim it. */
 int nv_rs_rmapi_test_retained_dma(struct device *dev, u32 gpu_id)
@@ -4253,6 +4321,10 @@ int nv_rs_rmapi_test_retained_dma(struct device *dev, u32 gpu_id)
         nv_rs_rmapi_alloc_destroy(alloc);
     }
     put_page(page);
+    if (!error)
+        error = nv_rs_rmapi_test_external_dma_retirement(dev, gpu_id, false);
+    if (!error)
+        error = nv_rs_rmapi_test_external_dma_retirement(dev, gpu_id, true);
     return error;
 }
 #endif
