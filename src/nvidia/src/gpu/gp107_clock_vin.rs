@@ -63,7 +63,7 @@ fn write_u32(row: &mut [u8], offset: usize, value: u32) {
 /// supported version uses calibrated logic-rail VIN sensors and a
 /// single FLL descriptor table. Unsupported revisions fail before use.
 pub fn serialize_group(rom: &[u8], fuses: &Fuses, out: &mut [u8]) -> Result<(), NvStatus> {
-    if out.len() != GROUP_BYTES || fuses.revision == u32::MAX {
+    if out.len() != GROUP_BYTES || super::gr_golden::is_pri_error(fuses.revision) {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
     let bit = rom_bit::locate(rom, 0).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
