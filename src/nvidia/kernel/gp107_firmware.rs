@@ -1162,18 +1162,18 @@ impl ScratchChannel {
         }
         let data = instance + GRAPHICS_INSTANCE_BYTES as u64;
         let runlist_address = data + SCRATCH_MAPPED_BYTES as u64;
-        let previous_runlist_base = guard.read(0x2270)?;
-        let previous_runlist_block = guard.read(0x2630)?;
-        let previous_bar1 = guard.read(BAR1_BLOCK)?;
-        let previous_userd_bar = guard.read(FIFO_USERD_BAR)?;
+        let previous_runlist_base = read_pri_status(guard, 0x2270)?;
+        let previous_runlist_block = read_pri_status(guard, 0x2630)?;
+        let previous_bar1 = read_pri_status(guard, BAR1_BLOCK)?;
+        let previous_userd_bar = read_pri_status(guard, FIFO_USERD_BAR)?;
         if previous_bar1 & (1 << 31) != 0 || previous_userd_bar & (1 << 28) != 0 {
             return Err(-16);
         }
         let previous_mmu = [
-            guard.read(FB_MMU_CTRL)?,
-            guard.read(FB_MMU_BUFFER_SIZE)?,
-            guard.read(FB_MMU_WRITE)?,
-            guard.read(FB_MMU_READ)?,
+            read_pri_status(guard, FB_MMU_CTRL)?,
+            read_pri_status(guard, FB_MMU_BUFFER_SIZE)?,
+            read_pri_status(guard, FB_MMU_WRITE)?,
+            read_pri_status(guard, FB_MMU_READ)?,
         ];
         unsafe {
             nv_rs_bringup_note(guard.pci_token(), 0x4c47_0064, previous_runlist_block);
