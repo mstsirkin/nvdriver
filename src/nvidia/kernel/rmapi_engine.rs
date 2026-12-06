@@ -6308,7 +6308,10 @@ impl Engine for LiveEnginePool {
     }
 
     fn uses_gp107_ramfc(&self, gpu: u32) -> bool {
-        self.by_gpu(gpu).is_some_and(|engine| engine.uses_gp107_ramfc(gpu))
+        self.by_gpu(gpu).map_or_else(
+            || self.has_unretired_gp107(gpu),
+            |engine| engine.uses_gp107_ramfc(gpu),
+        )
     }
 
     fn gp107_has_gr_main(&self, gpu: u32, group: u32) -> Result<bool, NvStatus> {
