@@ -3631,7 +3631,7 @@ impl<A: RmAlloc> Table<A> {
         }
         let result = engine.preempt_group(group.gpu, group.id, true, manual.then_some(timeout));
         for member in self.members(client, handle).take(count) {
-            if member.enabled {
+            if member.enabled && !member.uvm_stop_pending {
                 let _ = engine.enable(group.gpu, member.id);
             }
         }
@@ -4453,7 +4453,7 @@ impl<A: RmAlloc> Table<A> {
         if several && !flag_3b0 && preempt_confirmed {
             self.for_each_member_in_order(client, group_handle, count, |member| {
                 engine.channel_status(gpu, member.id);
-                if member.enabled && member.id != id {
+                if member.enabled && !member.uvm_stop_pending && member.id != id {
                     let _ = engine.enable(gpu, member.id);
                 }
             });
