@@ -3600,6 +3600,17 @@ impl<A: RmAlloc> Table<A> {
                 if result != status::OK {
                     return result;
                 }
+                // An unverified enable may have reached CCSR before the
+                // readback failed. Disable it before modifying the context.
+                for channel in self
+                    .members(client, group.handle)
+                    .filter(|ch| ch.restore_enable_pending)
+                {
+                    result = engine.disable(gpu, channel.id);
+                    if result != status::OK {
+                        return result;
+                    }
+                }
                 for channel in self.members(client, group.handle).filter(|ch| ch.enabled) {
                     result = engine.disable(gpu, channel.id);
                     if result != status::OK {
@@ -5797,7 +5808,12 @@ mod unit_tests {
         );
         assert_eq!(
             engine.preemption_ops,
-            [Preempt(1), Write(1, ComputePreemptMode::Wfi)]
+            [
+                Disable(2),
+                Disable(3),
+                Preempt(1),
+                Write(1, ComputePreemptMode::Wfi)
+            ]
         );
         engine.preemption_ops.clear();
         assert_eq!(
