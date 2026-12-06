@@ -242,7 +242,7 @@ impl Backend for Mock {
     }
     fn bind_channel(
         &mut self,
-        _gpu_va_space: u64,
+        gpu_va_space: u64,
         channel: u64,
         bindings: &[(u32, u64)],
     ) -> Result<NvStatus, Unavailable> {
@@ -252,7 +252,10 @@ impl Backend for Mock {
             .collect();
         Ok(self.step(
             "bind_channel",
-            format!("bind_channel {channel:x} {}", pairs.join(",")),
+            format!(
+                "bind_channel {gpu_va_space:x} {channel:x} {}",
+                pairs.join(",")
+            ),
         ))
     }
     fn stop_channel(&mut self, channel: u64, immediate: bool) -> Result<ChannelStop, Unavailable> {
@@ -1856,7 +1859,7 @@ fn channels_follow_uvm_register_channel() {
     );
     assert_eq!(
         mock.taken(),
-        ["retain_channel 101 84", "bind_channel 9084 "]
+        ["retain_channel 101 84", "bind_channel 101 9084 "]
     );
     // find_user_channel: the same (client, channel) pair again is NV_ERR_INVALID_CHANNEL.
     assert_eq!(
@@ -1949,7 +1952,7 @@ fn channels_follow_uvm_register_channel() {
             "map_channel_resource 101 2 205620000",
             "map_channel_resource 101 4 205630000",
             "map_channel_resource 101 0 205601000",
-            "bind_channel 9060 2@205620000,4@205630000,0@205601000",
+            "bind_channel 101 9060 2@205620000,4@205630000,0@205601000",
         ]
     );
     let extents: Vec<(u64, u64)> = file
@@ -1984,7 +1987,7 @@ fn channels_follow_uvm_register_channel() {
         mock.taken(),
         [
             "retain_channel 101 66",
-            "bind_channel 9066 2@205620000,4@205630000,0@205601000"
+            "bind_channel 101 9066 2@205620000,4@205630000,0@205601000"
         ]
     );
     // Another group, or a channel outside a group, gets ranges of its own.
@@ -2001,7 +2004,7 @@ fn channels_follow_uvm_register_channel() {
     );
     assert_eq!(
         mock.taken()[4],
-        "bind_channel 9072 2@205650000,4@205660000,0@205604000"
+        "bind_channel 101 9072 2@205650000,4@205660000,0@205604000"
     );
     assert_eq!(
         register_channel(
@@ -2016,7 +2019,7 @@ fn channels_follow_uvm_register_channel() {
     );
     assert_eq!(
         mock.taken()[4],
-        "bind_channel 9070 2@205680000,4@205690000,0@205607000"
+        "bind_channel 101 9070 2@205680000,4@205690000,0@205607000"
     );
     // Channel ranges cannot be freed or mapped over by the caller.
     assert_eq!(
