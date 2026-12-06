@@ -341,6 +341,7 @@ struct Pending {
 
 pub struct Transport {
     command_heads: [u32; 2],
+    minimum_command_memory: u32,
     memory: Option<CommandMemory>,
     ready: bool,
     failed: bool,
@@ -376,12 +377,16 @@ impl Default for Transport {
 impl Transport {
     /// NVIDIA's GP107 framebuffer queues use the Pascal command doorbells.
     pub fn for_gp107() -> Self {
-        Self::with_command_heads([GP107_HPQ_HEAD, GP107_LPQ_HEAD])
+        let mut transport = Self::with_command_heads([GP107_HPQ_HEAD, GP107_LPQ_HEAD]);
+        // Region registration and both bootstrap commands use an ACR-sized RPC.
+        transport.minimum_command_memory = ((ACR_REQUEST_BYTES + 0x17) & !3) as u32;
+        transport
     }
 
     fn with_command_heads(command_heads: [u32; 2]) -> Self {
         Self {
             command_heads,
+            minimum_command_memory: 0,
             memory: None,
             ready: false,
             failed: false,
@@ -461,6 +466,15 @@ impl Transport {
             u32::from(message.memory_bytes),
         )
         .ok();
+        if self
+            .memory
+            .as_ref()
+            .map_or(0, CommandMemory::largest_free_bytes)
+            < self.minimum_command_memory
+        {
+            self.failed = true;
+            return Err(NO_MEMORY);
+        }
         self.falcon_value = message.falcon_value;
         self.ready = true;
         io.init_done()?;

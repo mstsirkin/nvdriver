@@ -220,6 +220,28 @@ mod tests {
     }
 
     #[test]
+    fn rejects_gp107_init_that_cannot_allocate_a_bootstrap_command() {
+        for bytes in [0, 32] {
+            let mut model = Model::new(0, 1);
+            let mut init = vec![0; 0x40];
+            init[0] = 0x0f;
+            init[1] = 0x3c;
+            init[0x21] = 1;
+            init[0x22] = bytes;
+            model
+                .deliveries
+                .push((1, 1, vec![(pmu_fbq::MSGQ_OFFSET as usize, init)]));
+            let mut transport = pmu_fbq::Transport::for_gp107();
+            assert_eq!(
+                wait_init(&mut model, &mut transport, &mut || {}),
+                Err(pmu_fbq::NO_MEMORY)
+            );
+            assert!(!transport.is_ready());
+            assert!(transport.has_failed());
+        }
+    }
+
+    #[test]
     fn a_pending_bit_without_init_is_a_failure() {
         let mut model = Model::new(0, 1);
         model.deliveries.push((1, 1, vec![]));
