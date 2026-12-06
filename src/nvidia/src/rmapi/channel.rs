@@ -964,6 +964,7 @@ pub struct Channel {
     pub context_bound: bool,
     /// An unconfirmed native UVM stop must prevent further scheduling.
     uvm_stop_pending: bool,
+    restore_enable_pending: bool,
     /// Physical channel +0x3d8: disables that an enable has not undone yet.
     pub disables: u32,
     /// Physical channel +0x378: bound, enabled, member of the submitted runlist.
@@ -2059,6 +2060,7 @@ impl<A: RmAlloc> Table<A> {
             physical,
             context_bound: false,
             uvm_stop_pending: false,
+            restore_enable_pending: false,
             disables: 0,
             bound: false,
             enabled: false,
@@ -2986,6 +2988,38 @@ impl<A: RmAlloc> Table<A> {
         self.submit_runlist_with_capacity_internal(engine, gpu, runlist, max_entries)
     }
 
+    fn restore_gp107_enables(
+        &mut self,
+        engine: &mut dyn Engine,
+        client: u32,
+        group: u32,
+    ) -> NvStatus {
+        let mut result = status::OK;
+        for channel in self.channels.iter_mut().flatten().filter(|channel| {
+            !channel.retire_pending
+                && channel.client == client
+                && channel.group == group
+                && channel.restore_enable_pending
+        }) {
+            if channel.uvm_stop_pending {
+                result = status::INVALID_STATE;
+                continue;
+            }
+            let restored = engine.enable(channel.gpu, channel.id);
+            if restored == status::OK {
+                channel.enabled = true;
+                channel.enable_staged = true;
+                channel.restore_enable_pending = false;
+            } else if result == status::OK {
+                result = restored;
+            }
+        }
+        if let Some(group) = self.group_mut(client, group) {
+            group.compute_preemption_restore_pending = result != status::OK;
+        }
+        result
+    }
+
     /// 0xa06c0101 `NVA06C_CTRL_CMD_GPFIFO_SCHEDULE` (3 bytes: bEnable, bSkipSubmit,
     /// bSkipEnable).
     pub fn schedule(
@@ -3004,6 +3038,13 @@ impl<A: RmAlloc> Table<A> {
         };
         if group.compute_preemption_unverified {
             return status::INVALID_STATE;
+        }
+        if group.compute_preemption_restore_pending && params[0] != 0 && params[1] == 0 {
+            return if params[2] == 0 {
+                self.restore_gp107_enables(engine, client, handle)
+            } else {
+                status::OK
+            };
         }
         // kchannelIsSchedulable for every member, before anything else is done: a
         // graphics channel in an externally owned space must be context-bound.
@@ -3159,8 +3200,7 @@ impl<A: RmAlloc> Table<A> {
         let (st, _, submit_attempted) = self.submit_runlist_internal(engine, group.gpu, runlist);
         if st == status::OK {
             if let Some(group) = self.group_mut(client, handle) {
-                group.compute_preemption_restore_pending &= skip_enable;
-                group.schedule_pending = group.compute_preemption_restore_pending;
+                group.schedule_pending = false;
             }
         } else if !submit_attempted {
             self.rollback_schedule_state(
@@ -3334,12 +3374,14 @@ impl<A: RmAlloc> Table<A> {
                 if mode_unverified {
                     channel.enabled = false;
                     channel.enable_staged = false;
+                    channel.restore_enable_pending = true;
                     continue;
                 }
                 let restore = engine.enable(gpu, channel.id);
                 if restore != status::OK {
                     channel.enabled = false;
                     channel.enable_staged = false;
+                    channel.restore_enable_pending = true;
                     restore_failed = true;
                     if result == status::OK {
                         result = restore;
@@ -3358,7 +3400,6 @@ impl<A: RmAlloc> Table<A> {
             }
             group.compute_preemption_unverified = mode_unverified;
             group.compute_preemption_restore_pending |= restore_failed || mode_unverified;
-            group.schedule_pending |= group.compute_preemption_restore_pending;
         }
         result
     }
@@ -3773,6 +3814,7 @@ impl<A: RmAlloc> Table<A> {
                     ch.enabled = false;
                     ch.on_runlist = false;
                     ch.enable_staged = false;
+                    ch.restore_enable_pending = false;
                     ch.disables = ch.disables.saturating_add(1);
                     let _ = engine.disable(gpu, chid);
                 }
@@ -4635,6 +4677,7 @@ impl<A: RmAlloc> Table<A> {
     pub fn mark_gp107_context_stopped(&mut self, client: u32, handle: u32) {
         if let Some(channel) = self.channel_mut(client, handle) {
             channel.uvm_stop_pending = false;
+            channel.restore_enable_pending = false;
             channel.enabled = false;
             channel.enable_staged = false;
         }
@@ -4997,6 +5040,7 @@ mod unit_tests {
                 enable_staged: false,
                 context_bound: false,
                 uvm_stop_pending: false,
+                restore_enable_pending: false,
                 rm_group: 0,
                 retire_pending: false,
                 retire_group: None,
@@ -5329,6 +5373,7 @@ mod unit_tests {
             enable_staged: false,
             context_bound: false,
             uvm_stop_pending: false,
+            restore_enable_pending: false,
             rm_group: 0,
             retire_pending: false,
             retire_group: None,
@@ -5494,7 +5539,12 @@ mod unit_tests {
         );
         assert!(!table.channel(client, channel).unwrap().enabled);
         assert!(table.channel(client, second_channel).unwrap().enabled);
-        assert!(table.group(client, group).unwrap().schedule_pending);
+        assert!(
+            table
+                .group(client, group)
+                .unwrap()
+                .compute_preemption_restore_pending
+        );
 
         engine.fail_enable = None;
         engine.preemption_ops.clear();
@@ -5503,14 +5553,24 @@ mod unit_tests {
             status::OK
         );
         assert!(engine.preemption_ops.is_empty());
-        assert!(table.group(client, group).unwrap().schedule_pending);
+        assert!(
+            table
+                .group(client, group)
+                .unwrap()
+                .compute_preemption_restore_pending
+        );
         assert_eq!(
             table.schedule(&mut engine, &DummyResolver, client, group, &[1, 0, 0]),
             status::OK
         );
         assert_eq!(engine.preemption_ops, [Enable(2)]);
         assert!(table.channel(client, channel).unwrap().enabled);
-        assert!(!table.group(client, group).unwrap().schedule_pending);
+        assert!(
+            !table
+                .group(client, group)
+                .unwrap()
+                .compute_preemption_restore_pending
+        );
     }
 
     #[test]
@@ -5780,6 +5840,7 @@ mod unit_tests {
             enable_staged: false,
             context_bound: false,
             uvm_stop_pending: false,
+            restore_enable_pending: false,
             rm_group: 0,
             retire_pending: false,
             retire_group: None,
@@ -6012,6 +6073,7 @@ mod unit_tests {
                 enable_staged: true,
                 context_bound: false,
                 uvm_stop_pending: false,
+                restore_enable_pending: false,
                 rm_group: 0,
                 retire_pending: false,
                 retire_group: None,
@@ -6259,6 +6321,7 @@ mod unit_tests {
             enable_staged: true,
             context_bound: false,
             uvm_stop_pending: false,
+            restore_enable_pending: false,
             rm_group: 0,
             retire_pending: false,
             retire_group: None,
@@ -6336,6 +6399,7 @@ mod unit_tests {
             enable_staged: true,
             context_bound: false,
             uvm_stop_pending: false,
+            restore_enable_pending: false,
             rm_group: 0,
             retire_pending: false,
             retire_group: None,
@@ -6670,6 +6734,7 @@ mod unit_tests {
             enable_staged: true,
             context_bound: false,
             uvm_stop_pending: false,
+            restore_enable_pending: false,
             rm_group: 0,
             retire_pending: false,
             retire_group: None,
@@ -6712,6 +6777,7 @@ mod unit_tests {
             enable_staged: true,
             context_bound: false,
             uvm_stop_pending: false,
+            restore_enable_pending: false,
             rm_group: 0,
             retire_pending: false,
             retire_group: None,
