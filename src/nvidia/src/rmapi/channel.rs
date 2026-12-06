@@ -3978,6 +3978,11 @@ impl<A: RmAlloc> Table<A> {
         let mut found: Option<(u32, u32, u32, u32)> = None;
         for ch in self.channels.iter().flatten() {
             if ch.gpu == gpu && ch.instance.address == instance_address {
+                if ch.retire_pending {
+                    let (chid, group_id, runlist) = (ch.id, ch.retire_group?, ch.runlist);
+                    self.reap_retired_channels(engine, gpu, runlist);
+                    return Some((chid, group_id, runlist, 0));
+                }
                 found = Some((ch.client, ch.group, ch.id, ch.runlist));
                 break;
             }
