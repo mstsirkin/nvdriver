@@ -428,6 +428,12 @@ impl Transport {
         self.failed
     }
 
+    /// Firmware replied, but the host has not confirmed command retirement.
+    pub fn has_unretired_reply(&self) -> bool {
+        self.pending
+            .is_some_and(|reply| reply.reply_read && !reply.done)
+    }
+
     /// The transport's teardown at unload (_nv052443rm with the kernel-side
     /// object's _nv051831rm): nothing is ready or pending afterwards.
     pub fn shut_down(&mut self) {

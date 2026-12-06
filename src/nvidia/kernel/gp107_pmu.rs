@@ -1024,7 +1024,15 @@ impl Session {
             restored = hardware.retry_rollback(&mut io, &mut self.transport);
         }
         restored.map_err(errno)?;
-        BoardGroups::set_vfe_active(&mut io, &mut self.transport, false).map_err(errno)
+        match BoardGroups::set_vfe_active(&mut io, &mut self.transport, false) {
+            Err(_) if self.transport.has_unretired_reply() => {
+                // The saved operating point is verified. Use the Falcon reset
+                // path if the command queue cannot finish retiring a reply.
+                self.reset_on_stop = true;
+                Ok(())
+            }
+            result => result.map_err(errno),
+        }
     }
 
     #[inline(never)]
@@ -1420,7 +1428,12 @@ impl PmuIo<'_, '_> {
 
     fn stop(&mut self, transport: &mut pmu_fbq::Transport, reset: bool) -> Result<(), NvStatus> {
         if transport.is_ready() && !transport.has_failed() && !reset {
-            self.detach(transport)?;
+            if let Err(status) = self.detach(transport) {
+                if !transport.has_unretired_reply() {
+                    return Err(status);
+                }
+                self.stop_partial_start()?;
+            }
         } else {
             self.stop_partial_start()?;
         }
