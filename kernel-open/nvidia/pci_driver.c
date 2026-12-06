@@ -339,6 +339,16 @@ static int nv_rs_sriov_configure(struct pci_dev *pdev, int num_vfs)
  * nvidia/nv.c (nv_pmops_*, nvidia_suspend/resume, nvidia_transition_dynamic_power)
  * and nv-kernel.o_binary (rm_power_management @ 0x6ee4bd0,
  * rm_transition_dynamic_power @ 0x6ee4ee0). */
+static bool nv_rs_pm_stop_runtime(struct nv_rs_gpu_owner *owner)
+{
+    if (!nv_rs_gpu_owner_is_gp107(owner))
+        return nv_rs_gpu_owner_runtime_stop_for_remove(owner);
+
+    /* PM can reject the transition while the runtime still owns its DMA. */
+    return nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000) &&
+           nv_rs_gpu_owner_gp107_runtime_retired(owner);
+}
+
 static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
 {
     struct pci_dev *pdev = to_pci_dev(dev);
@@ -368,7 +378,7 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
     if (lost)
         dev_warn(dev, "GPU appears lost during PM suspend\n");
     if (!(lost ? nv_rs_gpu_owner_stop_lost_runtime(owner)
-               : nv_rs_gpu_owner_runtime_stop_for_remove(owner))) {
+               : nv_rs_pm_stop_runtime(owner))) {
         nv_rs_gpu_pm_suspend_rollback(gpu);
         if (!lost)
             nv_rs_modeset_notify_resume(gpu_id);
@@ -504,7 +514,7 @@ static int nv_rs_pmops_runtime_suspend(struct device *dev)
     if (decision < 0)
         return -EIO;
     if (decision == 1) {
-        if (!nv_rs_gpu_owner_runtime_stop_for_remove(owner)) {
+        if (!nv_rs_pm_stop_runtime(owner)) {
             nv_rs_gpu_pm_suspend_rollback(nv_rs_gpu_owner_state(owner));
             return -EIO;
         }
