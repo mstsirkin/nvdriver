@@ -764,6 +764,15 @@ void nv_rs_runtime_set_clock_available(struct nv_rs_pci *pci, bool available)
     mutex_unlock(&owner->runtime_clock_lock);
 }
 
+bool nv_rs_runtime_clock_mmio_allowed(struct nv_rs_pci *pci)
+{
+    struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
+
+    /* Frozen AER publishes its gate before waiting for the runtime worker. */
+    return owner && !smp_load_acquire(&owner->aer_recovering) &&
+           !READ_ONCE(owner->runtime_abandon) && !READ_ONCE(owner->runtime_stop_req);
+}
+
 bool nv_rs_runtime_clock_tick_due(struct nv_rs_pci *pci)
 {
     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
