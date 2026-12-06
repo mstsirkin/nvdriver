@@ -30,6 +30,13 @@ const ACR_CODE_BYTES: usize = 0x10000;
 
 unsafe extern "C" {
     fn nv_rs_bringup_note(pci: *mut c_void, stage: u32, value: u32);
+    fn nv_rs_pci_bdf(
+        pci: *mut c_void,
+        domain: *mut u16,
+        bus: *mut u8,
+        device: *mut u8,
+        function: *mut u8,
+    ) -> bool;
     fn nv_rs_pci_bus_master(pci: *mut c_void, enabled: bool) -> i32;
     fn nv_rs_pci_quiesce_dma(pci: *mut c_void) -> i32;
     fn nv_rs_pci_bar1_bytes(pci: *mut c_void, bytes: *mut u64) -> i32;
@@ -1843,12 +1850,12 @@ unsafe impl Sync for FirmwareReservations {}
 
 #[derive(Clone, Copy)]
 struct FirmwareSlot {
-    pci: *mut c_void,
+    bdf: Option<(u16, u8, u8, u8)>,
     retained: *mut u8,
 }
 
 const EMPTY_SLOT: FirmwareSlot = FirmwareSlot {
-    pci: core::ptr::null_mut(),
+    bdf: None,
     retained: core::ptr::null_mut(),
 };
 
@@ -1862,28 +1869,31 @@ fn with_reservations<T>(access: impl FnOnce(&mut [FirmwareSlot]) -> T) -> T {
     result
 }
 
+fn pci_bdf(pci: *mut c_void) -> Option<(u16, u8, u8, u8)> {
+    let (mut domain, mut bus, mut device, mut function) = (0, 0, 0, 0);
+    unsafe { nv_rs_pci_bdf(pci, &mut domain, &mut bus, &mut device, &mut function) }
+        .then_some((domain, bus, device, function))
+}
+
 pub(crate) fn is_quarantined(pci: *mut c_void) -> bool {
-    !pci.is_null()
-        && with_reservations(|slots| {
-            slots
-                .iter()
-                .any(|slot| slot.pci == pci && !slot.retained.is_null())
+    pci_bdf(pci).is_some_and(|bdf| {
+        with_reservations(|slots| {
+            slots.iter().any(|slot| slot.bdf == Some(bdf) && !slot.retained.is_null())
         })
+    })
 }
 
 struct FirmwareReservation(usize);
 
 impl FirmwareReservation {
     fn claim(pci: *mut c_void) -> Result<Self, i32> {
+        let bdf = pci_bdf(pci).ok_or(-19)?;
         with_reservations(|slots| {
-            if pci.is_null() || slots.iter().any(|slot| slot.pci == pci) {
+            if slots.iter().any(|slot| slot.bdf == Some(bdf)) {
                 return Err(-16);
             }
-            let index = slots
-                .iter()
-                .position(|slot| slot.pci.is_null())
-                .ok_or(-16)?;
-            slots[index].pci = pci;
+            let index = slots.iter().position(|slot| slot.bdf.is_none()).ok_or(-16)?;
+            slots[index].bdf = Some(bdf);
             Ok(Self(index))
         })
     }
