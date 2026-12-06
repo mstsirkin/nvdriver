@@ -5702,6 +5702,12 @@ impl LiveEnginePool {
             .find(|e| e.active && e.gpu_id == gpu_id)
     }
 
+    pub fn has_unretired_gp107(&self, gpu_id: u32) -> bool {
+        self.engines.iter().any(|engine| {
+            engine.gpu_id == gpu_id && !engine.active && engine.has_gp107_graphics()
+        })
+    }
+
     pub fn any_fault_buffer_enabled(&self) -> bool {
         self.engines
             .iter()
