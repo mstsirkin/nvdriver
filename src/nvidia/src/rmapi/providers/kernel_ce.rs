@@ -329,8 +329,8 @@ pub fn engines(stage: Stage, params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
-/// Engine list returned by NVIDIA on Quadro P2000 Mobile.
-pub(crate) fn quadro_p2000_mobile_engines(params: &mut [u8]) -> NvStatus {
+/// Engine list returned by NVIDIA on the Quadro P2000 Mobile and desktop GTX 1050 Ti.
+pub(crate) fn gp107_four_copy_engine_list(params: &mut [u8]) -> NvStatus {
     const ENGINES: [u32; 9] = [1, 9, 10, 11, 12, 0x13, 0x1b, 0x22, 0x26];
     if params.len() < ENGINES_BYTES {
         return status::INVALID_PARAM_STRUCT;
