@@ -1081,6 +1081,14 @@ static void request_runtime_stop(struct nv_rs_gpu_owner *owner)
     complete(&owner->runtime_stop);
 }
 
+void nv_rs_runtime_stop_from_worker(struct nv_rs_pci *pci)
+{
+    struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
+
+    if (owner && READ_ONCE(owner->runtime_task) == current)
+        request_runtime_stop(owner);
+}
+
 /* runtime_lock owns the task reference until kthread_stop() joins it. */
 static int stop_runtime_locked(struct nv_rs_gpu_owner *owner, unsigned long deadline,
                                bool wait_forever, bool interruptible)

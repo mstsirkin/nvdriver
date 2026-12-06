@@ -2274,6 +2274,7 @@ fn park_legacy_runtime(
         fn nv_rs_runtime_hshub_complete(pci: *mut core::ffi::c_void, rc: i32);
         fn nv_rs_rmapi_node_trylock() -> i32;
         fn nv_rs_rmapi_node_unlock();
+        fn nv_rs_runtime_stop_from_worker(pci: *mut core::ffi::c_void);
         fn nv_rs_runtime_set_clock_available(pci: *mut core::ffi::c_void, available: bool);
         fn nv_rs_runtime_clock_tick_due(pci: *mut core::ffi::c_void) -> bool;
         fn nv_rs_runtime_get_clock_request(pci: *mut core::ffi::c_void, args: *mut u32) -> bool;
@@ -2325,10 +2326,9 @@ fn park_legacy_runtime(
                 }
                 if clock.rollback_requires_retirement() {
                     // The runtime owns the saved operating point even when
-                    // the failed acquire has no userspace reference. Stop
-                    // accepting work and move that state into teardown.
-                    nv_rs_runtime_set_clock_available(pci, false);
-                    return true;
+                    // the failed acquire has no userspace reference. Cancel
+                    // queued requests before park_wait reacquires the RM lock.
+                    nv_rs_runtime_stop_from_worker(pci);
                 }
             }
         }
