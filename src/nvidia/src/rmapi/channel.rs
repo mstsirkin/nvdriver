@@ -1413,10 +1413,10 @@ pub struct ChannelRequest<'a> {
     pub admin: bool,
     /// Integrated Volta (`GV11B`) permits unified system-memory USERD (`CLASS_SYSTEM` -> `SystemCoherent`).
     pub allow_sysmem_userd: bool,
-    /// Isolation id of the caller's channel ids. The original uses (domain, process id,
-    /// subprocess id) of the client; here the file the client was allocated through.
+    /// Channel-ID isolation uses the client's PID when known, with the client
+    /// file token as a fallback.
     pub owner: u64,
-    /// Control file of the caller: the token Pascal BAR1 USERD pages are pinned to.
+    /// The caller's control-file token owns pinned Pascal BAR1 USERD pages.
     pub userd_owner: u64,
     pub params: &'a mut [u8],
     /// `server::Scope::internal`.
