@@ -374,6 +374,8 @@ impl BoardGroups {
         let vfe = gp107_clock_vfe::ClockVfe::from_rom(rom).map_err(errno)?;
         programs.validate_vfe(&vfe).map_err(errno)?;
         let (variables, equations) = groups.split_at_mut(gp107_clock_vfe::VARIABLE_GROUP_BYTES);
+        // Variable dependencies walk the complete equation graph, rejecting
+        // missing or unsupported branch targets before any group is submitted.
         vfe.serialize_variables(variables).map_err(errno)?;
         vfe.serialize_equations(equations).map_err(errno)
     }
