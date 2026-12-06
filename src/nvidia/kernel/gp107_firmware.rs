@@ -1981,8 +1981,8 @@ pub(crate) struct RuntimeClockControl<'lease, 'runtime> {
 }
 
 impl RuntimeClockControl<'_, '_> {
-    pub(crate) fn rollback_requires_retirement(&mut self) -> bool {
-        self.session.rollback_requires_retirement(self.clock)
+    pub(crate) fn service_requires_retirement(&mut self) -> bool {
+        self.aperture_to_restore.is_some() || self.session.rollback_requires_retirement(self.clock)
     }
 
     pub(crate) fn service(&mut self, request: Option<[u32; 5]>) -> u32 {
