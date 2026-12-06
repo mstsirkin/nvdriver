@@ -5922,6 +5922,11 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             }
         }
     }
+    pub fn va_space_identity(&self, client: u32, handle: u32) -> Option<u64> {
+        self.spaces.iter().flatten()
+            .find(|entry| entry.client == client && entry.handle == handle)
+            .map(|entry| entry.space_id)
+    }
     /// Returns the page directory recorded for `(client, handle)`, if any.
     pub fn space_directory(&self, client: u32, handle: u32) -> Option<PageDir> {
         self.spaces
@@ -6897,6 +6902,7 @@ impl<A: RmAlloc> Resolver for View<'_, A> {
             return match self.device {
                 Some(device) if device.va_mode != 2 && device.va_plain => Ok(SpaceInfo {
                     handle: 0,
+                    identity: 0,
                     space: VaSpace::DEVICE_DEFAULT,
                     directory: None,
                 }),
@@ -6924,6 +6930,7 @@ impl<A: RmAlloc> Resolver for View<'_, A> {
             .ok_or(status::INVALID_STATE)?;
         Ok(SpaceInfo {
             handle,
+            identity: entry.space_id,
             space: match entry.space {
                 Constructed::New(space) => space,
                 Constructed::DeviceDefault => VaSpace::DEVICE_DEFAULT,

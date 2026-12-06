@@ -1058,6 +1058,8 @@ pub struct PageDir {
 pub struct SpaceInfo {
     /// The 0x90f1 object; 0 for the default space of the device.
     pub handle: u32,
+    /// Canonical RM identity. Aliases of an explicit VA space share it.
+    pub identity: u64,
     pub space: VaSpace,
     pub directory: Option<PageDir>,
 }
@@ -1174,6 +1176,7 @@ pub struct Channel {
     pub share: u32,
     /// The address space object (0: default space of the device).
     pub space: u32,
+    va_space_identity: u64,
     pub notifier: Option<Notifier>,
     /// Notifier index written by `0xc36f0108` (`GET_WORK_SUBMIT_TOKEN`), configured by
     /// `0xc36f010a` (`SET_WORK_SUBMIT_TOKEN_NOTIF_INDEX`; default `NOTIFY_WORK_SUBMIT_TOKEN` = 1).
@@ -1248,6 +1251,7 @@ pub struct ChannelInfo {
     pub share: u32,
     pub veid: u32,
     pub space: u32,
+    pub va_space_identity: u64,
     pub instance: Instance,
     pub context_bound: bool,
     pub has_graphics_object: bool,
@@ -2304,6 +2308,7 @@ impl<A: RmAlloc> Table<A> {
             entries,
             physical,
             context_bound: false,
+            va_space_identity: space.identity,
             uvm_stop_pending: false,
             restore_enable_pending: false,
             disables: 0,
@@ -5012,6 +5017,7 @@ impl<A: RmAlloc> Table<A> {
             share: channel.share,
             veid: channel.veid,
             space: channel.space,
+            va_space_identity: channel.va_space_identity,
             instance: channel.instance,
             context_bound: channel.context_bound,
             has_graphics_object: self.objects.iter().flatten().any(|object| {
@@ -5342,6 +5348,7 @@ mod unit_tests {
                 on_runlist: false,
                 enable_staged: false,
                 context_bound: false,
+                va_space_identity: 0,
                 uvm_stop_pending: false,
                 restore_enable_pending: false,
                 rm_group: 0,
@@ -5675,6 +5682,7 @@ mod unit_tests {
             on_runlist: false,
             enable_staged: false,
             context_bound: false,
+            va_space_identity: 0,
             uvm_stop_pending: false,
             restore_enable_pending: false,
             rm_group: 0,
@@ -6162,6 +6170,7 @@ mod unit_tests {
             on_runlist: false,
             enable_staged: false,
             context_bound: false,
+            va_space_identity: 0,
             uvm_stop_pending: false,
             restore_enable_pending: false,
             rm_group: 0,
@@ -6395,6 +6404,7 @@ mod unit_tests {
                 on_runlist: true,
                 enable_staged: true,
                 context_bound: false,
+                va_space_identity: 0,
                 uvm_stop_pending: false,
                 restore_enable_pending: false,
                 rm_group: 0,
@@ -6643,6 +6653,7 @@ mod unit_tests {
             on_runlist: true,
             enable_staged: true,
             context_bound: false,
+            va_space_identity: 0,
             uvm_stop_pending: false,
             restore_enable_pending: false,
             rm_group: 0,
@@ -6721,6 +6732,7 @@ mod unit_tests {
             on_runlist: true,
             enable_staged: true,
             context_bound: false,
+            va_space_identity: 0,
             uvm_stop_pending: false,
             restore_enable_pending: false,
             rm_group: 0,
@@ -7057,6 +7069,7 @@ mod unit_tests {
             on_runlist: true,
             enable_staged: true,
             context_bound: false,
+            va_space_identity: 0,
             uvm_stop_pending: false,
             restore_enable_pending: false,
             rm_group: 0,
@@ -7100,6 +7113,7 @@ mod unit_tests {
             on_runlist: true,
             enable_staged: true,
             context_bound: false,
+            va_space_identity: 0,
             uvm_stop_pending: false,
             restore_enable_pending: false,
             rm_group: 0,

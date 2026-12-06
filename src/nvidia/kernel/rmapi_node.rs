@@ -1623,6 +1623,7 @@ pub(crate) unsafe fn lookup_channel(
     client: u32,
     handle: u32,
     expected_gpu: Option<u32>,
+    expected_va_space: Option<u64>,
 ) -> Result<(u32, u32, u32, u64, bool, u64, u64), nv_rs_abi::NvStatus> {
     unsafe {
         let ptr = RMAPI_NODE_PTR;
@@ -1639,6 +1640,12 @@ pub(crate) unsafe fn lookup_channel(
         let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
         let engine = engines.by_gpu_mut(info.gpu);
         let graphics = if engine.as_ref().is_some_and(|engine| engine.has_gp107_graphics()) {
+            if let Some(token) = expected_va_space
+                && node.classes.va_space_identity((token >> 32) as u32, token as u32)
+                    != Some(info.va_space_identity)
+            {
+                return Err(nv_rs_core::rmapi::status::INVALID_ARGUMENT);
+            }
             info.has_graphics_object
         } else {
             info.runlist == 0
@@ -1672,17 +1679,29 @@ pub(crate) unsafe fn global_ctx_buffers_phys(gpu_id: u32) -> [(u64, u64, u64); 3
     }
 }
 
-/// Resolves the GPU id of a channel object without mutating its context-bound state.
+/// Validates a GP107 channel’s VA-space identity and returns its GPU id.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn channel_gpu_id(client: u32, handle: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+pub(crate) unsafe fn channel_gpu_id(
+    client: u32,
+    handle: u32,
+    va_space: u64,
+) -> Result<u32, nv_rs_abi::NvStatus> {
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if ptr.is_null() {
             return Err(nv_rs_core::rmapi::status::INVALID_STATE);
         }
-        let Some(info) = (&*ptr).classes.channels.channel_info(client, handle) else {
+        let node = &*ptr;
+        let Some(info) = node.classes.channels.channel_info(client, handle) else {
             return Err(nv_rs_core::rmapi::status::INVALID_CHANNEL);
         };
+        if (&*ptr::addr_of!(LIVE_ENGINES)).by_gpu(info.gpu)
+            .is_some_and(|engine| engine.has_gp107_graphics())
+            && node.classes.va_space_identity((va_space >> 32) as u32, va_space as u32)
+                != Some(info.va_space_identity)
+        {
+            return Err(nv_rs_core::rmapi::status::INVALID_ARGUMENT);
+        }
         Ok(info.gpu)
     }
 }

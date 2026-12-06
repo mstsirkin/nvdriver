@@ -1173,7 +1173,7 @@ impl Backend for KernelUvmBackend {
             return Ok(status::INVALID_STATE);
         };
         let lookup = unsafe {
-            rmapi_node::lookup_channel(channel.client, channel.object, Some(tree.gpu_id))
+            rmapi_node::lookup_channel(channel.client, channel.object, Some(tree.gpu_id), Some(gpu_va_space))
         };
         let (runlist_id, group_id, _chid, _inst_addr, graphics, ctx_vram, ctx_size) =
             match lookup {
@@ -1267,7 +1267,7 @@ impl Backend for KernelUvmBackend {
         if let Some(st) = crate::gsp_route::ga10x_bind(client, handle, resources) {
             return Ok(NvStatus(st));
         }
-        let gpu_id = match unsafe { rmapi_node::channel_gpu_id(client, handle) } {
+        let gpu_id = match unsafe { rmapi_node::channel_gpu_id(client, handle, gpu_va_space) } {
             Ok(id) => id,
             Err(st) => return Ok(st),
         };
