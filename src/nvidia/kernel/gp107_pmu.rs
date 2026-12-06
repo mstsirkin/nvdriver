@@ -37,6 +37,7 @@ const BUS_FLUSH: u32 = 0x7_0000;
 const LTC_FLUSH: u32 = 0x7_0010;
 // Controller IDs 3 and 4 (GPC), 2 (XBAR), and 0 (SYS).
 const FLL_BASES: [u32; 4] = [0x1e0200, 0x1e0600, 0x136400, 0x136e00];
+const FLL_READBACK: [(u32, u8); 4] = [(GPC2CLK, 3), (GPC2CLK, 4), (XBAR2CLK, 2), (SYS2CLK, 0)];
 const FLL_LOCK_ENABLED: u32 = 0x0001_0001;
 const LIVE_ROLLBACK_RETRIES: u8 = 2;
 
@@ -348,7 +349,13 @@ impl BoardGroups {
                 1 => domains.serialize_group(payload),
                 2 => programs.serialize_group(&domains, gp107_clock_fll::LUT_POINTS, payload),
                 3 => gp107_clock_vin::serialize_group(rom, fuses, payload),
-                4 => gp107_clock_fll::serialize_group(rom, &domains, payload),
+                4 => {
+                    gp107_clock_fll::serialize_group(rom, &domains, payload).map_err(errno)?;
+                    for (domain, id) in FLL_READBACK {
+                        gp107_clock_fll::frequency_scale(payload, domain, Some(id)).map_err(errno)?;
+                    }
+                    Ok(())
+                }
                 5 => gp107_clock_points::serialize_group(&programs, &domains, payload),
                 6 => gp107_clock_control::serialize_group(rom, &domains, payload),
                 _ => Err(INVALID_STATE),
@@ -568,7 +575,9 @@ impl BoardGroups {
     fn read_fll_requests(io: &mut PmuIo<'_, '_>, fll: &[u8]) -> Result<FllClocks, NvStatus> {
         // Controller IDs 3, 4, 2 and 0 in the signed GP107 firmware's
         // register table. Match the class-04 descriptors before sampling.
-        let read = |io: &mut PmuIo<'_, '_>, domain, id, base| {
+        let read = |io: &mut PmuIo<'_, '_>, index: usize| {
+            let (domain, id) = FLL_READBACK[index];
+            let base = FLL_BASES[index];
             let scale = gp107_clock_fll::frequency_scale(fll, domain, Some(id))?;
             let control = super::read_pri_status(io.aperture.guard, base).map_err(|_| IO_ERROR)?;
             let request =
@@ -585,14 +594,14 @@ impl BoardGroups {
                 .checked_mul(1000)
                 .ok_or(INVALID_STATE)
         };
-        let gpc_khz = read(io, GPC2CLK, 3, FLL_BASES[0])?;
-        if gpc_khz != read(io, GPC2CLK, 4, FLL_BASES[1])? {
+        let gpc_khz = read(io, 0)?;
+        if gpc_khz != read(io, 1)? {
             return Err(INVALID_STATE);
         }
         Ok(FllClocks {
             gpc_khz,
-            xbar_khz: read(io, XBAR2CLK, 2, FLL_BASES[2])?,
-            sys_khz: read(io, SYS2CLK, 0, FLL_BASES[3])?,
+            xbar_khz: read(io, 2)?,
+            sys_khz: read(io, 3)?,
         })
     }
 
