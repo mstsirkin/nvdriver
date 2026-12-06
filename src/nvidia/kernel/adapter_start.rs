@@ -2725,7 +2725,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             )?;
             crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
             nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
-            park_legacy_runtime(pci, None);
+            if !park_legacy_runtime(pci, None) {
+                return crate::rmapi_node::deactivate_runtime_checked(pci, true);
+            }
             let mut restore_err: Option<i32> = None;
             if profile.id.is_pascal() {
                 match lease.lock_register_io() {
