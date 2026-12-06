@@ -1889,6 +1889,11 @@ pub(crate) fn is_quarantined(pci: *mut c_void) -> bool {
 
 struct FirmwareReservation(usize);
 
+unsafe extern "C" {
+    fn nv_rs_gpu_module_get() -> bool;
+    fn nv_rs_gpu_module_put();
+}
+
 impl FirmwareReservation {
     fn claim(pci: *mut c_void) -> Result<Self, i32> {
         let bdf = pci_bdf(pci).ok_or(-19)?;
@@ -1897,18 +1902,16 @@ impl FirmwareReservation {
                 return Err(-16);
             }
             let index = slots.iter().position(|slot| slot.bdf.is_none()).ok_or(-16)?;
+            if !unsafe { nv_rs_gpu_module_get() } {
+                return Err(-19);
+            }
             slots[index].bdf = Some(bdf);
             Ok(Self(index))
         })
     }
 
     fn retain(&self, allocation: ImageBuffer) {
-        // A normal runtime worker is joined by PCI removal and does not pin
-        // the module. Quarantine needs a separate pin while the module is live.
-        unsafe extern "C" {
-            fn nv_rs_gpu_module_get() -> bool;
-        }
-        let _ = unsafe { nv_rs_gpu_module_get() };
+        // The existing reference transfers to quarantine together with the backing.
         with_reservations(|slots| slots[self.0].retained = allocation.ptr.as_ptr());
         // Preserve the exact backing and the rollback state. A caller that
         // observes quarantine must keep the GPU owner from being removed.
@@ -1918,11 +1921,16 @@ impl FirmwareReservation {
 
 impl Drop for FirmwareReservation {
     fn drop(&mut self) {
-        with_reservations(|slots| {
-            if slots[self.0].retained.is_null() {
-                slots[self.0] = EMPTY_SLOT;
+        let release_module = with_reservations(|slots| {
+            if !slots[self.0].retained.is_null() {
+                return false;
             }
+            slots[self.0] = EMPTY_SLOT;
+            true
         });
+        if release_module {
+            unsafe { nv_rs_gpu_module_put() };
+        }
     }
 }
 
