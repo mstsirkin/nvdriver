@@ -2800,9 +2800,14 @@ impl LiveEngine {
             // 1. Disable all channels ever bound/enabled (`0x800004 + 8*ch |= 0x800`).
             for &ch in self.tracked_channels.as_slice() {
                 let reg = CCSR_BASE + 4 + 8 * u64::from(ch);
-                let cur = self.rd32(reg);
-                drained &= self.write_pascal_register(reg, cur | 0x800).is_ok()
-                    && cur != u32::MAX;
+                let cur = if verified {
+                    self.read_pascal_register(reg as u32)
+                } else {
+                    Some(self.rd32(reg)).filter(|&value| value != u32::MAX)
+                };
+                drained &= cur.is_some_and(|value| {
+                    self.write_pascal_register(reg, value | 0x800).is_ok()
+                });
             }
             // 2. Preempt all TSGs ever scheduled (`_nv040364rm` + `_nv028338rm`:
             //    write `0x2634 = 0x0100_0000 | tsg`, poll `0x2634 & (1 << 20) == 0`).
