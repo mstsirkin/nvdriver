@@ -2168,11 +2168,12 @@ impl PreparedFirmware {
                 aperture_to_restore = control.and_then(|control| control.aperture_to_restore);
                 result
             });
+        cycle.restore_selector = aperture_to_restore;
         if let Err(Gp107RuntimeError::Uncertain(error)) = result {
             reservation.retain(allocation);
             return Err(Fatal(error));
         }
-        if let Err(error) = cycle.stop(lease, aperture_to_restore) {
+        if let Err(error) = cycle.stop(lease) {
             unsafe { nv_rs_bringup_note(pci, 0x4c47_01bf, error as u32) };
             reservation.retain(allocation);
             return Err(Fatal(error));
@@ -2204,6 +2205,7 @@ struct ActiveAcrCycle {
     pmu_running: bool,
     clock: Option<pmu::RuntimeClock>,
     pmu_baseline: Option<[u32; 10]>,
+    restore_selector: Option<u32>,
     _owner_lease: GpuLease,
 }
 
@@ -2341,6 +2343,7 @@ impl ActiveAcrCycle {
             pmu_running: false,
             clock: None,
             pmu_baseline,
+            restore_selector: None,
             _owner_lease: owner_lease,
         })
     }
@@ -2425,16 +2428,21 @@ impl ActiveAcrCycle {
     }
 
     #[inline(never)]
-    fn stop(&mut self, lease: &GpuLease, aperture_to_restore: Option<u32>) -> Result<(), i32> {
+    fn stop(&mut self, lease: &GpuLease) -> Result<(), i32> {
         let mut guard = unsafe { lease.lock_register_io()? };
-        if let Some(original) = aperture_to_restore {
+        if let Some(original) = self.restore_selector {
             // The live clock path saved this selector before the failed close.
             // Establish it again before the clock, PMU and ACR cleanup touches VRAM.
             Aperture::restore_window(&mut guard, original)?;
         }
         let mut aperture = Aperture::open(&mut guard)?;
+        self.restore_selector = Some(aperture.original);
         let restored = self.restore(&mut aperture);
-        aperture.close().and(restored)
+        let closed = aperture.close();
+        if closed.is_ok() {
+            self.restore_selector = None;
+        }
+        closed.and(restored)
     }
 
     #[inline(never)]
