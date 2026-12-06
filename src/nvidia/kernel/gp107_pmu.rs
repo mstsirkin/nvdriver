@@ -945,6 +945,13 @@ impl Session {
         match result {
             Ok(clock) => Ok(clock),
             Err(error) => {
+                if self.transport.has_failed() {
+                    // The signed transaction checks the saved operating point
+                    // after the Falcon is reset and before allowing fallback.
+                    self.reset_on_stop = true;
+                    io.note(0x4c47_01b5, error as u32);
+                    return Err(StartError::Init(error));
+                }
                 let cleanup = if vfe_touched {
                     BoardGroups::set_vfe_active(&mut io, &mut self.transport, false)
                 } else {
@@ -956,10 +963,6 @@ impl Session {
                     io.note(0x4c47_01b6, status.0);
                     return Err(StartError::Stop(errno(status)));
                 }
-                // Before enabling VFE, a lost reply can only affect table
-                // upload. Reset and verify the Falcon with its backing still
-                // reserved if the queue can no longer acknowledge detach.
-                self.reset_on_stop = !vfe_touched && self.transport.has_failed();
                 io.note(0x4c47_01b5, error as u32);
                 Err(StartError::Init(error))
             }
