@@ -1981,6 +1981,10 @@ pub(crate) struct RuntimeClockControl<'lease, 'runtime> {
 }
 
 impl RuntimeClockControl<'_, '_> {
+    pub(crate) fn rollback_requires_retirement(&mut self) -> bool {
+        self.session.rollback_requires_retirement(self.clock)
+    }
+
     pub(crate) fn service(&mut self, request: Option<[u32; 5]>) -> u32 {
         if let Some([client, handle, _, _, destroy]) = request {
             if destroy != 0 {

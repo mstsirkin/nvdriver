@@ -2325,6 +2325,13 @@ fn park_legacy_runtime(
                     }
                     nv_rs_rmapi_node_unlock();
                 }
+                if clock.rollback_requires_retirement() {
+                    // The runtime owns the saved operating point even when
+                    // the failed acquire has no userspace reference. Stop
+                    // accepting work and move that state into teardown.
+                    nv_rs_runtime_set_clock_available(pci, false);
+                    return true;
+                }
             }
         }
     }
