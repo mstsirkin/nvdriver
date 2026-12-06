@@ -1856,11 +1856,19 @@ unsafe impl Sync for FirmwareReservations {}
 struct FirmwareSlot {
     bdf: Option<(u16, u8, u8, u8)>,
     retained: *mut u8,
+    original_selector: Option<u32>,
+}
+
+impl FirmwareSlot {
+    fn quarantined(&self) -> bool {
+        !self.retained.is_null() || self.original_selector.is_some()
+    }
 }
 
 const EMPTY_SLOT: FirmwareSlot = FirmwareSlot {
     bdf: None,
     retained: core::ptr::null_mut(),
+    original_selector: None,
 };
 
 static FIRMWARE_RESERVATIONS: FirmwareReservations =
@@ -1882,7 +1890,7 @@ fn pci_bdf(pci: *mut c_void) -> Option<(u16, u8, u8, u8)> {
 pub(crate) fn is_quarantined(pci: *mut c_void) -> bool {
     pci_bdf(pci).is_some_and(|bdf| {
         with_reservations(|slots| {
-            slots.iter().any(|slot| slot.bdf == Some(bdf) && !slot.retained.is_null())
+            slots.iter().any(|slot| slot.bdf == Some(bdf) && slot.quarantined())
         })
     })
 }
@@ -1910,6 +1918,12 @@ impl FirmwareReservation {
         })
     }
 
+    fn retain_selector(&self, original: u32) {
+        // Preparation has no active client yet, but its selector is already
+        // owned by the reservation. Keep the module pin on an unverified restore.
+        with_reservations(|slots| slots[self.0].original_selector = Some(original));
+    }
+
     fn retain(&self, allocation: ImageBuffer) {
         // The existing reference transfers to quarantine together with the backing.
         with_reservations(|slots| slots[self.0].retained = allocation.ptr.as_ptr());
@@ -1922,7 +1936,7 @@ impl FirmwareReservation {
 impl Drop for FirmwareReservation {
     fn drop(&mut self) {
         let release_module = with_reservations(|slots| {
-            if !slots[self.0].retained.is_null() {
+            if slots[self.0].quarantined() {
                 return false;
             }
             slots[self.0] = EMPTY_SLOT;
@@ -2129,7 +2143,12 @@ impl PreparedFirmware {
                 pmu_baseline,
             )
         } {
-            return aperture.close().map_err(Fatal).and(Err(error));
+            let original = aperture.original;
+            if let Err(close_error) = aperture.close() {
+                reservation.retain_selector(original);
+                return Err(Fatal(close_error));
+            }
+            return Err(error);
         }
         let cycle = unsafe { &mut *owner };
 
