@@ -4934,6 +4934,34 @@ impl Engine for LiveEngine {
         if words.is_empty() {
             return status::OK;
         }
+        if self.has_gp107_graphics() {
+            let Some(saved) = self.read_pascal_register(PRAMIN_WIN_REG as u32) else {
+                return status::INVALID_STATE;
+            };
+            let written = (|| {
+                let mut current = None;
+                for &(offset, value) in words {
+                    let address = instance.address + u64::from(offset);
+                    let window = (address >> 16) as u32;
+                    if current != Some(window) {
+                        self.write_pascal_register(PRAMIN_WIN_REG, window)?;
+                        if self.read_pascal_register(PRAMIN_WIN_REG as u32) != Some(window) {
+                            return Err(-5);
+                        }
+                        current = Some(window);
+                    }
+                    self.write_pascal_register(PRAMIN_BASE + (address & 0xffff), value)?;
+                }
+                Ok(())
+            })();
+            let restored = self.write_pascal_register(PRAMIN_WIN_REG, saved).is_ok()
+                && self.read_pascal_register(PRAMIN_WIN_REG as u32) == Some(saved);
+            return if written.is_ok() && restored {
+                status::OK
+            } else {
+                status::INVALID_STATE
+            };
+        }
         let saved = self.rd32(PRAMIN_WIN_REG);
         let mut cur_win: Option<u32> = None;
         for &(offset, val) in words {
