@@ -3002,6 +3002,10 @@ impl<A: RmAlloc> Table<A> {
         client: u32,
         group: u32,
     ) -> NvStatus {
+        // A stop owns the whole group while its channels are quiescing.
+        if self.members(client, group).any(|ch| ch.uvm_stop_pending) {
+            return status::INVALID_STATE;
+        }
         let mut result = status::OK;
         for channel in self.channels.iter_mut().flatten().filter(|channel| {
             !channel.retire_pending
@@ -3009,10 +3013,6 @@ impl<A: RmAlloc> Table<A> {
                 && channel.group == group
                 && channel.restore_enable_pending
         }) {
-            if channel.uvm_stop_pending {
-                result = status::INVALID_STATE;
-                continue;
-            }
             let restored = engine.enable(channel.gpu, channel.id);
             if restored == status::OK {
                 channel.enabled = true;
@@ -3047,16 +3047,6 @@ impl<A: RmAlloc> Table<A> {
         if group.compute_preemption_unverified {
             return status::INVALID_STATE;
         }
-        if group.compute_preemption_restore_pending && params[0] != 0 && params[1] == 0 {
-            if params[2] != 0 {
-                return status::OK;
-            }
-            self.reap_retired_channels(engine, group.gpu, group.runlist);
-            if self.has_retired_gp107_group(group.gpu, group.id) {
-                return status::INVALID_STATE;
-            }
-            return self.restore_gp107_enables(engine, client, handle);
-        }
         // kchannelIsSchedulable for every member, before anything else is done: a
         // graphics channel in an externally owned space must be context-bound.
         for channel in self.members(client, handle) {
@@ -3072,6 +3062,16 @@ impl<A: RmAlloc> Table<A> {
             if external && graphics && !channel.context_bound {
                 return status::INVALID_STATE;
             }
+        }
+        if group.compute_preemption_restore_pending && params[0] != 0 && params[1] == 0 {
+            if params[2] != 0 {
+                return status::OK;
+            }
+            self.reap_retired_channels(engine, group.gpu, group.runlist);
+            if self.has_retired_gp107_group(group.gpu, group.id) {
+                return status::INVALID_STATE;
+            }
+            return self.restore_gp107_enables(engine, client, handle);
         }
         // The runlist: the group's, else the first one a member has, else the default.
         let mut runlist = group.runlist_assigned.then_some(group.runlist);
@@ -5585,6 +5585,19 @@ mod unit_tests {
 
         engine.fail_enable = None;
         engine.preemption_ops.clear();
+        table
+            .channel_mut(client, second_channel)
+            .unwrap()
+            .uvm_stop_pending = true;
+        assert_eq!(
+            table.schedule(&mut engine, &DummyResolver, client, group, &[1, 0, 0]),
+            status::INVALID_STATE
+        );
+        assert!(engine.preemption_ops.is_empty());
+        table
+            .channel_mut(client, second_channel)
+            .unwrap()
+            .uvm_stop_pending = false;
         assert_eq!(
             table.schedule(&mut engine, &DummyResolver, client, group, &[1, 0, 1]),
             status::OK
