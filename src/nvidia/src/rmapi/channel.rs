@@ -4506,6 +4506,10 @@ impl<A: RmAlloc> Table<A> {
         if self.member_count(client, group_handle) == 0 {
             if let Some(group) = self.group_mut(client, group_handle) {
                 group.runlist_assigned = false;
+                if engine.uses_gp107_ramfc(channel.gpu) {
+                    group.in_use = false;
+                    group.schedule_pending = false;
+                }
             }
         }
     }
