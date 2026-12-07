@@ -356,7 +356,7 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
     void *gpu;
     u32 gpu_id = 0;
     int decision;
-    bool lost;
+    bool lost, revoke_after_stop;
 
     if (!owner)
         return 0;
@@ -374,7 +374,12 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
     /* Notify modeset first (nv.c:4527), then quiesce runtime engines/channels. */
     nv_rs_modeset_notify_suspend(gpu_id);
     lost = nv_rs_gpu_pm_verify_alive(gpu) != 0;
-    nv_rs_rmapi_revoke_runtime_userd(gpu_id, lost);
+    /* A live GP107 worker revokes USERD before touching the channel mappings
+     * in deactivate_runtime_checked(). Preserve the running generation if
+     * stop cannot even acquire runtime_lock; the next open can still use it. */
+    revoke_after_stop = !lost && nv_rs_gpu_owner_is_gp107(owner);
+    if (!revoke_after_stop)
+        nv_rs_rmapi_revoke_runtime_userd(gpu_id, lost);
     if (lost)
         dev_warn(dev, "GPU appears lost during PM suspend\n");
     if (!(lost ? nv_rs_gpu_owner_stop_lost_runtime(owner)
@@ -382,11 +387,11 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
         nv_rs_gpu_pm_suspend_rollback(gpu);
         if (!lost)
             nv_rs_modeset_notify_resume(gpu_id);
-        /* USERD remains revoked until the runtime has retired and a new
-         * activation installs a verified BAR1 mapping. */
         return -EIO;
     }
 
+    if (revoke_after_stop)
+        nv_rs_rmapi_revoke_runtime_userd(gpu_id, false);
     pci_save_state(pdev);
     pci_disable_device(pdev);
     pci_set_power_state(pdev, PCI_D3hot);
