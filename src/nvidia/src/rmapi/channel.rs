@@ -1893,7 +1893,10 @@ impl<A: RmAlloc> Table<A> {
         // The unique id is taken before anything else can fail; it is written back only
         // when construction succeeds (RM only copies out params on NV_OK).
         let cid = self.next_unique();
-        if self.retired_context_runlist(request.client, request.handle).is_some() {
+        if self
+            .retired_context_runlist(request.client, request.handle)
+            .is_some()
+        {
             return status::STATE_IN_USE;
         }
         let (error, share_handle, space_handle) = (
@@ -1963,7 +1966,12 @@ impl<A: RmAlloc> Table<A> {
             cleanup_rm_group(self, engine);
             return status::INVALID_STATE;
         };
-        if group.in_use && !flag_3b0 && self.members(request.client, group_handle).any(|ch| ch.uvm_stop_pending) {
+        if group.in_use
+            && !flag_3b0
+            && self
+                .members(request.client, group_handle)
+                .any(|ch| ch.uvm_stop_pending)
+        {
             // The join would bind and enable a new channel while UVM is stopping this group.
             return status::INVALID_STATE;
         }
@@ -2818,8 +2826,12 @@ impl<A: RmAlloc> Table<A> {
             .filter(listed)
             .count();
         let (timeout, scale) = Self::encode_timeslice(group.timeslice_us);
-        let encoder = engine.uses_gp107_ramfc(gpu) && engine.engine_runlist(gpu, 0x1b) == Some(runlist);
-        let standalone = self.members(group.client, group.handle).filter(listed).next()
+        let encoder =
+            engine.uses_gp107_ramfc(gpu) && engine.engine_runlist(gpu, 0x1b) == Some(runlist);
+        let standalone = self
+            .members(group.client, group.handle)
+            .filter(listed)
+            .next()
             .is_some_and(|ch| Self::standalone_entry(encoder, count, ch.rm_group));
         if !standalone {
             let result = engine.runlist_group(
@@ -3467,7 +3479,9 @@ impl<A: RmAlloc> Table<A> {
                 set_bit(&mut was_enable_staged, touched);
             }
             let need_bind = !(group_was_pending && channel.bound && channel.on_runlist);
-            let need_enable = !skip_enable && !channel.uvm_stopped && !(group_was_pending && channel.enable_staged);
+            let need_enable = !skip_enable
+                && !channel.uvm_stopped
+                && !(group_was_pending && channel.enable_staged);
             if need_bind {
                 let Ok(word) =
                     fifo::ccsr_binding(channel.instance.address, channel.instance.aperture)
@@ -4520,9 +4534,10 @@ impl<A: RmAlloc> Table<A> {
             };
             if ch.retire_pending && ch.gpu == gpu && ch.runlist == runlist {
                 if engine.uses_gp107_ramfc(gpu)
-                    && (engine.disable(gpu, ch.id) != status::OK || !ch
-                        .retire_group
-                        .is_some_and(|id| engine.preempt_group(gpu, id, true, None) == status::OK))
+                    && (engine.disable(gpu, ch.id) != status::OK
+                        || !ch.retire_group.is_some_and(|id| {
+                            engine.preempt_group(gpu, id, true, None) == status::OK
+                        }))
                 {
                     continue;
                 }
@@ -5081,7 +5096,9 @@ impl<A: RmAlloc> Table<A> {
         match self.channel_mut(client, channel) {
             Some(channel) => {
                 channel.context_bound = bound;
-                if bound { channel.uvm_stopped = false; }
+                if bound {
+                    channel.uvm_stopped = false;
+                }
                 true
             }
             None => false,
@@ -5441,7 +5458,7 @@ mod unit_tests {
                     sysmem: false,
                 },
                 uvm_stop_pending: false,
-            uvm_stopped: false,
+                uvm_stopped: false,
                 restore_enable_pending: false,
                 rm_group: 0,
                 retire_pending: false,
@@ -6237,7 +6254,10 @@ mod unit_tests {
         assert!(!table.channel(client, channel).unwrap().enabled);
 
         table.group_mut(client, group).unwrap().schedule_pending = true;
-        assert_eq!(table.schedule(&mut engine, &DummyResolver, client, group, &[1,0,0]), status::OK);
+        assert_eq!(
+            table.schedule(&mut engine, &DummyResolver, client, group, &[1, 0, 0]),
+            status::OK
+        );
         assert!(!table.channel(client, channel).unwrap().enabled);
 
         // Out-of-range compute preemption modes still fail with INVALID_ARGUMENT.
@@ -6676,7 +6696,7 @@ mod unit_tests {
                     sysmem: false,
                 },
                 uvm_stop_pending: false,
-            uvm_stopped: false,
+                uvm_stopped: false,
                 restore_enable_pending: false,
                 rm_group: 0,
                 retire_pending: false,

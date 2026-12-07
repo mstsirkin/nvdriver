@@ -88,9 +88,7 @@ impl Placement {
             Some(offset) => Placement {
                 lsb_offset,
                 image_offset,
-                bootloader_data_offset: image_offset
-                    .checked_add(offset)
-                    .ok_or(Error::Overflow)?,
+                bootloader_data_offset: image_offset.checked_add(offset).ok_or(Error::Overflow)?,
                 next_offset: image_end,
                 span_bytes: image_bytes,
             },
@@ -201,9 +199,7 @@ impl Segments {
                 .ok_or(Error::Overflow)?;
         }
         Ok(Self {
-            ucode_size: ucode_size
-                .checked_add(word(last)?)
-                .ok_or(Error::Overflow)?,
+            ucode_size: ucode_size.checked_add(word(last)?).ok_or(Error::Overflow)?,
             data_size,
             bootloader_code_size,
             bootloader_data_offset: word(2)?,
