@@ -1637,15 +1637,16 @@ pub(crate) unsafe fn lookup_channel(
         if expected_gpu.is_some_and(|gpu| gpu != info.gpu) {
             return Err(nv_rs_core::rmapi::status::INVALID_DEVICE);
         }
+        // The bridge passes the original RM handles of a duplicated user VA
+        // space. An internal UVM space has no user channel to retain.
+        if expected_va_space.and_then(|token| {
+            node.classes.va_space_identity((token >> 32) as u32, token as u32)
+        }) != Some(info.va_space_identity) {
+            return Err(nv_rs_core::rmapi::status::INVALID_ARGUMENT);
+        }
         let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
         let engine = engines.by_gpu_mut(info.gpu);
         let graphics = if engine.as_ref().is_some_and(|engine| engine.has_gp107_graphics()) {
-            if let Some(token) = expected_va_space
-                && node.classes.va_space_identity((token >> 32) as u32, token as u32)
-                    != Some(info.va_space_identity)
-            {
-                return Err(nv_rs_core::rmapi::status::INVALID_ARGUMENT);
-            }
             info.has_graphics_object
         } else {
             info.runlist == 0
