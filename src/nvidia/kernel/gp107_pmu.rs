@@ -1104,11 +1104,23 @@ impl Session {
             saved_gating: self.gating,
             clock: LinuxClock,
         };
-        clock
-            .data()
-            .hardware
-            .restore_with_retries(&mut io, &mut self.transport)
-            .map_err(errno)?;
+        let hardware = &mut clock.data().hardware;
+        if let Err(status) = hardware.restore_with_retries(&mut io, &mut self.transport) {
+            if !self.transport.has_failed() && !self.transport.has_unretired_reply() {
+                return Err(errno(status));
+            }
+            // A lost reply may follow a completed transition. Confirm the
+            // FLL requests and regulator without issuing another PMU command.
+            BoardGroups::verify_fll(&mut io, hardware.fll.bytes(), hardware.baseline.clocks)
+                .map_err(errno)?;
+            let uv = hardware.baseline.rail.target_uv;
+            let duty = hardware.vid.expected_duty(uv).map_err(errno)?;
+            if BoardGroups::read_vid(&mut io, &hardware.vid).map_err(errno)? != (duty, uv) {
+                return Err(errno(INVALID_STATE));
+            }
+            self.reset_on_stop = true;
+            return Ok(());
+        }
         match BoardGroups::set_vfe_active(&mut io, &mut self.transport, false) {
             Err(_) if self.transport.has_failed() || self.transport.has_unretired_reply() => {
                 // The saved operating point is verified. Use the Falcon reset
