@@ -1364,7 +1364,10 @@ impl ClockHardware {
             Ok(())
         })();
         if let Err(error) = result {
-            self.restore_with_retries(io, transport)?;
+            // An exhausted rollback belongs to the runtime, even when the
+            // first acquire failed and the caller owns no boost reference.
+            self.restore_with_retries(io, transport)
+                .map_err(|_| gp107_boost::RESET_REQUIRED)?;
             return Err(error);
         }
         self.raised = true;

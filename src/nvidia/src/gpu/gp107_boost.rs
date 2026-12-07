@@ -16,6 +16,8 @@ use nv_rs_abi::NvStatus;
 pub const ACQUIRE_CUDA: u32 = 0x12;
 pub const CLEAR_CUDA: u32 = 0x10;
 pub const PERMANENT: u32 = u32::MAX;
+/// NV_ERR_RESET_REQUIRED: the runtime retains an unverified operating point.
+pub const RESET_REQUIRED: NvStatus = NvStatus(0x62);
 
 const CUDA_LIMIT: u32 = 0x13;
 const MAX_FINITE_SECONDS: u32 = 3600;
@@ -41,8 +43,9 @@ pub struct Demand {
 ///
 /// Provider errors leave this module's references unchanged. Implementations
 /// must reject unsupported policy or unavailable admission before partial side
-/// effects, or undo such effects before returning an error. A real queued
-/// update is acceptable when the admitted GPU is already changing state.
+/// effects, or undo such effects before returning an ordinary rejection. If
+/// rollback cannot finish, return RESET_REQUIRED and retain the saved point
+/// in the runtime until recovery or retirement. No client owns that recovery.
 pub trait Policy {
     /// Read the current policy under the owner's serialization. This scope
     /// requires the CUDA limit group selected by reason 0x13 in NVIDIA's driver.
