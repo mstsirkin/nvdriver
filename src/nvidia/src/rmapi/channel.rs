@@ -6054,7 +6054,9 @@ mod unit_tests {
                 Disable(2),
                 Disable(3),
                 Preempt(1),
-                Write(1, ComputePreemptMode::Wfi)
+                Write(1, ComputePreemptMode::Wfi),
+                Enable(2),
+                Enable(3)
             ]
         );
         engine.preemption_ops.clear();
@@ -6062,7 +6064,7 @@ mod unit_tests {
             table.schedule(&mut engine, &DummyResolver, client, group, &[1, 0, 0]),
             status::OK
         );
-        assert_eq!(engine.preemption_ops, [Enable(2), Enable(3)]);
+        assert!(engine.preemption_ops.is_empty());
         engine.preemption_ops.clear();
 
         put(&mut params, 12, 2);
