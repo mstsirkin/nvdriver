@@ -3634,6 +3634,9 @@ impl<A: RmAlloc> Table<A> {
         let mut restore_failed = false;
         let mut mode_unverified = group.compute_preemption_unverified;
         let mode_applied = if has_main {
+            if self.has_retired_gp107_group(gpu, group.id) {
+                return status::INVALID_STATE;
+            }
             let mut disabled = 0;
             if group.in_use {
                 result = engine.runlist_wait(gpu, group.runlist);
@@ -5780,6 +5783,34 @@ mod unit_tests {
         engine.fail = None;
         table.reap_retired_channels(&mut engine, 0, 0);
         assert!(!table.has_retired_gp107_group(0, 1));
+    }
+
+    #[test]
+    fn audit_retained_tsg_blocks_main_write() {
+        let (client, group, channel) = (1, 2, 3);
+        let mut table = Table::new();
+        seed_group_and_channel(&mut table, client, group, channel);
+        let slot = table.channels.alloc_slot().unwrap();
+        table.channels[slot] = Some(Channel {
+            client: 0, group: 0, handle: 0, id: 7, retire_pending: true,
+            retire_group: Some(1), ..table.channel(client, channel).unwrap()
+        });
+        let slot = table.objects.alloc_slot().unwrap();
+        table.objects[slot] = Some(Object {
+            client, handle: 9, channel, class: CLASS_COMPUTE_PASCAL_B,
+            engine_descriptor: ENGDESC_GR0, engine: ENGINE_GR0,
+        });
+        let mut engine = ScheduleRetryEngine::new(None);
+        engine.preemption_mode = Some(ComputePreemptMode::Wfi);
+        let mut params = [0; 32];
+        put(&mut params, 0, 1);
+        put(&mut params, 4, group);
+        put(&mut params, 12, 1);
+        assert_eq!(table.set_gp107_compute_preemption(&mut engine, 0, client, &params), status::INVALID_STATE);
+        assert!(engine.preemption_ops.is_empty());
+        table.reap_retired_channels(&mut engine, 0, 0);
+        assert_eq!(table.set_gp107_compute_preemption(&mut engine, 0, client, &params), status::OK);
+        assert_eq!(engine.preemption_mode, Some(ComputePreemptMode::Cta));
     }
 
     #[test]
