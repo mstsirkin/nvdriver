@@ -288,6 +288,9 @@ fi
 # The Linux firmware package supplies GP107's graphics initialization lists.
 firmware_config=
 for config in "/boot/config-$KREL" "/lib/modules/$KREL/build/.config" /proc/config.gz; do
+  if [[ "$config" == /proc/config.gz && "$KREL" != "$RUNNING_KREL" ]]; then
+    continue
+  fi
   [ -r "$config" ] || continue
   if [[ "$config" == *.gz ]]; then
     firmware_config=$(gzip -dc -- "$config") || continue
