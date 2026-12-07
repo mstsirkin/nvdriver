@@ -2483,10 +2483,33 @@ impl ActiveAcrCycle {
         }
         self.detach_scratch(aperture.guard).map_err(pmu::StartError::Init)?;
         if let Some(encoder) = encoder {
-            let mask = engine_pmc_mask(aperture.guard, 0xe).map_err(pmu::StartError::Init)?;
-            self.encoder_touched = true;
-            masked_write(aperture.guard, PMC_ENABLE, mask, mask).map_err(pmu::StartError::Init)?;
-            encoder.start(aperture, self.encoder_address).map_err(pmu::StartError::Init)?;
+            let prepare = engine_pmc_mask(aperture.guard, 0xe).and_then(|mask| {
+                read_pri_status(aperture.guard, PMC_ENABLE).map(|enabled| (mask, enabled & mask))
+            });
+            let result = match prepare {
+                Ok((mask, previous)) => {
+                    self.encoder_touched = true;
+                    let started = masked_write(aperture.guard, PMC_ENABLE, mask, mask)
+                        .and_then(|()| encoder.start(aperture, self.encoder_address));
+                    if started.is_err() {
+                        // Keep GR only after the Falcon is idle and its enable bit is restored.
+                        reset_falcon(aperture.guard, 0x1c8000).map_err(pmu::StartError::Stop)?;
+                        masked_write(aperture.guard, PMC_ENABLE, mask, previous)
+                            .map_err(pmu::StartError::Stop)?;
+                        if read_pri_status(aperture.guard, PMC_ENABLE).map_err(pmu::StartError::Stop)?
+                            & mask != previous
+                        {
+                            return Err(pmu::StartError::Stop(-5));
+                        }
+                        self.encoder_touched = false;
+                    }
+                    started
+                }
+                Err(error) => Err(error),
+            };
+            if let Err(error) = result {
+                unsafe { nv_rs_bringup_note(aperture.guard.pci_token(), 0x4c47_01d1, error as u32) };
+            }
         }
         Ok(())
     }
