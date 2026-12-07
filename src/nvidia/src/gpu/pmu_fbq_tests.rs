@@ -20,6 +20,7 @@ struct Model {
     reply_queue: (Queue, u32),
     fail_head_after_reply: Option<u32>,
     fail_payload_reads: u32,
+    payload_error: NvStatus,
     halt_on_pass: Option<u32>,
 }
 
@@ -35,6 +36,7 @@ impl Model {
             reply_queue: (Queue::Low, LPQ_HEAD),
             fail_head_after_reply: None,
             fail_payload_reads: 0,
+            payload_error: NvStatus(0x999),
             halt_on_pass: None,
         }
     }
@@ -110,7 +112,7 @@ impl Io for Model {
     fn surface_read(&mut self, offset: u32, out: &mut [u8]) -> Result<(), NvStatus> {
         if offset == LPQ_OFFSET + REQUEST_OFFSET && self.fail_payload_reads != 0 {
             self.fail_payload_reads -= 1;
-            return Err(NvStatus(0x999));
+            return Err(self.payload_error);
         }
         self.trace.push(format!(
             "l:{:x}+{:x}",
@@ -156,7 +158,8 @@ impl Io for Model {
         self.trace.push("irq".to_string());
         self.passes += 1;
         if self.halt_on_pass == Some(self.passes) {
-            self.registers.insert(pmu_irq_service::IRQSTAT, pmu_irq_service::BIT_HALT);
+            self.registers
+                .insert(pmu_irq_service::IRQSTAT, pmu_irq_service::BIT_HALT);
             return Ok(true);
         }
         let Some(reply) = self
@@ -793,8 +796,26 @@ fn halt_arriving_during_reply_payload_retry_is_serviced() {
     model.fail_payload_reads = 1;
     model.replies.push((1, tail, 1, 0, 0, 0, 4));
     let mut request = bootstrap_request(FALCON_FECS, true);
-    assert_eq!(transport.execute(&mut model, &mut request), Err(NOT_SUPPORTED));
+    assert_eq!(
+        transport.execute(&mut model, &mut request),
+        Err(NOT_SUPPORTED)
+    );
     assert_eq!(model.passes, 2);
+}
+
+#[test]
+fn malformed_reply_payload_fails_without_retry() {
+    for error in [NvStatus::INVALID_ARGUMENT, INVALID_STATE] {
+        let (mut model, mut transport) = ready();
+        let tail = model.registers[&MSGQ_TAIL];
+        model.fail_payload_reads = 1;
+        model.payload_error = error;
+        model.replies.push((1, tail, 1, 0, 0, 0, 4));
+        let mut request = bootstrap_request(FALCON_FECS, true);
+        assert_eq!(transport.execute(&mut model, &mut request), Err(error));
+        assert_eq!(model.passes, 1);
+        assert!(transport.has_failed());
+    }
 }
 
 #[test]

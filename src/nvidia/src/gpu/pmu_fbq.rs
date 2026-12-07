@@ -616,7 +616,14 @@ impl Transport {
             let target = reply.get_mut(..pending.bytes).ok_or(INVALID_STATE)?;
             io.surface_read(source, target)
         };
-        if read.is_err() {
+        if let Err(status) = read {
+            if status == NvStatus::INVALID_ARGUMENT || status == INVALID_STATE {
+                // Retrying a malformed range cannot recover the consumed
+                // reply. Keep PMU memory owned until transport teardown.
+                self.failed = true;
+                self.pending = None;
+                return Err(status);
+            }
             return Ok(false);
         }
         self.pending = Some(Pending {
