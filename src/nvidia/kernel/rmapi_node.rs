@@ -2523,10 +2523,11 @@ pub(crate) unsafe fn uvm_hw_bind_ce_channel(
     gpfifo_va: u64,
     gpfifo_entries: u32,
     userd_phys: u64,
-) -> Option<u64> {
+) -> Result<u64, nv_rs_abi::NvStatus> {
     unsafe {
         (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
-            .by_gpu_mut(gpu_id)?
+            .by_gpu_mut(gpu_id)
+            .ok_or(nv_rs_core::rmapi::status::INVALID_STATE)?
             .uvm_bind_ce_channel(hw_chid, pde3, gpfifo_va, gpfifo_entries, userd_phys)
     }
 }
@@ -2539,8 +2540,8 @@ pub(crate) unsafe fn uvm_hw_bind_ce_channel(
     _gpfifo_va: u64,
     _gpfifo_entries: u32,
     _userd_phys: u64,
-) -> Option<u64> {
-    None
+) -> Result<u64, nv_rs_abi::NvStatus> {
+    Err(nv_rs_abi::NvStatus::NOT_SUPPORTED)
 }
 
 #[cfg(not(nv_rs_edu_guest))]

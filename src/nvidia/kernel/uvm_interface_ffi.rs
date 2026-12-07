@@ -783,6 +783,20 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
                                 iface.alloc_internal_gpu_va(gpfifo_bytes, 0x1000),
                                 iface.channel_hw_chid(h),
                             ) {
+                                let inst_phys = match crate::rmapi_node::uvm_hw_bind_ce_channel(
+                                    gpu_id,
+                                    u32::from(hw_chid),
+                                    pde3,
+                                    gpfifo_va,
+                                    p.num_gp_fifo_entries,
+                                    userd_phys,
+                                ) {
+                                    Ok(instance) => instance,
+                                    Err(status) => {
+                                        iface.channel_destroy(h);
+                                        return status.0;
+                                    }
+                                };
                                 let _ = crate::rmapi_node::uvm_hw_map_range(
                                     gpu_id,
                                     pde3,
@@ -792,29 +806,20 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
                                     gpfifo_bytes,
                                     false,
                                 );
-                                if let Some(inst_phys) = crate::rmapi_node::uvm_hw_bind_ce_channel(
+                                let _ = iface.channel_set_hw(
+                                    h, gpu_id, runlist, hw_tsg_id, inst_phys, userd_phys,
+                                );
+                                let scratch = &mut *ptr::addr_of_mut!(UVM_RUNLIST_SCRATCH);
+                                let n =
+                                    iface.collect_runlist_channels(gpu_id, runlist, scratch);
+                                let _ = crate::rmapi_node::uvm_hw_submit_ce_runlist(
                                     gpu_id,
-                                    u32::from(hw_chid),
-                                    pde3,
-                                    gpfifo_va,
-                                    p.num_gp_fifo_entries,
-                                    userd_phys,
-                                ) {
-                                    let _ = iface.channel_set_hw(
-                                        h, gpu_id, runlist, hw_tsg_id, inst_phys, userd_phys,
-                                    );
-                                    let scratch = &mut *ptr::addr_of_mut!(UVM_RUNLIST_SCRATCH);
-                                    let n =
-                                        iface.collect_runlist_channels(gpu_id, runlist, scratch);
-                                    let _ = crate::rmapi_node::uvm_hw_submit_ce_runlist(
-                                        gpu_id,
-                                        runlist,
-                                        &scratch[..n],
-                                    );
-                                    out_runlist = runlist;
-                                    out_chid = u32::from(hw_chid);
-                                    out_bar0 = bar0 as u64;
-                                }
+                                    runlist,
+                                    &scratch[..n],
+                                );
+                                out_runlist = runlist;
+                                out_chid = u32::from(hw_chid);
+                                out_bar0 = bar0 as u64;
                             }
                         }
                     }

@@ -1759,12 +1759,12 @@ impl LiveEngine {
         gpfifo_va: u64,
         gpfifo_entries: u32,
         userd_phys: u64,
-    ) -> Option<u64> {
+    ) -> Result<u64, NvStatus> {
         if !self.active || self.pci.is_null() || pde3 == 0 || !gpfifo_entries.is_power_of_two() {
-            return None;
+            return Err(status::INVALID_STATE);
         }
-        let inst = self.alloc_vram(0x1000, 0x1000)?;
-        let mb = self.alloc_vram(0x1000, 0x1000)?;
+        let inst = self.alloc_vram(0x1000, 0x1000).ok_or(status::NO_MEMORY)?;
+        let mb = self.alloc_vram(0x1000, 0x1000).ok_or(status::NO_MEMORY)?;
         self.pramin_zero(inst, 0x1000);
         self.pramin_zero(mb, 0x1000);
 
@@ -1813,11 +1813,20 @@ impl LiveEngine {
         self.pramin_write32(inst + 0x224, (mb >> 32) as u32);
         self.flush_bus();
 
-        let bind_word = nv_rs_core::fifo::ccsr_binding(inst, Aperture::Video).ok()?;
+        let bind_word = nv_rs_core::fifo::ccsr_binding(inst, Aperture::Video)
+            .map_err(|_| status::INVALID_ARGUMENT)?;
         let gpu_id = self.gpu_id;
-        let _ = self.bind(gpu_id, hw_chid, bind_word);
-        let _ = self.enable(gpu_id, hw_chid);
-        Some(inst)
+        let bound = self.bind(gpu_id, hw_chid, bind_word);
+        if bound != status::OK {
+            return Err(bound);
+        }
+        let enabled = self.enable(gpu_id, hw_chid);
+        if enabled != status::OK {
+            // The channel has never been submitted to a runlist.
+            let _ = self.unbind(gpu_id, hw_chid);
+            return Err(enabled);
+        }
+        Ok(inst)
     }
 
     /// Submits a GV100 CE runlist containing all active UVM channels on `runlist`,
