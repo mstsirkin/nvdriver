@@ -1173,7 +1173,10 @@ impl Backend for KernelUvmBackend {
             return Ok(status::INVALID_STATE);
         };
         let lookup = unsafe {
-            rmapi_node::lookup_channel(channel.client, channel.object, Some(tree.gpu_id), Some(gpu_va_space))
+            rmapi_node::lookup_channel(
+                channel.client, channel.object, Some(tree.gpu_id), Some(gpu_va_space),
+                Some((tree.root_phys, true)),
+            )
         };
         let (runlist_id, group_id, _chid, _inst_addr, graphics, ctx_vram, ctx_size) =
             match lookup {

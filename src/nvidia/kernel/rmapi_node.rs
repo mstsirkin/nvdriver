@@ -1624,6 +1624,7 @@ pub(crate) unsafe fn lookup_channel(
     handle: u32,
     expected_gpu: Option<u32>,
     expected_va_space: Option<u64>,
+    expected_root: Option<(u64, bool)>,
 ) -> Result<(u32, u32, u32, u64, bool, u64, u64), nv_rs_abi::NvStatus> {
     unsafe {
         let ptr = RMAPI_NODE_PTR;
@@ -1647,6 +1648,11 @@ pub(crate) unsafe fn lookup_channel(
         let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
         let engine = engines.by_gpu_mut(info.gpu);
         let graphics = if engine.as_ref().is_some_and(|engine| engine.has_gp107_graphics()) {
+            if expected_root.is_some_and(|root| {
+                root != (info.page_directory.address, info.page_directory.sysmem)
+            }) {
+                return Err(nv_rs_core::rmapi::status::INVALID_ARGUMENT);
+            }
             info.has_graphics_object
         } else {
             info.runlist == 0

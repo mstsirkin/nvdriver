@@ -937,6 +937,29 @@ fn group_validation_and_ids() {
 }
 
 #[test]
+fn channels_keep_the_directory_programmed_at_allocation() {
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    let replacement = PageDir { address: 0x1_2345_6000, sysmem: true, ..DIRECTORY };
+    for (handle, directory) in [(CH0, DIRECTORY), (CH1, replacement)] {
+        assert_eq!(
+            world.node.classes.set_page_directory(world.client, SPACE, Some(directory)),
+            status::OK
+        );
+        let params = ChannelParams::workload(u64::from(handle - CH0), NOTIFIER, SHARE);
+        assert_eq!(world.channel(TSG, handle, &params).0, 0);
+    }
+    for (handle, directory) in [(CH0, DIRECTORY), (CH1, replacement)] {
+        let info = world.node.classes.channels.channel_info(world.client, handle).unwrap();
+        assert_eq!(info.page_directory, directory);
+        let lo = world.engine.word(info.instance.address, 0x200).unwrap();
+        let hi = world.engine.word(info.instance.address, 0x204).unwrap();
+        assert_eq!((u64::from(hi) << 32) | u64::from(lo & !0xfff), directory.address);
+        assert_eq!(lo & 3 == 2, directory.sysmem);
+    }
+}
+
+#[test]
 fn share_ids_and_the_page_directory_precondition() {
     let mut world = World::new();
     assert_eq!(
