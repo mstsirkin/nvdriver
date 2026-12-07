@@ -3291,7 +3291,7 @@ impl LiveEngine {
     // without publishing the engine again or repeating hardware teardown.
     fn finish_deactivate(&mut self, verified: bool) -> Result<(), i32> {
         if verified {
-            if let Err(error) = self.restore_pascal_userd_bar1() {
+            if let Err(error) = self.restore_pascal_userd_bar1().or_else(|_| self.restore_pascal_userd_bar1()) {
                 self.golden_shadow.clear_and_free();
                 self.active = false;
                 self.bar1_restore_pending = true;
