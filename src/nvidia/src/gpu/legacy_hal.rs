@@ -1224,7 +1224,7 @@ pub mod mmu_v2_pascal {
             MmioOp::Poll32 {
                 reg: NV_PFB_PRI_MMU_CTRL,
                 mask: 1 << 15,
-                expect: 0,
+                expect: 1 << 15, // PRI_FIFO_EMPTY acknowledges the invalidate.
             },
         ]
     }
@@ -2370,6 +2370,15 @@ mod tests {
             MmioOp::Write32 {
                 reg: 0x100cec,
                 val: 0x0000_0005
+            }
+        );
+
+        assert_eq!(
+            ops[3],
+            MmioOp::Poll32 {
+                reg: 0x100c80,
+                mask: 1 << 15,
+                expect: 1 << 15,
             }
         );
 
