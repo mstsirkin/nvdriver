@@ -1018,7 +1018,7 @@ impl Session {
                 } else {
                     Ok(())
                 };
-                if self.transport.has_failed() {
+                if self.transport.has_failed() || self.transport.has_unretired_reply() {
                     // The signed transaction checks the saved operating point
                     // after the Falcon is reset and before allowing fallback.
                     self.reset_on_stop = true;
