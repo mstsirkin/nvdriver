@@ -331,7 +331,7 @@ const RUNLIST_BYTES: u64 = 0x2_0000;
 /// Per-TSG runlist tracking entry for clean preemption/teardown without a 64-TSG cap.
 #[derive(Clone, Copy)]
 pub struct TsgTrack {
-    preempt_command: u32,
+    preempt_command: Option<u32>,
     staged_command: Option<(u8, u32)>,
     pub tsg_id: u32,
     pub runlist: u8,
@@ -710,13 +710,18 @@ impl LiveEngine {
                 return true;
             }
         }
-        self.tracked_tsgs.push(TsgTrack { tsg_id, runlist, preempt_command: 0x0100_0000 | tsg_id, staged_command: Some((runlist, preempt_command)) }).is_some()
+        self.tracked_tsgs.push(TsgTrack {
+            tsg_id,
+            runlist,
+            preempt_command: None,
+            staged_command: Some((runlist, preempt_command)),
+        }).is_some()
     }
 
     fn tsg_runlist_of(&self, tsg_id: u32) -> Option<u8> {
         self.tracked_tsgs
             .iter()
-            .find(|t| t.tsg_id == tsg_id)
+            .find(|t| t.tsg_id == tsg_id && t.preempt_command.is_some())
             .map(|t| t.runlist)
     }
 
@@ -3114,12 +3119,13 @@ impl LiveEngine {
             // 2. Preempt all TSGs ever scheduled (`_nv040364rm` + `_nv028338rm`:
             //    write `0x2634 = 0x0100_0000 | tsg`, poll `0x2634 & (1 << 20) == 0`).
             for &entry in self.tracked_tsgs.as_slice() {
+                let Some(command) = entry.preempt_command else { continue };
                 if !self.arch_mode.is_pascal() && matches!(entry.runlist, 1..=5) {
                     continue;
                 }
                 drained &= self.write_pascal_register(
                     TSG_PREEMPT_REG,
-                    entry.preempt_command,
+                    command,
                 ).is_ok();
                 drained &= self.wait_teardown_mask_clear(TSG_PREEMPT_REG, 1 << 20);
             }
@@ -5432,7 +5438,7 @@ impl Engine for LiveEngine {
         for entry in self.tracked_tsgs.iter_mut() {
             if let Some((rl, command)) = entry.staged_command.take() {
                 entry.runlist = rl;
-                entry.preempt_command = command;
+                entry.preempt_command = Some(command);
             }
         }
         let eng_rl_reg = 0x2284u64 + 8 * u64::from(runlist);
@@ -5508,7 +5514,7 @@ impl Engine for LiveEngine {
             }
         }
         let command = self.tracked_tsgs.iter().find(|entry| entry.tsg_id == group)
-            .map_or(0x0100_0000 | (group & 0xfff), |entry| entry.preempt_command);
+            .and_then(|entry| entry.preempt_command).unwrap_or(0x0100_0000 | (group & 0xfff));
         if self.has_gp107_graphics() {
             if self.write_pascal_register(TSG_PREEMPT_REG, command).is_err() {
                 return status::INVALID_STATE;
