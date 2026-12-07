@@ -3121,18 +3121,18 @@ impl LiveEngine {
                             let idx = usize::from(self.runlist_flip[rl]);
                             let buf = self.runlist_bufs[rl][idx];
                             self.flush_bus();
-                            drained &= self.write_pascal_register(
+                            let submitted = self.write_pascal_register(
                                 RUNLIST_BASE_REG, (buf >> 12) as u32,
-                            ).is_ok();
-                            drained &= self.write_pascal_register(
+                            ).is_ok() && self.write_pascal_register(
                                 RUNLIST_SUBMIT_REG, (rl as u32) << 20,
                             ).is_ok();
-                            if verified {
-                                drained &= self.wait_teardown_mask_clear(
-                                    0x2284 + 8 * rl as u64, 1 << 20,
-                                );
+                            if submitted && (!verified || self.wait_teardown_mask_clear(
+                                0x2284 + 8 * rl as u64, 1 << 20,
+                            )) {
+                                self.runlist_flip[rl] ^= 1;
+                            } else {
+                                drained = false;
                             }
-                            self.runlist_flip[rl] ^= 1;
                         }
                     }
                     drained &= self.write_pascal_register(
