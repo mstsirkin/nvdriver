@@ -3391,7 +3391,7 @@ impl<A: RmAlloc> Table<A> {
                 let _ = self.set_runlist(client, channel.handle, runlist);
             }
         }
-        self.reap_retired_channels(engine, group.gpu, runlist);
+        self.reap_retired_channels_internal(engine, None, group.gpu, runlist, params[2] == 0);
         if self.has_retired_gp107_group(group.gpu, group.id) {
             return status::INVALID_STATE;
         }
@@ -3768,7 +3768,7 @@ impl<A: RmAlloc> Table<A> {
         };
         let (prev_timeslice, in_use, gpu, runlist) =
             (group.timeslice_us, group.in_use, group.gpu, group.runlist);
-        self.reap_retired_channels_internal(engine, memory_os, gpu, runlist);
+        self.reap_retired_channels_internal(engine, memory_os, gpu, runlist, true);
         let microseconds = quad(params, 0);
         if let Some(group) = self.group_mut(client, handle) {
             group.timeslice_us = microseconds;
@@ -3857,7 +3857,7 @@ impl<A: RmAlloc> Table<A> {
             group.gpu,
             group.runlist,
         );
-        self.reap_retired_channels_internal(engine, memory_os, gpu, runlist);
+        self.reap_retired_channels_internal(engine, memory_os, gpu, runlist, true);
         if let Some(group_mut) = self.group_mut(client, handle) {
             group_mut.timeslice_us = timeslice_us;
             group_mut.interleave_level = interleave_level;
@@ -4488,6 +4488,7 @@ impl<A: RmAlloc> Table<A> {
         mut memory_os: Option<&mut UserdReleaseTarget<'_, A>>,
         gpu: u32,
         runlist: u32,
+        restore_enables: bool,
     ) {
         for idx in 0..self.channels.len() {
             let Some(ch) = self.channels[idx] else {
@@ -4522,7 +4523,7 @@ impl<A: RmAlloc> Table<A> {
                     if group.handle == 0 {
                         *slot = None;
                         engine.method_buffers_free(gpu, group_id);
-                    } else if group.compute_preemption_restore_pending
+                    } else if restore_enables && group.compute_preemption_restore_pending
                         && !group.compute_preemption_unverified
                     {
                         let _ = self.restore_gp107_enables(engine, group.client, group.handle);
@@ -4560,6 +4561,7 @@ impl<A: RmAlloc> Table<A> {
         memory_os: Option<&mut UserdReleaseTarget<'_, A>>,
         gpu: u32,
         runlist: u32,
+        restore_enables: bool,
     ) {
         let has_retired = self
             .channels
@@ -4575,12 +4577,12 @@ impl<A: RmAlloc> Table<A> {
         let (st, _, _) = self.submit_runlist_internal(engine, gpu, runlist);
         if st == status::OK {
             engine.runlist_flush(gpu);
-            self.finalize_retired_on_runlist_with(engine, memory_os, gpu, runlist);
+            self.finalize_retired_on_runlist_with(engine, memory_os, gpu, runlist, restore_enables);
         }
     }
 
     pub fn reap_retired_channels(&mut self, engine: &mut dyn Engine, gpu: u32, runlist: u32) {
-        self.reap_retired_channels_internal(engine, None, gpu, runlist);
+        self.reap_retired_channels_internal(engine, None, gpu, runlist, true);
     }
 
     pub fn recover_retired_channels(&mut self, engine: &mut dyn Engine, gpu: u32) {
@@ -4621,7 +4623,7 @@ impl<A: RmAlloc> Table<A> {
                 .flatten()
                 .filter(|ch| ch.retire_pending && ch.gpu == gpu && ch.runlist == rl)
                 .count();
-            self.reap_retired_channels_internal(engine, memory_os.as_deref_mut(), gpu, rl);
+            self.reap_retired_channels_internal(engine, memory_os.as_deref_mut(), gpu, rl, true);
             let after = self
                 .channels
                 .iter()
@@ -4710,7 +4712,7 @@ impl<A: RmAlloc> Table<A> {
                     let (rm_st, _, submit_attempted) =
                         self.submit_runlist_internal(engine, gpu, runlist);
                     if rm_st == status::OK {
-                        self.finalize_retired_on_runlist_with(engine, memory_os, gpu, runlist);
+                        self.finalize_retired_on_runlist_with(engine, memory_os, gpu, runlist, true);
                     } else {
                         removal_confirmed = false;
                         if !submit_attempted {
@@ -5811,6 +5813,30 @@ mod unit_tests {
         table.reap_retired_channels(&mut engine, 0, 0);
         assert_eq!(table.set_gp107_compute_preemption(&mut engine, 0, client, &params), status::OK);
         assert_eq!(engine.preemption_mode, Some(ComputePreemptMode::Cta));
+    }
+
+    #[test]
+    fn audit_skip_enable_survives_retirement() {
+        let (client, group, channel) = (1, 2, 3);
+        let mut table = Table::new();
+        seed_group_and_channel(&mut table, client, group, channel);
+        let mut engine = crate::rmapi::channel_tests::RecordingEngine::default();
+        engine.gp107_ramfc = true;
+        let slot = table.channels.alloc_slot().unwrap();
+        table.channels[slot] = Some(Channel {
+            client: 0, group: 0, handle: 0, id: 7, retire_pending: true,
+            retire_group: Some(1), ..table.channel(client, channel).unwrap()
+        });
+        let state = table.group_mut(client, group).unwrap();
+        state.in_use = true;
+        state.schedule_pending = true;
+        state.compute_preemption_restore_pending = true;
+        table.channel_mut(client, channel).unwrap().restore_enable_pending = true;
+        assert_eq!(table.schedule(&mut engine, &DummyResolver, client, group, &[1, 0, 1]), status::OK);
+        assert!(!engine.log.iter().any(|s| s.starts_with("enable ")));
+        assert!(table.group(client, group).unwrap().compute_preemption_restore_pending);
+        assert_eq!(table.schedule(&mut engine, &DummyResolver, client, group, &[1, 0, 0]), status::OK);
+        assert!(engine.log.iter().any(|s| s == "enable ch=2"));
     }
 
     #[test]
