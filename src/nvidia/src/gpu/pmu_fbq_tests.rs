@@ -855,6 +855,39 @@ fn a_region_acknowledgment_survives_a_command_head_read_failure() {
     }
 }
 
+fn check_halt_with_retirement_error(retry: bool) {
+    use pmu_irq_service::*;
+    let (mut model, mut transport) = ready();
+    transport.interrupt_entry = Some(Gate::running(STATE_INIT_DONE));
+    let bits = BIT_MESSAGE | BIT_HALT;
+    model
+        .registers
+        .insert(IRQSTAT, if retry { BIT_MESSAGE } else { bits });
+    model.registers.insert(IRQMASK, bits);
+    model.registers.insert(IRQDEST, bits);
+    model.registers.insert(MAILBOX0, 0);
+    model.fail_head_after_reply = Some(LPQ_HEAD);
+    model.fail_payload_reads = u32::from(retry);
+    model.halt_on_pass = retry.then_some(2);
+    model.replies.push((1, 1, 1, 0, 0, 0, 4));
+    let mut request = bootstrap_request(FALCON_FECS, true);
+    assert_eq!(
+        transport.execute(&mut model, &mut request),
+        Err(NOT_SUPPORTED)
+    );
+    assert!(transport.has_failed());
+    assert_eq!(
+        transport.execute(&mut model, &mut request),
+        Err(INVALID_STATE)
+    );
+    assert_eq!(model.registers[&LPQ_HEAD], 1);
+}
+
+#[test]
+fn a_sampled_halt_takes_precedence_over_a_reply_retirement_error() {
+    check_halt_with_retirement_error(false);
+}
+
 #[test]
 fn a_read_failure_after_reply_retirement_preserves_the_transport() {
     let (mut model, mut transport) = ready();
