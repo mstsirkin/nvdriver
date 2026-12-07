@@ -507,6 +507,10 @@ fn nvdec_entry<'a>(firmware: &AuxiliaryWprClients<'a>) -> Result<Entry<'a>, Erro
     let bytes = u32::try_from(firmware.nvdec_image.len()).map_err(|_| Error::Firmware)?;
     if bytes == 0
         || segments
+            .ucode_size
+            .checked_add(segments.data_size)
+            .is_none_or(|end| end > bytes)
+        || segments
             .bootloader_data_offset
             .checked_add(segments.bootloader_data_size)
             .is_none_or(|end| end > bytes)

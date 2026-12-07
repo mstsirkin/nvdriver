@@ -142,8 +142,7 @@ pub struct Segments {
 impl Segments {
     /// Word 1 is the bootloader code size, words 2 and 3 the offset and size
     /// of its data, word 4 the segment count `n`; `n` pairs follow from word
-    /// 6, then `n` more, then one word. The sums are the original's, wrapping
-    /// as its 32-bit arithmetic does.
+    /// 6, then `n` more, then one word. The totals must fit the 32-bit header fields.
     pub fn parse(record: &[u8]) -> Result<Self, Error> {
         let word = |index: usize| field(record, index * 4);
         let count = word(4)? as usize;
@@ -156,11 +155,17 @@ impl Segments {
         let mut ucode_size = bootloader_code_size;
         let mut data_size = word(3)?;
         for index in 0..count {
-            ucode_size = ucode_size.wrapping_add(word(6 + 2 * index)?);
-            data_size = data_size.wrapping_add(word(2 * count + 6 + 2 * index)?);
+            ucode_size = ucode_size
+                .checked_add(word(6 + 2 * index)?)
+                .ok_or(Error::Overflow)?;
+            data_size = data_size
+                .checked_add(word(2 * count + 6 + 2 * index)?)
+                .ok_or(Error::Overflow)?;
         }
         Ok(Self {
-            ucode_size: ucode_size.wrapping_add(word(last)?),
+            ucode_size: ucode_size
+                .checked_add(word(last)?)
+                .ok_or(Error::Overflow)?,
             data_size,
             bootloader_code_size,
             bootloader_data_offset: word(2)?,
