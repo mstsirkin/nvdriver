@@ -353,6 +353,10 @@ fn acr_region_registration_reuses_an_acknowledged_region() {
     assert!(transport.region_sent());
     model.trace.clear();
     assert_eq!(
+        transport.register_region(&mut model, (1, 1)),
+        Err(INVALID_STATE)
+    );
+    assert_eq!(
         transport.register_region(&mut model, (1, 0)),
         Ok(NvStatus::OK)
     );

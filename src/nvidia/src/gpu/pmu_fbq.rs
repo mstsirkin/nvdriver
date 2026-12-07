@@ -353,7 +353,7 @@ pub struct Transport {
     pub irregular_messages: u32,
     pending: Option<Pending>,
     /// The region command was accepted (OBJACR+37d).
-    region_sent: bool,
+    acknowledged_region: Option<(u32, u32)>,
     pub build: [[u8; BUILD_FIELD_BYTES]; 2],
     /// The original's message buffer (transport +1a8).  A message shorter
     /// than the previous one leaves the previous bytes behind it, and the
@@ -396,7 +396,7 @@ impl Transport {
             next_number: 1,
             irregular_messages: 0,
             pending: None,
-            region_sent: false,
+            acknowledged_region: None,
             build: [[0; BUILD_FIELD_BYTES]; 2],
             message: [0; MESSAGE_ELEMENT as usize],
             statistics: pmu_events::Statistics::default(),
@@ -422,7 +422,7 @@ impl Transport {
     }
 
     pub fn region_sent(&self) -> bool {
-        self.region_sent
+        self.acknowledged_region.is_some()
     }
 
     pub fn has_failed(&self) -> bool {
@@ -441,7 +441,7 @@ impl Transport {
         self.ready = false;
         self.pending = None;
         self.memory = None;
-        self.region_sent = false;
+        self.acknowledged_region = None;
     }
 
     /// The first message: _nv052433rm with the PMU not yet initialised.
@@ -868,15 +868,21 @@ impl Transport {
         io: &mut S,
         region: (u32, u32),
     ) -> Result<NvStatus, NvStatus> {
-        if self.region_sent {
-            return Ok(NvStatus::OK);
+        if let Some(acknowledged) = self.acknowledged_region {
+            return if acknowledged == region {
+                Ok(NvStatus::OK)
+            } else {
+                Err(INVALID_STATE)
+            };
         }
         if !self.ready {
             return Err(NOT_READY);
         }
         let mut request = region_request(region.0, region.1);
         let status = self.execute(io, &mut request)?;
-        self.region_sent = status == NvStatus::OK;
+        if status == NvStatus::OK {
+            self.acknowledged_region = Some(region);
+        }
         Ok(status)
     }
 
