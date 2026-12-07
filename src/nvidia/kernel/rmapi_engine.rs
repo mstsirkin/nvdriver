@@ -5083,7 +5083,14 @@ impl Engine for LiveEngine {
             // GP107 teardown requires an entry for every programmed channel.
             return status::NO_MEMORY;
         }
-        self.wr32(CCSR_BASE + 8 * u64::from(channel), word);
+        let reg = CCSR_BASE + 8 * u64::from(channel);
+        if self.has_gp107_graphics() {
+            return match self.write_pascal_register(reg, word) {
+                Ok(()) => status::OK,
+                Err(_) => status::INVALID_STATE,
+            };
+        }
+        self.wr32(reg, word);
         status::OK
     }
 
