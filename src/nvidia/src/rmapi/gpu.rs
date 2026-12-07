@@ -5924,7 +5924,9 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
     }
     pub fn va_space_identity(&self, client: u32, handle: u32) -> Option<u64> {
-        self.spaces.iter().flatten()
+        self.spaces
+            .iter()
+            .flatten()
             .find(|entry| entry.client == client && entry.handle == handle)
             .map(|entry| entry.space_id)
     }

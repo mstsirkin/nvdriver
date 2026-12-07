@@ -2793,9 +2793,13 @@ impl<A: RmAlloc> Table<A> {
             .filter(listed)
             .count();
         let (timeout, scale) = Self::encode_timeslice(group.timeslice_us);
-        let standalone = count == 1 && engine.uses_gp107_ramfc(gpu)
+        let standalone = count == 1
+            && engine.uses_gp107_ramfc(gpu)
             && engine.engine_runlist(gpu, 0x1b) == Some(runlist)
-            && self.members(group.client, group.handle).filter(listed).any(|ch| ch.rm_group != 0);
+            && self
+                .members(group.client, group.handle)
+                .filter(listed)
+                .any(|ch| ch.rm_group != 0);
         if !standalone {
             let result = engine.runlist_group(
                 gpu,
@@ -2886,7 +2890,11 @@ impl<A: RmAlloc> Table<A> {
         channels: &[RunlistChannelScratch],
     ) -> NvStatus {
         if group.standalone {
-            return engine.runlist_standalone(gpu, group.id, channels[group.ch_start as usize].entry);
+            return engine.runlist_standalone(
+                gpu,
+                group.id,
+                channels[group.ch_start as usize].entry,
+            );
         }
         let result = engine.runlist_group(gpu, group.header);
         if result != status::OK {
@@ -3065,7 +3073,8 @@ impl<A: RmAlloc> Table<A> {
         let mut groups_scratch: DynVec<RunlistGroupScratch, A> = DynVec::new();
         let mut channels_scratch: DynVec<RunlistChannelScratch, A> = DynVec::new();
         let mut scratch_ok = true;
-        let encoder = engine.uses_gp107_ramfc(gpu) && engine.engine_runlist(gpu, 0x1b) == Some(runlist);
+        let encoder =
+            engine.uses_gp107_ramfc(gpu) && engine.engine_runlist(gpu, 0x1b) == Some(runlist);
 
         for group in self.groups.iter().flatten() {
             if group.gpu != gpu {
