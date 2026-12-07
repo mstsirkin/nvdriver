@@ -1211,6 +1211,7 @@ pub struct Channel {
     pub context_bound: bool,
     /// An unconfirmed native UVM stop must prevent further scheduling.
     uvm_stop_pending: bool,
+    uvm_stopped: bool,
     restore_enable_pending: bool,
     /// Physical channel +0x3d8: disables that an enable has not undone yet.
     pub disables: u32,
@@ -2325,6 +2326,7 @@ impl<A: RmAlloc> Table<A> {
             va_space_identity: space.identity,
             page_directory: directory,
             uvm_stop_pending: false,
+            uvm_stopped: false,
             restore_enable_pending: false,
             disables: 0,
             bound: false,
@@ -3454,7 +3456,7 @@ impl<A: RmAlloc> Table<A> {
                 set_bit(&mut was_enable_staged, touched);
             }
             let need_bind = !(group_was_pending && channel.bound && channel.on_runlist);
-            let need_enable = !skip_enable && !(group_was_pending && channel.enable_staged);
+            let need_enable = !skip_enable && !channel.uvm_stopped && !(group_was_pending && channel.enable_staged);
             if need_bind {
                 let Ok(word) =
                     fifo::ccsr_binding(channel.instance.address, channel.instance.aperture)
@@ -5050,6 +5052,7 @@ impl<A: RmAlloc> Table<A> {
     pub fn mark_gp107_context_stopped(&mut self, client: u32, handle: u32) {
         if let Some(channel) = self.channel_mut(client, handle) {
             channel.uvm_stop_pending = false;
+            channel.uvm_stopped = true;
             channel.restore_enable_pending = false;
             channel.enabled = false;
             channel.enable_staged = false;
@@ -5062,6 +5065,7 @@ impl<A: RmAlloc> Table<A> {
         match self.channel_mut(client, channel) {
             Some(channel) => {
                 channel.context_bound = bound;
+                if bound { channel.uvm_stopped = false; }
                 true
             }
             None => false,
@@ -5421,6 +5425,7 @@ mod unit_tests {
                     sysmem: false,
                 },
                 uvm_stop_pending: false,
+            uvm_stopped: false,
                 restore_enable_pending: false,
                 rm_group: 0,
                 retire_pending: false,
@@ -5760,6 +5765,7 @@ mod unit_tests {
                 sysmem: false,
             },
             uvm_stop_pending: false,
+            uvm_stopped: false,
             restore_enable_pending: false,
             rm_group: 0,
             retire_pending: false,
@@ -6207,6 +6213,10 @@ mod unit_tests {
         );
         assert!(!table.channel(client, channel).unwrap().enabled);
 
+        table.group_mut(client, group).unwrap().schedule_pending = true;
+        assert_eq!(table.schedule(&mut engine, &DummyResolver, client, group, &[1,0,0]), status::OK);
+        assert!(!table.channel(client, channel).unwrap().enabled);
+
         // Out-of-range compute preemption modes still fail with INVALID_ARGUMENT.
         engine.preemption_ops.clear();
         put(&mut params, 12, 3);
@@ -6402,6 +6412,7 @@ mod unit_tests {
                 sysmem: false,
             },
             uvm_stop_pending: false,
+            uvm_stopped: false,
             restore_enable_pending: false,
             rm_group: 0,
             retire_pending: false,
@@ -6641,6 +6652,7 @@ mod unit_tests {
                     sysmem: false,
                 },
                 uvm_stop_pending: false,
+            uvm_stopped: false,
                 restore_enable_pending: false,
                 rm_group: 0,
                 retire_pending: false,
@@ -6895,6 +6907,7 @@ mod unit_tests {
                 sysmem: false,
             },
             uvm_stop_pending: false,
+            uvm_stopped: false,
             restore_enable_pending: false,
             rm_group: 0,
             retire_pending: false,
@@ -6979,6 +6992,7 @@ mod unit_tests {
                 sysmem: false,
             },
             uvm_stop_pending: false,
+            uvm_stopped: false,
             restore_enable_pending: false,
             rm_group: 0,
             retire_pending: false,
@@ -7321,6 +7335,7 @@ mod unit_tests {
                 sysmem: false,
             },
             uvm_stop_pending: false,
+            uvm_stopped: false,
             restore_enable_pending: false,
             rm_group: 0,
             retire_pending: false,
@@ -7370,6 +7385,7 @@ mod unit_tests {
                 sysmem: false,
             },
             uvm_stop_pending: false,
+            uvm_stopped: false,
             restore_enable_pending: false,
             rm_group: 0,
             retire_pending: false,
