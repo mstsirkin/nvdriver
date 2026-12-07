@@ -246,10 +246,9 @@ fn sec2(input: Sec2Firmware<'_>) -> Result<Client<'_>, Error> {
 }
 
 fn next_entry(cursor: u32, bytes: u32) -> Result<u32, Error> {
-    let lsb = aligned(cursor, 256)?;
-    let image = aligned(lsb.checked_add(240).ok_or(Error::Placement)?, 4096)?;
-    let end = image.checked_add(bytes).ok_or(Error::Placement)?;
-    aligned(end, 256)?.checked_add(256).ok_or(Error::Placement)
+    Placement::calculate(cursor, bytes, None)
+        .map(|placement| placement.next_offset)
+        .map_err(|_| Error::Placement)
 }
 
 #[inline(never)]

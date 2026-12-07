@@ -60,6 +60,44 @@ pub struct Placement {
     /// and, for a loader client, the reservation that follows it.
     pub span_bytes: u32,
 }
+impl Placement {
+    pub(super) fn calculate(
+        cursor: u32,
+        image_bytes: u32,
+        embedded_boot_data: Option<u32>,
+    ) -> Result<Self, Error> {
+        let lsb_offset = align(cursor, 256)?;
+        let image_offset = align(lsb_offset.checked_add(240).ok_or(Error::Overflow)?, 4096)?;
+        let image_end = image_offset
+            .checked_add(image_bytes)
+            .ok_or(Error::Overflow)?;
+        Ok(match embedded_boot_data {
+            None => {
+                let bootloader_data_offset = align(image_end, 256)?;
+                let next_offset = bootloader_data_offset
+                    .checked_add(256)
+                    .ok_or(Error::Overflow)?;
+                Placement {
+                    lsb_offset,
+                    image_offset,
+                    bootloader_data_offset,
+                    next_offset,
+                    span_bytes: next_offset - image_offset,
+                }
+            }
+            Some(offset) => Placement {
+                lsb_offset,
+                image_offset,
+                bootloader_data_offset: image_offset
+                    .checked_add(offset)
+                    .ok_or(Error::Overflow)?,
+                next_offset: image_end,
+                span_bytes: image_bytes,
+            },
+        })
+    }
+}
+
 /// The words of a loader descriptor that043182 and028607 read, named by their
 /// offset in the 0x28c-byte layout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -257,35 +295,11 @@ impl<'a> Entry<'a> {
     /// 256-byte bootloader-data area after its image; a segment-table client
     /// keeps the bootloader data inside the image and reserves nothing.
     pub fn place(&mut self, cursor: u32) -> Result<Placement, Error> {
-        let lsb_offset = align(cursor, 256)?;
-        let image_offset = align(lsb_offset.checked_add(240).ok_or(Error::Overflow)?, 4096)?;
-        let image_end = image_offset
-            .checked_add(self.image_bytes)
-            .ok_or(Error::Overflow)?;
-        let placement = match self.format {
-            Format::Loader(_) => {
-                let bootloader_data_offset = align(image_end, 256)?;
-                let next_offset = bootloader_data_offset
-                    .checked_add(256)
-                    .ok_or(Error::Overflow)?;
-                Placement {
-                    lsb_offset,
-                    image_offset,
-                    bootloader_data_offset,
-                    next_offset,
-                    span_bytes: next_offset - image_offset,
-                }
-            }
-            Format::Segments(segments) => Placement {
-                lsb_offset,
-                image_offset,
-                bootloader_data_offset: image_offset
-                    .checked_add(segments.bootloader_data_offset)
-                    .ok_or(Error::Overflow)?,
-                next_offset: image_end,
-                span_bytes: self.image_bytes,
-            },
+        let embedded_boot_data = match self.format {
+            Format::Loader(_) => None,
+            Format::Segments(segments) => Some(segments.bootloader_data_offset),
         };
+        let placement = Placement::calculate(cursor, self.image_bytes, embedded_boot_data)?;
         self.placement = Some(placement);
         Ok(placement)
     }
