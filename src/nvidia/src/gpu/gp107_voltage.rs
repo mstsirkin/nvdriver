@@ -28,6 +28,7 @@ pub const VID_TRIGGER: u32 = 1 << 31;
 const VID_COUNT: u32 = 0xfff;
 
 pub struct ThermalVid {
+    settle_us: u16,
     period: u32,
     min_uv: u32,
     max_uv: u32,
@@ -73,12 +74,18 @@ impl ThermalVid {
             return Err(invalid());
         }
         Ok(Self {
+            settle_us: u16::try_from(read(0x08)).map_err(|_| invalid())?,
             period,
             min_uv,
             max_uv,
             base_uv,
             scale_uv,
         })
+    }
+
+    /// Voltage Device Table 1.x settle_time_us for the selected PWM regulator.
+    pub fn settle_us(&self) -> u32 {
+        u32::from(self.settle_us)
     }
 
     pub fn expected_duty(&self, uv: u32) -> Result<u32, NvStatus> {
@@ -417,6 +424,7 @@ mod tests {
         let mut output = [0u8; GROUP_BYTES];
         assert_eq!(serialize_groups(&rom, &mut output), Ok(()));
         let vid = ThermalVid::from_groups(&output).unwrap();
+        assert_eq!(vid.settle_us(), 128);
         for (uv, duty) in [(668_750, 59), (706_250, 65), (743_750, 71)] {
             assert_eq!(vid.expected_duty(uv), Ok(duty));
             assert_eq!(vid.readback(160, duty), Ok((duty, uv)));

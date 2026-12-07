@@ -676,6 +676,12 @@ impl BoardGroups {
         let duty = vid.expected_duty(rail.target_uv)?;
         Self::set_logic_voltage(io, transport, rail, packet, voltage_changed)?;
         Self::verify_voltage(io, transport, vid, duty, rail.target_uv)?;
+        // The latched PWM duty establishes when to start the board's analog
+        // settling interval. Only then can the caller request the higher FLL.
+        unsafe extern "C" {
+            fn nv_rs_os_sleep_us(microseconds: u32);
+        }
+        unsafe { nv_rs_os_sleep_us(vid.settle_us()) };
         Ok(duty)
     }
 
