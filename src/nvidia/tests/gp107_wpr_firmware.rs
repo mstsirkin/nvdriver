@@ -104,6 +104,39 @@ fn installed_firmware_builds_a_gp107_shadow_image() {
             assets[2]
         );
     }
+    // Place the same signed boot code after a prefix in the firmware data section.
+    let mut relocated = fecs.clone();
+    let bl = &mut relocated[0];
+    let desc = u32::from_le_bytes(bl[12..16].try_into().unwrap()) as usize;
+    let start = u32::from_le_bytes(bl[16..20].try_into().unwrap()) as usize;
+    bl.copy_within(start..start + 256, start + 256);
+    bl[start..start + 256].fill(0xcc);
+    bl[desc + 8..desc + 12].copy_from_slice(&256u32.to_le_bytes());
+    let mut rebuilt = vec![0xcc; image.len()];
+    gp107_wpr::compose(
+        signature(&relocated),
+        signature(&gpccs),
+        controller,
+        base,
+        &mut rebuilt,
+    )
+    .unwrap();
+    assert!(
+        image == rebuilt,
+        "firmware code offset must select the signed boot instructions"
+    );
+    relocated[0][desc + 8..desc + 12].copy_from_slice(&512u32.to_le_bytes());
+    assert_eq!(
+        gp107_wpr::compose(
+            signature(&relocated),
+            signature(&gpccs),
+            controller,
+            base,
+            &mut rebuilt
+        ),
+        Err(Error::Firmware)
+    );
+
     let sec2_lsb = u32::from_le_bytes(image[0x34..0x38].try_into().unwrap()) as usize;
     let sec2_tail = sec2_lsb + 192;
     let sec2_image =

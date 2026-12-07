@@ -146,20 +146,27 @@ fn graphics(input: GraphicsFirmware<'_>, id: u32) -> Result<Client<'_>, Error> {
         return Err(Error::Firmware);
     };
     let bootloader_size = aligned(word(descriptor, 12)?, 256)?;
+    let code_offset = word(descriptor, 8)?;
     let available = word(input.bootloader, 20)?;
     if bootloader_size == 0
-        || bootloader_size > available
+        || code_offset
+            .checked_add(bootloader_size)
+            .ok_or(Error::Firmware)?
+            > available
         || input.instructions.is_empty()
         || input.data.is_empty()
     {
         return Err(Error::Firmware);
     }
-    let bootloader_end = image_start
+    let code_start = image_start
+        .checked_add(code_offset as usize)
+        .ok_or(Error::Firmware)?;
+    let bootloader_end = code_start
         .checked_add(bootloader_size as usize)
         .ok_or(Error::Firmware)?;
     let bootloader = input
         .bootloader
-        .get(image_start..bootloader_end)
+        .get(code_start..bootloader_end)
         .ok_or(Error::Firmware)?;
     let bootloader_imem_offset = word(descriptor, 0)?
         .checked_mul(256)
