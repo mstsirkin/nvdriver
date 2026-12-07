@@ -536,6 +536,7 @@ pub struct LiveEngine {
     pub arch_mode: EngineArchMode,
     pub bar1_identity_base: u64,
     pascal_userd_bar1: Option<PascalUserdBar1>,
+    bar1_restore_pending: bool,
     pub num_channels: u32,
     /// Top-down internal VRAM allocator (instance blocks, dummy page, runlists).
     pub vram_cursor: u64,
@@ -629,6 +630,7 @@ impl LiveEngine {
             arch_mode: EngineArchMode::VoltaGv100,
             bar1_identity_base: 0,
             pascal_userd_bar1: None,
+            bar1_restore_pending: false,
             num_channels: 0x1000,
             vram_cursor: 0x7_fd00_0000,
             vram_floor: 0x7_e000_0000,
@@ -3072,6 +3074,9 @@ impl LiveEngine {
     #[inline(never)]
     pub fn deactivate(&mut self) -> Result<(), i32> {
         let verified = self.has_gp107_graphics();
+        if self.bar1_restore_pending && !self.pci.is_null() {
+            return self.finish_deactivate(verified);
+        }
         if verified && (!self.active || self.pci.is_null()) {
             return Err(-16);
         }
@@ -3270,13 +3275,21 @@ impl LiveEngine {
                 );
             }
         }
+        self.finish_deactivate(verified)
+    }
+
+    // Once channels and engines are idle, a failed BAR1 restore is retriable
+    // without publishing the engine again or repeating hardware teardown.
+    fn finish_deactivate(&mut self, verified: bool) -> Result<(), i32> {
         if verified {
             if let Err(error) = self.restore_pascal_userd_bar1() {
                 self.golden_shadow.clear_and_free();
                 self.active = false;
+                self.bar1_restore_pending = true;
                 return Err(error);
             }
         }
+        self.bar1_restore_pending = false;
         self.used_runlists = 0;
         self.clear_and_free();
         self.clear_pfifo_pbdma_intrs();
