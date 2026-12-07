@@ -2190,7 +2190,10 @@ impl PreparedFirmware {
         let encoder = match unsafe { EncoderFirmware::request(pci) } {
             Ok(encoder) => Some(encoder),
             Err(-2) => None,
-            Err(error) => return Err(Fatal(error)),
+            Err(error) => {
+                unsafe { nv_rs_bringup_note(pci, 0x4c47_01d0, error as u32) };
+                None
+            }
         };
         let encoder_bytes = encoder.as_ref().and_then(|fw| fw.image.bytes()).map_or(0, <[u8]>::len);
         let owner = allocation.ptr.cast::<ActiveAcrCycle>().as_ptr();
