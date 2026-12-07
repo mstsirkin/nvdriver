@@ -1458,6 +1458,16 @@ int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info 
     if (!owner) return -ENOMEM;
     owner->pci = pci;
     owner->gp107 = ((info->boot0 >> 20) & 0x1ff) == 0x137;
+    /* A previous binding can have left streaming DMA in quarantine. Verify
+     * the PCIe fence even across module reload before publishing a new owner. */
+    if (owner->gp107) {
+        error = nv_rs_pci_quiesce_dma(pci);
+        if (error) {
+            dev_err(nv_rs_pci_device(pci), "GP107 PCIe DMA fence failed at probe (%d)\n", error);
+            kfree(owner);
+            return error;
+        }
+    }
     mutex_init(&owner->operation);
     mutex_init(&owner->runtime_lock);
     mutex_init(&owner->diagnostic_open_lock);

@@ -164,6 +164,14 @@ static void gpu_lifetime(struct nv_rs_pci *pci)
   * This preparation does not issue GPU register writes or publish readiness. */
  struct nv_rs_probe_info info={0x10de,0x1db5,0x10de,0,0x140000a1,0,0x14000000};
  CHECK(!nv_rs_gpu_owner_queue_init());
+ {
+  struct nv_rs_probe_info gp107={0x10de,0x1cba,0x17aa,0x2266,0x137000a1,0,0x13700000};
+  /* EDU has no PCIe Transaction Pending status. A new GP107 owner must
+   * reject this unverifiable fence before acquiring the caller's PCI lease. */
+  error = nv_rs_gpu_owner_create(pci, &gp107, &duplicate);
+  if (error != -ENODEV || duplicate)
+   panic("NV_RS_VM_FAIL GP107 DMA fence at probe: %d", error);
+ }
  CHECK(nv_rs_pci_get(pci));
  CHECK(!nv_rs_gpu_owner_create(pci,&info,&owner));
  CHECK(nv_rs_gpu_owner_pending()==1);
