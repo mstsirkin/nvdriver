@@ -950,6 +950,11 @@ impl Session {
         match result {
             Ok(clock) => Ok(clock),
             Err(error) => {
+                let cleanup = if vfe_touched && !self.transport.has_failed() {
+                    BoardGroups::set_vfe_active(&mut io, &mut self.transport, false)
+                } else {
+                    Ok(())
+                };
                 if self.transport.has_failed() {
                     // The signed transaction checks the saved operating point
                     // after the Falcon is reset and before allowing fallback.
@@ -957,11 +962,6 @@ impl Session {
                     io.note(0x4c47_01b5, error as u32);
                     return Err(StartError::Init(error));
                 }
-                let cleanup = if vfe_touched {
-                    BoardGroups::set_vfe_active(&mut io, &mut self.transport, false)
-                } else {
-                    Ok(())
-                };
                 let cleanup =
                     cleanup.and_then(|()| verify_clock_state(io.aperture.guard, &baseline));
                 if let Err(status) = cleanup {
