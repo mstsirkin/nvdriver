@@ -2457,8 +2457,8 @@ fn try_gp107_signed_runtime(
     let (fb_bytes, debug) = {
         let mut guard = unsafe { lease.lock_register_io()? };
         (
-            nv_rs_core::mmu::vram::read_usable_bytes(|reg| guard.read(reg))?,
-            guard.read(0x8_7408)? & 0x0010_0000 != 0,
+            nv_rs_core::mmu::vram::read_usable_bytes(|reg| gp107_firmware::read_pri_status(&mut guard, reg))?,
+            gp107_firmware::read_pri_status(&mut guard, 0x8_7408)? & 0x0010_0000 != 0,
         )
     };
     let fb_bytes = nv_rs_core::mmu::vram::clamp_vram_bytes(fb_bytes, effective_vram_limit_mb(pci));
