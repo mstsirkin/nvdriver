@@ -4689,9 +4689,9 @@ impl Engine for LiveEngine {
             1 | 9 | 10 => Some(0),
             11..=17 => Some(engine - 5),
             0x13 => Some(1),
-            // The signed GP107 CUDA path has no verified encoder runlist or
-            // firmware setup. Reject encoder allocation before submitting DMA.
-            0x1b..=0x1d if matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp107)) => None,
+            0x1b..=0x1d if matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp107)) => {
+                (engine == 0x1b && self.gp107_graphics.as_ref()?.encoder_ready).then_some(2)
+            }
             0x1b => Some(2),
             0x26 => Some(3),
             0x1c => Some(4),
@@ -5516,7 +5516,7 @@ impl Engine for LiveEngine {
         channel: u32,
         runlist: u32,
         instance: Instance,
-        _class: u32,
+        class: u32,
     ) -> NvStatus {
         if !self.active || self.pci.is_null() {
             return status::OK;
@@ -5587,6 +5587,14 @@ impl Engine for LiveEngine {
         };
         self.pramin_write32(instance.address + 0x210, wfi_lo);
         self.pramin_write32(instance.address + 0x214, wfi_hi);
+        if self.arch_mode == EngineArchMode::Pascal(ChipId::Gp107)
+            && class == nv_rs_core::rmapi::channel::CLASS_NVENC_PASCAL
+            && runlist == 2
+        {
+            // _nv027695rm selects the NVENC0 context slot for engine 0xe97b6c00.
+            self.pramin_write32(instance.address + 0x290, wfi_lo);
+            self.pramin_write32(instance.address + 0x294, wfi_hi);
+        }
         let ramfc_ac = self.pramin_read32(instance.address + 0xac);
         self.pramin_write32(instance.address + 0xac, ramfc_ac | 0x1_0000);
         self.flush_bus();
