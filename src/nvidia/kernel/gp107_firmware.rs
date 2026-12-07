@@ -2027,8 +2027,8 @@ impl From<i32> for Gp107ClockRunError {
 
 pub(crate) struct RuntimeClockBoard(pmu::BoardGroups);
 
-/// Load clock inputs in sleepable context. The board image comes from ACPI
-/// _ROM, so an unusable PCI ROM BAR does not prevent clock setup.
+/// Load clock inputs in sleepable context. Prefer the board ACPI _ROM method and use
+/// the PCI expansion ROM when that method is absent.
 #[inline(never)]
 pub(crate) fn prepare_runtime_clock(
     lease: &GpuLease,
@@ -2045,7 +2045,7 @@ pub(crate) fn prepare_runtime_clock(
     };
     drop(guard);
     let protected = shadow.checked_add(u64::from(PMU_REGION_BYTES)).ok_or(-22)?;
-    let board = unsafe { pmu::BoardGroups::from_acpi(pci, &fuses)? };
+    let board = unsafe { pmu::BoardGroups::from_board_rom(pci, &fuses)? };
     let firmware = unsafe { prepare_image(pci, shadow, protected, debug, Some(registers))? };
     Ok((firmware, RuntimeClockBoard(board)))
 }

@@ -295,39 +295,96 @@ const THERMAL_GROUPS: [ClockGroup; 2] = [
 impl BoardGroups {
     /// Read the board's own legacy image from ACPI before locking its BAR.
     #[inline(never)]
-    pub(super) unsafe fn from_acpi(
+    pub(super) unsafe fn from_board_rom(
         pci: *mut c_void,
         fuses: &gp107_clock_vin::Fuses,
     ) -> Result<Self, i32> {
         unsafe {
-            let mut header = ImageBuffer::allocate(PAGE as usize)?;
-            Self::read_rom(pci, 0, header.bytes_mut())?;
-            let header = header.bytes();
-            if header[..2] != [0x55, 0xaa] {
-                return Err(-22);
-            }
-            let offset = usize::from(u16::from_le_bytes([header[0x18], header[0x19]]));
-            let pcir = header.get(offset..offset + 0x18).ok_or(-22)?;
-            // The board data and measured clock path are for Quadro P2000 Mobile.
-            if pcir[..8] != *b"PCIR\xde\x10\xba\x1c" || pcir[0x14] != 0 {
-                return Err(-95);
-            }
-            let size = usize::from(u16::from_le_bytes([pcir[0x10], pcir[0x11]])) * 512;
-            if !(PAGE as usize..=nv_rs_core::gpu::rom_acpi::CAPACITY).contains(&size) {
-                return Err(-22);
-            }
-            let mut image = ImageBuffer::allocate(size)?;
-            for (index, page) in image.bytes_mut().chunks_mut(PAGE as usize).enumerate() {
-                Self::read_rom(pci, index as u32 * PAGE as u32, page)?;
-            }
+            let image = Self::acquire_board_rom(pci)?;
             let mut voltage = ImageBuffer::allocate(gp107_voltage::GROUP_BYTES)?;
             gp107_voltage::serialize_groups(image.bytes(), voltage.bytes_mut()).map_err(errno)?;
+            gp107_voltage::ThermalVid::from_groups(voltage.bytes()).map_err(errno)?;
             let clock = ClockBoard {
                 groups: Self::make_clock_groups(image.bytes(), fuses)?,
                 rom: image,
             };
             Ok(Self { voltage, clock })
         }
+    }
+
+    unsafe fn acquire_board_rom(pci: *mut c_void) -> Result<ImageBuffer, i32> {
+        unsafe {
+            unsafe extern "C" {
+                fn nv_rs_board_rom_source(
+                    pci: *mut c_void,
+                    device: *mut u16,
+                    acpi: *mut bool,
+                ) -> i32;
+                fn nv_rs_board_pci_rom(
+                    pci: *mut c_void,
+                    dst: *mut u8,
+                    capacity: usize,
+                    copied: *mut usize,
+                ) -> i32;
+            }
+            let mut device = 0;
+            let mut acpi = false;
+            let rc = nv_rs_board_rom_source(pci, &mut device, &mut acpi);
+            if rc != 0 {
+                return Err(rc);
+            }
+            if acpi {
+                let mut header = ImageBuffer::allocate(PAGE as usize)?;
+                Self::read_rom(pci, 0, header.bytes_mut())?;
+                let size = Self::board_rom_size(header.bytes(), device)?;
+                let mut image = ImageBuffer::allocate(size)?;
+                for (index, page) in image.bytes_mut().chunks_mut(PAGE as usize).enumerate() {
+                    Self::read_rom(pci, index as u32 * PAGE as u32, page)?;
+                }
+                if Self::board_rom_size(image.bytes(), device)? != size {
+                    return Err(-22);
+                }
+                Ok(image)
+            } else {
+                let capacity = nv_rs_core::gpu::rom_acpi::CAPACITY;
+                let mut image = ImageBuffer::allocate(capacity)?;
+                let mut copied = 0;
+                let rc =
+                    nv_rs_board_pci_rom(pci, image.bytes_mut().as_mut_ptr(), capacity, &mut copied);
+                if rc != 0 {
+                    return Err(rc);
+                }
+                let bytes = image.bytes().get(..copied).ok_or(-22)?;
+                let size = Self::board_rom_size(bytes, device)?;
+                if size > copied {
+                    return Err(-22);
+                }
+                image.size = size;
+                Ok(image)
+            }
+        }
+    }
+
+    fn board_rom_size(header: &[u8], device: u16) -> Result<usize, i32> {
+        if header.get(..2) != Some(&[0x55, 0xaa]) {
+            return Err(-22);
+        }
+        let offset = header.get(0x18..0x1a).ok_or(-22)?;
+        let offset = usize::from(u16::from_le_bytes([offset[0], offset[1]]));
+        let pcir = header.get(offset..offset + 0x18).ok_or(-22)?;
+        if pcir[..6] != *b"PCIR\xde\x10"
+            || u16::from_le_bytes([pcir[6], pcir[7]]) != device
+            || pcir[0x14] != 0
+        {
+            return Err(-95);
+        }
+        let size = usize::from(u16::from_le_bytes([pcir[0x10], pcir[0x11]])) * 512;
+        if !(PAGE as usize..=nv_rs_core::gpu::rom_acpi::CAPACITY).contains(&size)
+            || offset + 0x18 > size
+        {
+            return Err(-22);
+        }
+        Ok(size)
     }
 
     #[inline(never)]
