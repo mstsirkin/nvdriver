@@ -743,6 +743,11 @@ impl Transport {
             }
             self.retire_reply(io, pending)?;
             self.pending = None;
+            // A command-head error interrupted the previous service pass.
+            // Check for a latched Falcon halt before publishing a new command.
+            if self.interrupt_entry.is_some() && io.interrupt_pass()? {
+                self.pass(io, &mut [])?;
+            }
         }
         if request.len() < 0x10 {
             return Err(NvStatus::INVALID_ARGUMENT);

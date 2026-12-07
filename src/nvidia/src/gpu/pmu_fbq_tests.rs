@@ -894,6 +894,32 @@ fn a_halt_latched_during_payload_retry_precedes_the_retirement_error() {
 }
 
 #[test]
+fn a_halt_after_deferred_retirement_blocks_the_next_doorbell() {
+    use pmu_irq_service::*;
+    let (mut model, mut transport) = ready();
+    transport.interrupt_entry = Some(Gate::running(STATE_INIT_DONE));
+    model.registers.insert(IRQSTAT, BIT_MESSAGE);
+    model.registers.insert(IRQMASK, BIT_MESSAGE | BIT_HALT);
+    model.registers.insert(IRQDEST, BIT_MESSAGE | BIT_HALT);
+    model.registers.insert(MAILBOX0, 0);
+    model.fail_head_after_reply = Some(LPQ_HEAD);
+    model.replies.push((1, 1, 1, 0, 0, 0, 4));
+    let mut request = bootstrap_request(FALCON_FECS, true);
+    assert_eq!(
+        transport.execute(&mut model, &mut request),
+        Err(NvStatus(0x999))
+    );
+    assert!(transport.has_unretired_reply());
+    model.halt_on_pass = Some(2);
+    assert_eq!(
+        transport.execute(&mut model, &mut request),
+        Err(NOT_SUPPORTED)
+    );
+    assert_eq!(model.registers[&LPQ_HEAD], 1);
+    assert!(transport.has_failed());
+}
+
+#[test]
 fn a_read_failure_after_reply_retirement_preserves_the_transport() {
     let (mut model, mut transport) = ready();
     let tail = model.registers[&MSGQ_TAIL];
