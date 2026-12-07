@@ -409,8 +409,6 @@ static int nv_rs_pm_do_resume(struct device *dev)
 
     if (!owner)
         return 0;
-    if (nv_rs_gpu_owner_runtime_lost(owner))
-        return -EIO;
     gpu = nv_rs_gpu_owner_state(owner);
     decision = nv_rs_gpu_pm_resume_begin(gpu, &flags, &gpu_id);
     if (decision < 0)
@@ -423,6 +421,13 @@ static int nv_rs_pm_do_resume(struct device *dev)
     error = pci_enable_device_mem(pdev);
     if (error) {
         dev_err(dev, "pci_enable_device_mem failed on PM resume (%d)\n", error);
+        nv_rs_gpu_pm_resume_finish(gpu);
+        return -EIO;
+    }
+    if (nv_rs_gpu_owner_runtime_lost(owner)) {
+        /* The lost-runtime suspend saved PCI state with Bus Master disabled.
+         * Restore PCI access while keeping the runtime and USERD quarantined. */
+        pci_clear_master(pdev);
         nv_rs_gpu_pm_resume_finish(gpu);
         return -EIO;
     }
