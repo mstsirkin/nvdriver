@@ -1635,7 +1635,7 @@ impl Backend for KernelUvmBackend {
             let page_idx = ((va - range.base) / PAGE_4K) as usize;
             let cpu = unsafe { ptr::read(range.cpu_pages.add(page_idx)) };
             let phys = unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, cpu) };
-            if !tree.map_page_4k(va, phys, false, Protection::ReadWriteAtomic, false) {
+            if phys == 0 || !tree.map_page_4k(va, phys, false, Protection::ReadWriteAtomic, false) {
                 if i > 0 {
                     unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
                 }
