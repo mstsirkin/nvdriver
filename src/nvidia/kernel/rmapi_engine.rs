@@ -5612,8 +5612,21 @@ impl Engine for LiveEngine {
         if sched == u32::MAX {
             return NvStatus(0x65); // NV_ERR_TIMEOUT
         }
+        let nvenc0 = self.arch_mode == EngineArchMode::Pascal(ChipId::Gp107)
+            && class == nv_rs_core::rmapi::channel::CLASS_NVENC_PASCAL
+            && runlist == 2;
         self.wr32(SCHED_DISABLE_REG, sched | rl_bit);
-        self.wr32(RUNLIST_PREEMPT_REG, rl_bit);
+        if nvenc0 {
+            let disabled = self.rd32(SCHED_DISABLE_REG);
+            if disabled == u32::MAX || disabled >> 20 == 0xbad || disabled & rl_bit == 0 {
+                return status::INVALID_STATE;
+            }
+            if let Err(st) = self.pci_write32_checked(RUNLIST_PREEMPT_REG, rl_bit) {
+                return st;
+            }
+        } else {
+            self.wr32(RUNLIST_PREEMPT_REG, rl_bit);
+        }
         let mut preempted = false;
         for _ in 0..50_000 {
             let v = self.rd32(RUNLIST_PREEMPT_REG);
@@ -5666,16 +5679,25 @@ impl Engine for LiveEngine {
         } else {
             ((ctx_phys as u32) & !0xfff, ((ctx_phys >> 32) as u32) & 0xff)
         };
+        if nvenc0 {
+            // _nv027695rm selects the NVENC0 context slot for engine 0xe97b6c00.
+            // Keep scheduling disabled on an ambiguous write to either half.
+            let slot = instance.address + 0x290;
+            let pointer = u64::from(wfi_lo) | (u64::from(wfi_hi) << 32);
+            if let Err((st, _)) = self.pramin_write64_checked(slot, pointer) {
+                return st;
+            }
+            if let Err(st) = self.flush_bus_checked() {
+                return st;
+            }
+            match self.pramin_read64_checked(slot) {
+                Ok(value) if value == pointer => {}
+                Ok(_) => return status::INVALID_STATE,
+                Err(st) => return st,
+            }
+        }
         self.pramin_write32(instance.address + 0x210, wfi_lo);
         self.pramin_write32(instance.address + 0x214, wfi_hi);
-        if self.arch_mode == EngineArchMode::Pascal(ChipId::Gp107)
-            && class == nv_rs_core::rmapi::channel::CLASS_NVENC_PASCAL
-            && runlist == 2
-        {
-            // _nv027695rm selects the NVENC0 context slot for engine 0xe97b6c00.
-            self.pramin_write32(instance.address + 0x290, wfi_lo);
-            self.pramin_write32(instance.address + 0x294, wfi_hi);
-        }
         let ramfc_ac = self.pramin_read32(instance.address + 0xac);
         self.pramin_write32(instance.address + 0xac, ramfc_ac | 0x1_0000);
         self.flush_bus();
