@@ -1323,6 +1323,9 @@ impl ClockHardware {
         if self.raised {
             return Ok(());
         }
+        if self.has_pending_rollback() && !self.can_retry_rollback(transport) {
+            return Err(gp107_boost::RESET_REQUIRED);
+        }
         self.restore(io, transport)?;
         let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] = self
             .packet
