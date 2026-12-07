@@ -178,6 +178,17 @@ if systemctl is-active --quiet nvidia-persistenced 2>/dev/null; then
   PERSISTENCED_WAS_ACTIVE=1
 fi
 sudo systemctl stop nvidia-persistenced 2>/dev/null || true
+# A live GP107 runtime holds a module reference until its verified teardown.
+for prepare in /sys/bus/pci/drivers/nvidia_rs/[0-9a-f][0-9a-f][0-9a-f][0-9a-f]:*/prepare_remove; do
+  [ -e "$prepare" ] || continue
+  if ! printf '1\n' | sudo tee "$prepare" >/dev/null; then
+    echo "Could not prepare ${prepare%/prepare_remove} for removal." >&2
+    if [ "$PERSISTENCED_WAS_ACTIVE" = "1" ]; then
+      sudo systemctl start nvidia-persistenced
+    fi
+    exit 1
+  fi
+done
 for f in /dev/nvidia[0-9]* /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-modeset; do
   if mountpoint -q "$f" 2>/dev/null; then sudo umount "$f" 2>/dev/null || true; fi
 done
