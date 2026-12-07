@@ -3326,7 +3326,7 @@ static int __init nv_rs_drm_init(void)
 	u32 count, i;
 	int ret;
 
-#if !IS_ENABLED(CONFIG_DRM_FBDEV_EMULATION) || \
+#if !IS_ENABLED(CONFIG_DRM_FBDEV_EMULATION) || !defined(NV_RS_HAVE_DRM_IOSYS_MAP) || \
     (!defined(NV_RS_USE_DRM_FBDEV_TTM) && !defined(NV_RS_USE_DRM_FBDEV_GENERIC))
 	if (modeset && fbdev) {
 		pr_err("nvidia_rs_drm: fbdev emulation requested but no kernel helper is available\n");
