@@ -2784,6 +2784,10 @@ impl<A: RmAlloc> Table<A> {
         (low_mult, med_mult, high_mult)
     }
 
+    fn standalone_entry(encoder: bool, count: usize, rm_group: u32) -> bool {
+        encoder && count == 1 && rm_group != 0
+    }
+
     fn emit_runlist_group(
         &self,
         engine: &mut dyn Engine,
@@ -2797,13 +2801,9 @@ impl<A: RmAlloc> Table<A> {
             .filter(listed)
             .count();
         let (timeout, scale) = Self::encode_timeslice(group.timeslice_us);
-        let standalone = count == 1
-            && engine.uses_gp107_ramfc(gpu)
-            && engine.engine_runlist(gpu, 0x1b) == Some(runlist)
-            && self
-                .members(group.client, group.handle)
-                .filter(listed)
-                .any(|ch| ch.rm_group != 0);
+        let encoder = engine.uses_gp107_ramfc(gpu) && engine.engine_runlist(gpu, 0x1b) == Some(runlist);
+        let standalone = self.members(group.client, group.handle).filter(listed).next()
+            .is_some_and(|ch| Self::standalone_entry(encoder, count, ch.rm_group));
         if !standalone {
             let result = engine.runlist_group(
                 gpu,
@@ -3092,7 +3092,7 @@ impl<A: RmAlloc> Table<A> {
                     continue;
                 }
                 ch_count += 1;
-                standalone = encoder && ch_count == 1 && ch.rm_group != 0;
+                standalone = Self::standalone_entry(encoder, ch_count, ch.rm_group);
                 if scratch_ok {
                     let Some(entry) = image::runlist_entry_with_aperture(
                         ch.userd,
