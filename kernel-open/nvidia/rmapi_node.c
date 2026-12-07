@@ -48,6 +48,7 @@
 #include <linux/uaccess.h>
 #include <linux/workqueue.h>
 #include <linux/vmalloc.h>
+#include <linux/xarray.h>
 #ifdef CONFIG_X86
 #include <asm/cpufeature.h>
 #include <asm/processor.h>
@@ -547,7 +548,6 @@ struct nv_rs_rmapi_gpu_node {
     char name[32];
     char bdf[32];
     bool live;
-    bool dma_retired;
     bool pascal_userd_gpu;
     bool userd_runtime_live;
     bool userd_pm_lost;
@@ -582,6 +582,9 @@ static DECLARE_WAIT_QUEUE_HEAD(nv_rs_rmapi_owner_wq);
 /* Indexed by the minor number the Rust table gave the GPU; guarded by nv_rs_rmapi_lock. */
 static struct nv_rs_rmapi_gpu_node nv_rs_rmapi_gpu_nodes[NV_RS_RMAPI_MAX_GPUS];
 static DEFINE_SPINLOCK(nv_rs_rmapi_gpu_dev_lock);
+/* A hardware GPU ID must never fall back to synthetic identity DMA, even
+ * when another GPU has reused its minor. Entries live until module exit. */
+static DEFINE_XARRAY(nv_rs_rmapi_dma_device_ids);
 static DEFINE_MUTEX(nv_rs_rmapi_alloc_lock);
 /* Revoke serializes zaps and keeps file contexts alive across the unlocked zap.
  * mmap/fault take only USERD then allocation lock, never the revoke or RM lock. */
@@ -2067,22 +2070,9 @@ bool nv_rs_rmapi_gpu_device_live(u32 gpu_id, struct device *dev)
     return live;
 }
 
-bool nv_rs_rmapi_gpu_dma_retired(u32 gpu_id)
+bool nv_rs_rmapi_gpu_requires_dma_device(u32 gpu_id)
 {
-    unsigned long flags;
-    bool retired = false;
-    int i;
-
-    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
-    for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
-        if (nv_rs_rmapi_gpu_nodes[i].dma_retired &&
-            nv_rs_rmapi_gpu_nodes[i].gpu_id == gpu_id) {
-            retired = true;
-            break;
-        }
-    }
-    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
-    return retired;
+    return xa_load(&nv_rs_rmapi_dma_device_ids, gpu_id) != NULL;
 }
 
 unsigned int nv_rs_rmapi_gpu_dma_bits(u32 gpu_id)
@@ -3932,7 +3922,7 @@ u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out)
     }
     if (!dev) {
         /* Synthetic GPUs can use identity addresses. A removed PCI device cannot. */
-        if (nv_rs_rmapi_gpu_dma_retired(gpu_id)) {
+        if (nv_rs_rmapi_gpu_requires_dma_device(gpu_id)) {
             mutex_unlock(&nv_rs_rmapi_alloc_lock);
             return NV_RS_STATUS_INVALID_ARGUMENT;
         }
@@ -4102,7 +4092,7 @@ u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 cou
     }
     if (!dev) {
         /* Synthetic GPUs can use identity addresses. A removed PCI device cannot. */
-        if (nv_rs_rmapi_gpu_dma_retired(gpu_id)) {
+        if (nv_rs_rmapi_gpu_requires_dma_device(gpu_id)) {
             mutex_unlock(&nv_rs_rmapi_alloc_lock);
             return NV_RS_STATUS_INVALID_ARGUMENT;
         }
@@ -6505,11 +6495,18 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
 {
     struct nv_rs_rmapi_gpu gpu;
     struct nv_rs_rmapi_gpu_node *node;
+    u32 gpu_id;
     int minor, result;
     if (!nv_rs_rmapi_state)
         return -ENODEV;
     if (!desc)
         return -EINVAL;
+    gpu_id = ((desc->domain & 0xffffU) << 16) | ((u32)desc->bus << 8) | desc->slot;
+    if (desc->dev) {
+        result = xa_err(xa_store(&nv_rs_rmapi_dma_device_ids, gpu_id, xa_mk_value(1), GFP_KERNEL));
+        if (result)
+            return result;
+    }
     gpu = (struct nv_rs_rmapi_gpu){
         .domain = desc->domain, .bus = desc->bus,
         .slot = desc->slot, .function = desc->function,
@@ -6546,7 +6543,6 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
     node->minor_index = minor;
     {
         unsigned long flags;
-        u32 gpu_id = (((u32)gpu.domain & 0xffffU) << 16) | ((u32)gpu.bus << 8) | (u32)gpu.slot;
 #ifdef CONFIG_PCI
         struct pci_dev *pdev = (desc->dev && dev_is_pci(desc->dev)) ? to_pci_dev(desc->dev) : NULL;
 #else
@@ -6559,7 +6555,6 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         node->dev = desc->dev;
         node->pdev = pdev;
         node->gpu_id = gpu_id;
-        node->dma_retired = false;
         node->boot0 = desc->boot0;
         node->dma_bits = desc->dma_bits ? desc->dma_bits
                                         : nv_rs_uvm_dma_bits_for_boot0(desc->boot0);
@@ -6822,7 +6817,6 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
         unsigned long flags;
         spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
         nv_rs_rmapi_gpu_nodes[minor].live = false;
-        nv_rs_rmapi_gpu_nodes[minor].dma_retired = dma_retirement.dev != NULL;
         dev = nv_rs_rmapi_gpu_nodes[minor].dev ? get_device(nv_rs_rmapi_gpu_nodes[minor].dev) : NULL;
         nv_rs_rmapi_gpu_nodes[minor].dev = NULL;
         nv_rs_rmapi_gpu_nodes[minor].pdev = NULL;
@@ -7345,6 +7339,7 @@ void nv_rs_rmapi_node_exit(void)
     mutex_lock(&nv_rs_sysmem_pool_lock);
     nv_rs_sysmem_pool_release_storage();
     mutex_unlock(&nv_rs_sysmem_pool_lock);
+    xa_destroy(&nv_rs_rmapi_dma_device_ids);
     kvfree(nv_rs_rmapi_state);
     nv_rs_rmapi_state = NULL;
     if (atomic64_read(&nv_rs_rmapi_kvalloc_live) != 0)
