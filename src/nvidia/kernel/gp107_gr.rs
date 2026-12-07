@@ -417,7 +417,7 @@ impl Topology {
             guard.write(target, value)?;
         }
         for register in [0x408850, 0x408958] {
-            let value = guard.read(register)?;
+            let value = super::gp107_firmware::read_pri_status(guard, register)?;
             guard.write(register, (value & !0xf) | self.rops)?;
         }
         guard.write(0x4181d0, pes)?;
