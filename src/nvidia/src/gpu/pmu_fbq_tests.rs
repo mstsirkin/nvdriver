@@ -758,6 +758,7 @@ fn transient_reply_payload_read_failure_is_retried_after_tail_advance() {
     );
     assert_eq!(model.registers[&MSGQ_TAIL], (tail + 1) % ELEMENTS);
     assert_eq!(model.fail_payload_reads, 0);
+    assert_eq!(request[0x10], 0x77);
     assert!(!transport.has_failed());
 }
 
