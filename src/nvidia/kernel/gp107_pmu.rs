@@ -692,8 +692,11 @@ impl BoardGroups {
     ) -> Result<(), NvStatus> {
         let start = io.clock.monotonic_ns();
         loop {
-            if Self::read_vid(io, vid) == Ok((duty, uv)) {
-                return Ok(());
+            match Self::read_vid(io, vid) {
+                Ok(observed) if observed == (duty, uv) => return Ok(()),
+                Err(IO_ERROR) => return Err(IO_ERROR),
+                // The PWM trigger can remain set while a new duty is latching.
+                _ => {}
             }
             if io.clock.monotonic_ns().wrapping_sub(start) >= DEADLINE_NS {
                 return Err(pmu_ls_start::TIMEOUT);
