@@ -1029,7 +1029,9 @@ impl Session {
                     cleanup.and_then(|()| verify_clock_state(io.aperture.guard, &baseline));
                 if let Err(status) = cleanup {
                     io.note(0x4c47_01b6, status.0);
-                    return Err(StartError::Stop(errno(status)));
+                    // Reset the Falcon and let the outer transaction verify its
+                    // original clock baseline before releasing the reservation.
+                    self.reset_on_stop = true;
                 }
                 io.note(0x4c47_01b5, error as u32);
                 Err(StartError::Init(error))
