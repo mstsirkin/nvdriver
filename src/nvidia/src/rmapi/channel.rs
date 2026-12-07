@@ -2830,8 +2830,7 @@ impl<A: RmAlloc> Table<A> {
             engine.uses_gp107_ramfc(gpu) && engine.engine_runlist(gpu, 0x1b) == Some(runlist);
         let standalone = self
             .members(group.client, group.handle)
-            .filter(listed)
-            .next()
+            .find(listed)
             .is_some_and(|ch| Self::standalone_entry(encoder, count, ch.rm_group));
         if !standalone {
             let result = engine.runlist_group(
