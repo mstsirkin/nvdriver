@@ -4509,9 +4509,9 @@ impl<A: RmAlloc> Table<A> {
             };
             if ch.retire_pending && ch.gpu == gpu && ch.runlist == runlist {
                 if engine.uses_gp107_ramfc(gpu)
-                    && !ch
+                    && (engine.disable(gpu, ch.id) != status::OK || !ch
                         .retire_group
-                        .is_some_and(|id| engine.preempt_group(gpu, id, true, None) == status::OK)
+                        .is_some_and(|id| engine.preempt_group(gpu, id, true, None) == status::OK))
                 {
                     continue;
                 }
@@ -4709,7 +4709,7 @@ impl<A: RmAlloc> Table<A> {
             // The teardown table of `_nv028267rm` (`.rodata+0x4c5a930`), in its order:
             // disable, group preempt with its wait, runlist removal, the flush, the status
             // snapshot, the unbind; then the bus flush at its exit.
-            let _ = engine.disable(gpu, id);
+            let disable_confirmed = engine.disable(gpu, id) == status::OK || !gp107;
             if let Some(channel) = self.channels[index].as_mut() {
                 channel.enabled = false;
                 channel.enable_staged = false;
@@ -4718,6 +4718,7 @@ impl<A: RmAlloc> Table<A> {
                 preempt_confirmed |= engine.preempt_group(gpu, group_id, true, None) == status::OK;
                 engine.bus_flush(gpu);
             }
+            preempt_confirmed &= disable_confirmed;
             if on_runlist {
                 if engine.runlist_wait(gpu, runlist) == status::OK {
                     if let Some(channel) = self.channels[index].as_mut() {
