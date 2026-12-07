@@ -9291,6 +9291,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 entry.kind == Kind::Subdevice && self.engine.uses_gp107_ramfc(entry.gpu_id)
             })
         {
+            // RM serializes close/free and PERF_BOOST through the same node
+            // mutex until each synchronous clock request completes. A live
+            // boost session therefore processes this destroy before handle
+            // reuse. Once stopping, the runtime owns all remaining releases.
             let _ = self.engine.gp107_cuda_boost(
                 entry.gpu_id,
                 object.client,
