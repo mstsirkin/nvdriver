@@ -191,7 +191,7 @@ impl GoldenInit {
             guard.write(word(&record[..4]), word(&record[8..]))?;
         }
         wait_graphics(guard, GR_STATUS, 1)?;
-        let saved_timeout = guard.read(IDLE_TIMEOUT)?;
+        let saved_timeout = super::gp107_firmware::read_pri_status(guard, IDLE_TIMEOUT)?;
         guard.write(IDLE_TIMEOUT, 0)?;
         let setup = topology
             .program_context_buffers(guard, buffer_base)
