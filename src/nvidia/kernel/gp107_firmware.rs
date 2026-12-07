@@ -1684,7 +1684,7 @@ fn reset_context_switch(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
         unsafe { nv_rs_os_busy_us(10) };
         masked_write(guard, CONTEXT_RESET, 0x700, 0x700)?;
         unsafe { nv_rs_os_busy_us(10) };
-        let readback = guard.read(CONTEXT_RESET)?;
+        let readback = read_pri_status(guard, CONTEXT_RESET)?;
         unsafe { nv_rs_bringup_note(guard.pci_token(), 0x4c47_006c, readback) };
         if readback & 0x770 != 0x770 {
             return Err(-5);
