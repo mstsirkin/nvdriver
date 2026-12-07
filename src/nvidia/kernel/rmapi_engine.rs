@@ -2670,7 +2670,7 @@ impl LiveEngine {
         if (self.rd32(eng_rl_reg) & (1 << 20)) != 0 {
             let mut cleared = false;
             for _ in 0..50_000 {
-                let v = self.rd32(eng_rl_reg);
+                let v = self.runlist_status(eng_rl_reg);
                 if v == u32::MAX {
                     break;
                 }
@@ -2698,7 +2698,7 @@ impl LiveEngine {
         if (self.rd32(eng_rl_reg) & (1 << 20)) != 0 {
             let mut cleared = false;
             for _ in 0..50_000 {
-                let v = self.rd32(eng_rl_reg);
+                let v = self.runlist_status(eng_rl_reg);
                 if v == u32::MAX {
                     break;
                 }
@@ -3564,6 +3564,14 @@ impl LiveEngine {
                 && self.read_pascal_register(BAR1_BLOCK) == Some(binding.previous_block)
                 && self.read_pascal_register(BAR1_USERD_BASE) == Some(binding.previous_userd)
         })
+    }
+
+    fn runlist_status(&self, register: u64) -> u32 {
+        if self.has_gp107_graphics() {
+            self.read_pascal_register(register as u32).unwrap_or(u32::MAX)
+        } else {
+            self.rd32(register)
+        }
     }
 
     fn read_pci_checked(&self, reg: u64) -> Option<u32> {
@@ -5208,7 +5216,7 @@ impl Engine for LiveEngine {
         }
         let eng_rl_reg = 0x2284u64 + 8 * u64::from(runlist);
         let cleared = runlist_wait_loop(
-            || self.rd32(eng_rl_reg),
+            || self.runlist_status(eng_rl_reg),
             || unsafe { nv_rs_os_busy_us(1) },
         );
         if cleared {
@@ -5226,7 +5234,7 @@ impl Engine for LiveEngine {
         let rl = runlist as usize;
         if self.runlist_pending[rl][0] || self.runlist_pending[rl][1] {
             let eng_rl_reg = 0x2284u64 + 8 * u64::from(runlist);
-            let v = self.rd32(eng_rl_reg);
+            let v = self.runlist_status(eng_rl_reg);
             if v == u32::MAX || (v & (1 << 20)) != 0 {
                 return NvStatus(0x65);
             }
@@ -5395,24 +5403,24 @@ impl Engine for LiveEngine {
         let idx = usize::from(self.runlist_flip[rl]);
         let buf = self.runlist_bufs[rl][idx];
         self.flush_bus();
-        self.wr32(RUNLIST_BASE_REG, (buf >> 12) as u32);
-        self.wr32(RUNLIST_SUBMIT_REG, (runlist << 20) | self.runlist_entries);
-        // `_nv028101rm` (slot +0x1e0): wait for NV_PFIFO_ENG_RUNLIST(rl) PENDING (bit 20) to
-        // clear before returning, so subsequent CCSR unbind (`0x800000 + 8*ch = 0`) never races
-        // with PFIFO runlist parsing and raises NV_PFIFO_INTR_0_BIND_ERROR (0x2100 bit 0).
-        let eng_rl_reg = 0x2284u64 + 8 * u64::from(runlist);
-        let mut cleared = false;
-        for _ in 0..50_000 {
-            let v = self.rd32(eng_rl_reg);
-            if v == u32::MAX {
-                break;
+        let base = (buf >> 12) as u32;
+        let submit = (runlist << 20) | self.runlist_entries;
+        let gp107 = self.has_gp107_graphics();
+        if gp107 {
+            if self.write_pascal_register(RUNLIST_BASE_REG, base).is_err()
+                || self.write_pascal_register(RUNLIST_SUBMIT_REG, submit).is_err()
+            {
+                return status::INVALID_STATE;
             }
-            if v & (1 << 20) == 0 {
-                cleared = true;
-                break;
-            }
-            unsafe { nv_rs_os_busy_us(1) };
+        } else {
+            self.wr32(RUNLIST_BASE_REG, base);
+            self.wr32(RUNLIST_SUBMIT_REG, submit);
         }
+        let eng_rl_reg = 0x2284u64 + 8 * u64::from(runlist);
+        let cleared = runlist_wait_loop(
+            || self.runlist_status(eng_rl_reg),
+            || unsafe { nv_rs_os_busy_us(1) },
+        );
         if cleared {
             self.runlist_pending[rl] = [false; 2];
         } else {
