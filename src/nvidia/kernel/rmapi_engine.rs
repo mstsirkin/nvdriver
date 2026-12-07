@@ -4093,7 +4093,7 @@ impl LiveEngine {
                 unsafe { nv_rs_bringup_note(pci, 0x4c47_0074, error as u32) };
                 // On an uncertain rollback, abort before publishing the engine.
                 if graphics.is_some() || self.has_pascal_userd_bar1() {
-                    let _ = self.restore_pascal_userd_bar1();
+                    self.bar1_restore_pending = self.restore_pascal_userd_bar1().is_err();
                     self.pci = core::ptr::null_mut();
                     if self.pascal_userd_bar1.is_none() {
                         self.gpu_id = 0;
@@ -4108,7 +4108,7 @@ impl LiveEngine {
             // of them before publishing a graphics engine with missing queues.
             let lowest = (self.vram_cursor & !0xfff).checked_sub(bytes);
             if lowest.is_none_or(|address| address < self.vram_floor.max(0x1000)) {
-                let _ = self.restore_pascal_userd_bar1();
+                self.bar1_restore_pending = self.restore_pascal_userd_bar1().is_err();
                 self.pci = core::ptr::null_mut();
                 if self.pascal_userd_bar1.is_none() {
                     self.gpu_id = 0;
@@ -5926,12 +5926,17 @@ impl LiveEnginePool {
         // check that the old BAR1 registers have already been restored.
         if let Some(engine) = self.engines.iter_mut().find(|e| e.gpu_id == gpu_id && e.has_pascal_userd_bar1()) {
             engine.pci = pci;
-            let restored = engine.pascal_userd_registers_restored() && engine.flush_pascal_bar1().is_ok();
+            let restored = if engine.bar1_restore_pending {
+                engine.restore_pascal_userd_bar1().is_ok()
+            } else {
+                engine.pascal_userd_registers_restored() && engine.flush_pascal_bar1().is_ok()
+            };
             engine.pci = core::ptr::null_mut();
             if !restored {
                 return Err(-16);
             }
             engine.pascal_userd_bar1 = None;
+            engine.bar1_restore_pending = false;
             engine.gpu_id = 0;
         }
         let engine = self.engines.iter_mut().find(|e| !e.active && !e.has_pascal_userd_bar1() && !e.has_gp107_graphics()).ok_or(-28)?;
