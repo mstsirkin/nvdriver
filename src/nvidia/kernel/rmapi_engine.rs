@@ -538,6 +538,7 @@ pub struct LiveEngine {
     pub bar1_identity_base: u64,
     pascal_userd_bar1: Option<PascalUserdBar1>,
     bar1_restore_pending: bool,
+    drain_pending: bool,
     pub num_channels: u32,
     /// Top-down internal VRAM allocator (instance blocks, dummy page, runlists).
     pub vram_cursor: u64,
@@ -632,6 +633,7 @@ impl LiveEngine {
             bar1_identity_base: 0,
             pascal_userd_bar1: None,
             bar1_restore_pending: false,
+            drain_pending: false,
             num_channels: 0x1000,
             vram_cursor: 0x7_fd00_0000,
             vram_floor: 0x7_e000_0000,
@@ -3086,7 +3088,7 @@ impl LiveEngine {
         if self.bar1_restore_pending && !self.pci.is_null() {
             return self.finish_deactivate(verified);
         }
-        if verified && (!self.active || self.pci.is_null()) {
+        if verified && ((!self.active && !self.drain_pending) || self.pci.is_null()) {
             return Err(-16);
         }
         let mut drained = true;
@@ -3095,7 +3097,7 @@ impl LiveEngine {
         self.restore_bar1_extended_pde1();
         self.disable_replayable_fault_buffer();
         self.disarm_pgraph_irq();
-        if self.active && !self.pci.is_null() {
+        if (self.active || self.drain_pending) && !self.pci.is_null() {
             // Exact `_nv028267rm` teardown order (0x20 -> 0x10 -> 0x08/0x04 -> 0x01):
             // 1. Disable all channels ever bound/enabled (`0x800004 + 8*ch |= 0x800`).
             for &ch in self.tracked_channels.as_slice() {
@@ -3171,6 +3173,7 @@ impl LiveEngine {
             if verified && !drained {
                 self.golden_shadow.clear_and_free();
                 self.active = false;
+                self.drain_pending = true;
                 return Err(-5);
             }
             // 4. Unbind all channels ever bound (`_nv027719rm`: `0x800000 + 8*ch = 0`).
@@ -3180,6 +3183,7 @@ impl LiveEngine {
                 if verified && (!unbound || self.read_pascal_register(reg as u32) != Some(0)) {
                     self.golden_shadow.clear_and_free();
                     self.active = false;
+                self.drain_pending = true;
                     return Err(-5);
                 }
             }
@@ -3247,6 +3251,7 @@ impl LiveEngine {
             if verified && idle != status::OK {
                 self.golden_shadow.clear_and_free();
                 self.active = false;
+                self.drain_pending = true;
                 return Err(-5);
             }
         }
@@ -3284,6 +3289,7 @@ impl LiveEngine {
                 );
             }
         }
+        self.drain_pending = false;
         self.finish_deactivate(verified)
     }
 
@@ -6031,7 +6037,13 @@ impl LiveEnginePool {
         }
         for eng in self.engines.iter_mut() {
             if eng.gpu_id == gpu_id && (eng.active || !eng.pci.is_null()) {
-                eng.deactivate()?;
+                let result = eng.deactivate();
+                if result.is_err() && eng.drain_pending {
+                    // Retry once with the worker's current lease before handing off quarantine.
+                    eng.deactivate()?;
+                } else {
+                    result?;
+                }
             }
         }
         Ok(())
