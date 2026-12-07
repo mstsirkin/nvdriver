@@ -3728,6 +3728,9 @@ impl<A: RmAlloc> Table<A> {
             group.compute_preemption_unverified = mode_unverified;
             group.compute_preemption_restore_pending |= restore_failed || mode_unverified;
         }
+        if result == status::OK && group.compute_preemption_restore_pending && !mode_unverified {
+            return self.restore_gp107_enables(engine, client, group.handle);
+        }
         result
     }
 
