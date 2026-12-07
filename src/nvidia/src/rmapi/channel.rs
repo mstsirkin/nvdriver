@@ -4527,7 +4527,8 @@ impl<A: RmAlloc> Table<A> {
                     if group.handle == 0 {
                         *slot = None;
                         engine.method_buffers_free(gpu, group_id);
-                    } else if restore_enables && group.compute_preemption_restore_pending
+                    } else if restore_enables
+                        && group.compute_preemption_restore_pending
                         && !group.compute_preemption_unverified
                     {
                         let _ = self.restore_gp107_enables(engine, group.client, group.handle);
@@ -4716,7 +4717,9 @@ impl<A: RmAlloc> Table<A> {
                     let (rm_st, _, submit_attempted) =
                         self.submit_runlist_internal(engine, gpu, runlist);
                     if rm_st == status::OK {
-                        self.finalize_retired_on_runlist_with(engine, memory_os, gpu, runlist, true);
+                        self.finalize_retired_on_runlist_with(
+                            engine, memory_os, gpu, runlist, true,
+                        );
                     } else {
                         removal_confirmed = false;
                         if !submit_attempted {
@@ -5408,7 +5411,11 @@ mod unit_tests {
                 enable_staged: false,
                 context_bound: false,
                 va_space_identity: 0,
-                page_directory: PageDir { address: 0, entries: 0, sysmem: false },
+                page_directory: PageDir {
+                    address: 0,
+                    entries: 0,
+                    sysmem: false,
+                },
                 uvm_stop_pending: false,
                 restore_enable_pending: false,
                 rm_group: 0,
@@ -5743,7 +5750,11 @@ mod unit_tests {
             enable_staged: false,
             context_bound: false,
             va_space_identity: 0,
-            page_directory: PageDir { address: 0, entries: 0, sysmem: false },
+            page_directory: PageDir {
+                address: 0,
+                entries: 0,
+                sysmem: false,
+            },
             uvm_stop_pending: false,
             restore_enable_pending: false,
             rm_group: 0,
@@ -5782,8 +5793,13 @@ mod unit_tests {
         engine.gp107_ramfc = true;
         let slot = table.channels.alloc_slot().unwrap();
         table.channels[slot] = Some(Channel {
-            client: 0, group: 0, handle: 0, id: 7, retire_pending: true,
-            retire_group: Some(1), ..table.channel(client, channel).unwrap()
+            client: 0,
+            group: 0,
+            handle: 0,
+            id: 7,
+            retire_pending: true,
+            retire_group: Some(1),
+            ..table.channel(client, channel).unwrap()
         });
         engine.fail = Some(("unbind", status::INVALID_STATE));
         table.reap_retired_channels(&mut engine, 0, 0);
@@ -5801,13 +5817,22 @@ mod unit_tests {
         seed_group_and_channel(&mut table, client, group, channel);
         let slot = table.channels.alloc_slot().unwrap();
         table.channels[slot] = Some(Channel {
-            client: 0, group: 0, handle: 0, id: 7, retire_pending: true,
-            retire_group: Some(1), ..table.channel(client, channel).unwrap()
+            client: 0,
+            group: 0,
+            handle: 0,
+            id: 7,
+            retire_pending: true,
+            retire_group: Some(1),
+            ..table.channel(client, channel).unwrap()
         });
         let slot = table.objects.alloc_slot().unwrap();
         table.objects[slot] = Some(Object {
-            client, handle: 9, channel, class: CLASS_COMPUTE_PASCAL_B,
-            engine_descriptor: ENGDESC_GR0, engine: ENGINE_GR0,
+            client,
+            handle: 9,
+            channel,
+            class: CLASS_COMPUTE_PASCAL_B,
+            engine_descriptor: ENGDESC_GR0,
+            engine: ENGINE_GR0,
         });
         let mut engine = ScheduleRetryEngine::new(None);
         engine.preemption_mode = Some(ComputePreemptMode::Wfi);
@@ -5815,10 +5840,16 @@ mod unit_tests {
         put(&mut params, 0, 1);
         put(&mut params, 4, group);
         put(&mut params, 12, 1);
-        assert_eq!(table.set_gp107_compute_preemption(&mut engine, 0, client, &params), status::INVALID_STATE);
+        assert_eq!(
+            table.set_gp107_compute_preemption(&mut engine, 0, client, &params),
+            status::INVALID_STATE
+        );
         assert!(engine.preemption_ops.is_empty());
         table.reap_retired_channels(&mut engine, 0, 0);
-        assert_eq!(table.set_gp107_compute_preemption(&mut engine, 0, client, &params), status::OK);
+        assert_eq!(
+            table.set_gp107_compute_preemption(&mut engine, 0, client, &params),
+            status::OK
+        );
         assert_eq!(engine.preemption_mode, Some(ComputePreemptMode::Cta));
     }
 
@@ -5831,18 +5862,37 @@ mod unit_tests {
         engine.gp107_ramfc = true;
         let slot = table.channels.alloc_slot().unwrap();
         table.channels[slot] = Some(Channel {
-            client: 0, group: 0, handle: 0, id: 7, retire_pending: true,
-            retire_group: Some(1), ..table.channel(client, channel).unwrap()
+            client: 0,
+            group: 0,
+            handle: 0,
+            id: 7,
+            retire_pending: true,
+            retire_group: Some(1),
+            ..table.channel(client, channel).unwrap()
         });
         let state = table.group_mut(client, group).unwrap();
         state.in_use = true;
         state.schedule_pending = true;
         state.compute_preemption_restore_pending = true;
-        table.channel_mut(client, channel).unwrap().restore_enable_pending = true;
-        assert_eq!(table.schedule(&mut engine, &DummyResolver, client, group, &[1, 0, 1]), status::OK);
+        table
+            .channel_mut(client, channel)
+            .unwrap()
+            .restore_enable_pending = true;
+        assert_eq!(
+            table.schedule(&mut engine, &DummyResolver, client, group, &[1, 0, 1]),
+            status::OK
+        );
         assert!(!engine.log.iter().any(|s| s.starts_with("enable ")));
-        assert!(table.group(client, group).unwrap().compute_preemption_restore_pending);
-        assert_eq!(table.schedule(&mut engine, &DummyResolver, client, group, &[1, 0, 0]), status::OK);
+        assert!(
+            table
+                .group(client, group)
+                .unwrap()
+                .compute_preemption_restore_pending
+        );
+        assert_eq!(
+            table.schedule(&mut engine, &DummyResolver, client, group, &[1, 0, 0]),
+            status::OK
+        );
         assert!(engine.log.iter().any(|s| s == "enable ch=2"));
     }
 
@@ -6342,7 +6392,11 @@ mod unit_tests {
             enable_staged: false,
             context_bound: false,
             va_space_identity: 0,
-            page_directory: PageDir { address: 0, entries: 0, sysmem: false },
+            page_directory: PageDir {
+                address: 0,
+                entries: 0,
+                sysmem: false,
+            },
             uvm_stop_pending: false,
             restore_enable_pending: false,
             rm_group: 0,
@@ -6577,7 +6631,11 @@ mod unit_tests {
                 enable_staged: true,
                 context_bound: false,
                 va_space_identity: 0,
-                page_directory: PageDir { address: 0, entries: 0, sysmem: false },
+                page_directory: PageDir {
+                    address: 0,
+                    entries: 0,
+                    sysmem: false,
+                },
                 uvm_stop_pending: false,
                 restore_enable_pending: false,
                 rm_group: 0,
@@ -6827,7 +6885,11 @@ mod unit_tests {
             enable_staged: true,
             context_bound: false,
             va_space_identity: 0,
-            page_directory: PageDir { address: 0, entries: 0, sysmem: false },
+            page_directory: PageDir {
+                address: 0,
+                entries: 0,
+                sysmem: false,
+            },
             uvm_stop_pending: false,
             restore_enable_pending: false,
             rm_group: 0,
@@ -6907,7 +6969,11 @@ mod unit_tests {
             enable_staged: true,
             context_bound: false,
             va_space_identity: 0,
-            page_directory: PageDir { address: 0, entries: 0, sysmem: false },
+            page_directory: PageDir {
+                address: 0,
+                entries: 0,
+                sysmem: false,
+            },
             uvm_stop_pending: false,
             restore_enable_pending: false,
             rm_group: 0,
@@ -7245,7 +7311,11 @@ mod unit_tests {
             enable_staged: true,
             context_bound: false,
             va_space_identity: 0,
-            page_directory: PageDir { address: 0, entries: 0, sysmem: false },
+            page_directory: PageDir {
+                address: 0,
+                entries: 0,
+                sysmem: false,
+            },
             uvm_stop_pending: false,
             restore_enable_pending: false,
             rm_group: 0,
@@ -7290,7 +7360,11 @@ mod unit_tests {
             enable_staged: true,
             context_bound: false,
             va_space_identity: 0,
-            page_directory: PageDir { address: 0, entries: 0, sysmem: false },
+            page_directory: PageDir {
+                address: 0,
+                entries: 0,
+                sysmem: false,
+            },
             uvm_stop_pending: false,
             restore_enable_pending: false,
             rm_group: 0,

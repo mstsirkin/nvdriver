@@ -1483,7 +1483,11 @@ impl UvmInterfaceRegistry {
 
     /// Physical address and system-memory aperture registered for this UVM VA space.
     pub fn vas_page_directory(&self, va_space: u64) -> Option<(u64, bool)> {
-        let slot = self.address_spaces.iter().flatten().find(|slot| slot.handle == va_space)?;
+        let slot = self
+            .address_spaces
+            .iter()
+            .flatten()
+            .find(|slot| slot.handle == va_space)?;
         Some((slot.page_dir_phys?, !slot.page_dir_vidmem))
     }
 
