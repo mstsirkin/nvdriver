@@ -125,7 +125,7 @@ impl SmOrder {
             };
             let gpc = usize::from(slot.gpc);
             let pes_tpc = u32::from(slot.pes_tpc);
-            if gpc >= MAX_GPCS || pes_tpc >= MAX_TPCS_PER_GPC {
+            if gpc >= MAX_GPCS || u32::from(slot.gpc) >= gpc_stride || pes_tpc >= MAX_TPCS_PER_GPC {
                 return false;
             }
             let Some(table) = (gpc_stride as usize)
@@ -852,6 +852,7 @@ mod tests {
         assert_eq!(GTX_1080_TI.logical_tpc(6, 0), None);
         assert_eq!(GTX_1080_TI.logical_tpc(0, 8), None);
         assert_eq!(GTX_1080_TI.distributor_tables(0), None);
+        assert_eq!(GTX_1080_TI.distributor_tables(5), None);
         assert_eq!(GTX_1080_TI.distributor_tables(u32::MAX), None);
         // gpc_stride = 12 puts GPC 5, pes_tpc 4 at slot 5 + 12 = 17 >= 16.
         assert_eq!(GTX_1080_TI.distributor_tables(12), None);
