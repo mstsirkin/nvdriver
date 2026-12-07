@@ -5249,8 +5249,12 @@ impl Engine for LiveEngine {
                     timeslice_timeout: 0x80,
                 })
             {
-                let _ = self.runlist_group(gpu, [words[0], words[1], words[2], words[3]]);
-                let _ = self.runlist_channel(gpu, [words[4], words[5], words[6], words[7]]);
+                let status = self.runlist_group(gpu, [words[0], words[1], words[2], words[3]]);
+                if status != status::OK { return status; }
+                let status = self.runlist_channel(gpu, [words[4], words[5], words[6], words[7]]);
+                if status != status::OK { return status; }
+            } else {
+                return status::INVALID_ARGUMENT;
             }
         }
         let n = self.uvm_rl_entries[rl].len();
@@ -5269,8 +5273,12 @@ impl Engine for LiveEngine {
                     timeslice_timeout: 0x80,
                 })
             {
-                let _ = self.runlist_group(gpu, [words[0], words[1], words[2], words[3]]);
-                let _ = self.runlist_channel(gpu, [words[4], words[5], words[6], words[7]]);
+                let status = self.runlist_group(gpu, [words[0], words[1], words[2], words[3]]);
+                if status != status::OK { return status; }
+                let status = self.runlist_channel(gpu, [words[4], words[5], words[6], words[7]]);
+                if status != status::OK { return status; }
+            } else {
+                return status::INVALID_ARGUMENT;
             }
         }
         status::OK
