@@ -70,6 +70,10 @@ int main(void){
  unsigned int frozen_reads = mmio_reads, frozen_writes = mmio_writes;
  CHECK(nv_rs_pci_read32(lease, 4, &v) == -ENODEV);
  CHECK(nv_rs_pci_write32(lease, 4, 0) == -ENODEV);
+ u64 dma = 0x1000;
+ CHECK(nv_rs_pci_bar0_fill32(lease, 0, 0, 1) == -ENODEV);
+ CHECK(nv_rs_pci_bar0_write_sysmem_ptes(lease, 0, &dma, 0, 1) == -ENODEV);
+ CHECK(nv_rs_pci_bar0_write_vram_ptes(lease, 0, dma, 4096, 0, 1) == -ENODEV);
  CHECK(mmio_reads == frozen_reads && mmio_writes == frozen_writes);
  nv_rs_pci_set_bar0_frozen(lease, false);
  CHECK(!nv_rs_pci_read32(lease, 4, &v) && v == 0x12345678);
