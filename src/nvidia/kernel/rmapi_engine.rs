@@ -331,6 +331,7 @@ const RUNLIST_BYTES: u64 = 0x2_0000;
 /// Per-TSG runlist tracking entry for clean preemption/teardown without a 64-TSG cap.
 #[derive(Clone, Copy)]
 pub struct TsgTrack {
+    preempt_command: u32,
     pub tsg_id: u32,
     pub runlist: u8,
 }
@@ -690,14 +691,15 @@ impl LiveEngine {
             || self.tracked_channels.push(channel).is_some()
     }
 
-    fn record_tsg(&mut self, tsg_id: u32, runlist: u8) {
+    fn record_tsg(&mut self, tsg_id: u32, runlist: u8, preempt_command: u32) -> bool {
         for slot in self.tracked_tsgs.iter_mut() {
             if slot.tsg_id == tsg_id {
                 slot.runlist = runlist;
-                return;
+                slot.preempt_command = preempt_command;
+                return true;
             }
         }
-        let _ = self.tracked_tsgs.push(TsgTrack { tsg_id, runlist });
+        self.tracked_tsgs.push(TsgTrack { tsg_id, runlist, preempt_command }).is_some()
     }
 
     fn tsg_runlist_of(&self, tsg_id: u32) -> Option<u8> {
@@ -2816,7 +2818,7 @@ impl LiveEngine {
                 }
                 drained &= self.write_pascal_register(
                     TSG_PREEMPT_REG,
-                    0x0100_0000 | (entry.tsg_id & 0xfff),
+                    entry.preempt_command,
                 ).is_ok();
                 drained &= self.wait_teardown_mask_clear(TSG_PREEMPT_REG, 1 << 20);
             }
@@ -4857,7 +4859,9 @@ impl Engine for LiveEngine {
         }
         let tsg_id = header[2] & 0xfff;
         let active_rl = self.runlist_active as u8;
-        self.record_tsg(tsg_id, active_rl);
+        if !self.record_tsg(tsg_id, active_rl, 0x0100_0000 | tsg_id) {
+            return status::NO_MEMORY;
+        }
         let rl = self.runlist_active as usize;
         let buf = self.runlist_bufs[rl][usize::from(self.runlist_flip[rl])];
         let base = buf + u64::from(self.runlist_write_pos);
@@ -4887,6 +4891,14 @@ impl Engine for LiveEngine {
         }
         self.runlist_entries += 1;
         status::OK
+    }
+
+    fn runlist_standalone(&mut self, gpu: u32, group: u32, entry: [u32; 4]) -> NvStatus {
+        let chid = entry[2] & 0xfff;
+        if !self.record_tsg(group, self.runlist_active as u8, chid) {
+            return status::NO_MEMORY;
+        }
+        self.runlist_channel(gpu, entry)
     }
 
     fn runlist_channel(&mut self, _gpu: u32, entry: [u32; 4]) -> NvStatus {
@@ -5020,7 +5032,8 @@ impl Engine for LiveEngine {
                 return status::OK;
             }
         }
-        let command = 0x0100_0000 | (group & 0xfff);
+        let command = self.tracked_tsgs.iter().find(|entry| entry.tsg_id == group)
+            .map_or(0x0100_0000 | (group & 0xfff), |entry| entry.preempt_command);
         if self.has_gp107_graphics() {
             if self.write_pascal_register(TSG_PREEMPT_REG, command).is_err() {
                 return status::INVALID_STATE;
@@ -6570,6 +6583,13 @@ impl Engine for LiveEnginePool {
     fn runlist_group(&mut self, gpu: u32, header: [u32; 4]) -> NvStatus {
         match self.by_gpu_mut(gpu) {
             Some(e) => e.runlist_group(gpu, header),
+            None => status::INVALID_STATE,
+        }
+    }
+
+    fn runlist_standalone(&mut self, gpu: u32, group: u32, entry: [u32; 4]) -> NvStatus {
+        match self.by_gpu_mut(gpu) {
+            Some(e) => e.runlist_standalone(gpu, group, entry),
             None => status::INVALID_STATE,
         }
     }
