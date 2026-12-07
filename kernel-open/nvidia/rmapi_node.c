@@ -6785,7 +6785,7 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
 #ifdef CONFIG_PROC_FS
     struct proc_dir_entry *caps_dir = NULL;
 #endif
-    bool dma_quiesced;
+    bool retired, dma_quiesced;
     int minor;
     if (!nv_rs_rmapi_state)
         return;
@@ -6854,9 +6854,11 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
         nv_rs_rmapi_revoke_gpu_plat_io(minor, generation);
         wait_event(nv_rs_rmapi_owner_wq, nv_rs_rmapi_node_start_idle(minor));
     }
-    nv_rs_gpu_owner_runtime_stop_for_remove(owner);
+    /* Attempt the PCI fence even when firmware retirement failed. Both
+     * confirmations are needed before releasing GP107 backing. */
+    retired = nv_rs_gpu_owner_runtime_stop_for_remove(owner);
     dma_quiesced = !nv_rs_gpu_owner_is_gp107(owner) ||
-                   nv_rs_gpu_owner_quiesce_retained_dma(owner);
+                   (nv_rs_gpu_owner_quiesce_retained_dma(owner) && retired);
     if (dev) {
         if (dma_retirement.dev) {
             nv_rs_rmapi_dma_finish_retirement(&dma_retirement, dma_quiesced);
