@@ -4339,6 +4339,7 @@ fn gp107_allocates_both_pascal_copy_classes() {
         0,
         "default copy engine"
     );
+    assert_eq!(world.node.classes.channels.object(world.client, CH0 + 3).unwrap().engine, channel::ENGINE_COPY0);
     let mut ce_params = [0; 8];
     put(&mut ce_params, 4, 1);
     for (handle, class) in [
@@ -4350,6 +4351,7 @@ fn gp107_allocates_both_pascal_copy_classes() {
             0,
             "{class:#x}"
         );
+        assert_eq!(world.node.classes.channels.object(world.client, handle).unwrap().engine, channel::ENGINE_COPY0 + 1);
     }
 }
 
