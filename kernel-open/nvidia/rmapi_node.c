@@ -754,12 +754,12 @@ static LIST_HEAD(nv_rs_rmapi_external_dma);
 struct nv_rs_rmapi_dma_map {
     struct list_head retirement;
     struct device *dev;
+    struct nv_rs_rmapi_alloc *alloc;
     /* The token of the record this map belongs to: it is how the part of `charge` the record had reserved for this map
      * finds its way back when the map goes before using it (nv_rs_alloc_reg_return_map_charge). A token rather than
      * the record's address, because the map outlives the lock that created it: the record can be freed, and its
      * address taken by another one, before the map is destroyed. */
     u64 alloc_token;
-    struct nv_rs_rmapi_alloc *alloc;
     u32 gpu_id;
     bool contiguous;
     /* `charge` is exactly what was admitted for this map - the encoded addresses every mapping needs and, for a range
@@ -821,6 +821,10 @@ struct nv_rs_rmapi_alloc {
     unsigned int dma_retirements;
     bool dma_release_pending;
     struct list_head dma_release;
+    /* The budget charge of a record whose teardown is deferred by a DMA retirement or stopped by a quarantine
+     * (nv_rs_rmapi_alloc_destroy). It stays counted while the pages stay allocated and is released by the call that
+     * finally frees them. */
+    u64 retained_charge;
     /* `cache` is uncached or write-combined and the kernel mapping of the pages was made uncached
      * (nv_rs_sysmem_make_uncached): user mappings carry `cache`, the kernel mapping (vmap) is uncached as the
      * original's for either type, and the pages get their write-back attribute back before they are freed or
@@ -2170,18 +2174,6 @@ static u64 nv_rs_rmapi_dma_map_pages(u64 count)
     return nv_rs_rmapi_dma_array_pages(count) + (count < 2 ? 0 : nv_rs_rmapi_dma_sg_pages(count));
 }
 
-/* Gives a record back the part of a map charge it had reserved for that map, with the lock the ledger is
- * serialised by, which the destroy paths do not hold. The record is named by its token, so a record that is gone
- * cannot pass its reservation on to a new record that inherited its address. */
-static void nv_rs_rmapi_return_map_charge(u64 token, u64 pages, bool user_pinned)
-{
-    if (!pages || !token)
-        return;
-    mutex_lock(&nv_rs_rmapi_alloc_lock);
-    nv_rs_alloc_reg_return_map_charge(token, pages, user_pinned);
-    mutex_unlock(&nv_rs_rmapi_alloc_lock);
-}
-
 /* Frees an empty map and returns its charge, all with the ledger's lock held, storage first and charge after it: the
  * order nv_rs_rmapi_alloc_destroy() keeps for a record's pages. A refund issued while the encoded-address array is
  * still allocated would let a concurrent admission - or the same record's next map - spend headroom the array still
@@ -2212,15 +2204,9 @@ static void nv_rs_rmapi_release_charge(u64 charge, bool user_pinned)
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
 }
 
-/* Returns a detached charge (nv_rs_alloc_reg_charge_extra) with the lock the ledger is serialised by, which the
- * destroy paths below do not hold. */
-static void nv_rs_rmapi_uncharge_extra(u64 pages, bool user_pinned)
-{
-    mutex_lock(&nv_rs_rmapi_alloc_lock);
-    nv_rs_alloc_reg_uncharge_extra(pages, user_pinned);
-    mutex_unlock(&nv_rs_rmapi_alloc_lock);
-}
-
+/* Unmaps and frees a map and returns its charge. Called with nv_rs_rmapi_alloc_lock held: a GPU's DMA retirement
+ * (nv_rs_rmapi_dma_begin_retirement) must not be able to start between a map leaving the registry and its unmap, and
+ * the ledger the refund goes to is serialised by the same lock. */
 static void nv_rs_rmapi_dma_map_destroy(struct nv_rs_rmapi_dma_map *dm)
 {
     u64 charge, reserved, alloc_token;
@@ -2255,12 +2241,13 @@ static void nv_rs_rmapi_dma_map_destroy(struct nv_rs_rmapi_dma_map *dm)
     alloc_token = dm->alloc_token;
     put_device(dm->dev);
     kvfree(dm);
-    /* The refund comes after the storage is gone: releasing the lock first (nv_rs_rmapi_uncharge_extra takes it) lets
-     * a lookup on another GPU spend that headroom while the array that occupies it is still allocated. What the record
-     * had reserved for this map goes back to the record instead of the budget, so a record that outlives the map does
-     * not have to find that headroom again for its next attempt. */
-    nv_rs_rmapi_uncharge_extra(charge - reserved, user_pinned);
-    nv_rs_rmapi_return_map_charge(alloc_token, reserved, user_pinned);
+    /* The refund comes after the storage is gone, in the same critical section: a lookup on another GPU cannot spend
+     * that headroom while the array that occupies it is still allocated. What the record had reserved for this map
+     * goes back to the record instead of the budget, so a record that outlives the map does not have to find that
+     * headroom again for its next attempt. The record is named by its token, so a record that is gone cannot pass its
+     * reservation on to a new record that inherited its address. */
+    nv_rs_alloc_reg_uncharge_extra(charge - reserved, user_pinned);
+    nv_rs_alloc_reg_return_map_charge(alloc_token, reserved, user_pinned);
 }
 
 /* NV_DMA_MAX_SEGMENT_SIZE (620.73.04 nv-linux.h:1059) */
@@ -2402,10 +2389,12 @@ static void nv_rs_rmapi_alloc_destroy(struct nv_rs_rmapi_alloc *alloc, u64 charg
         mutex_lock(&nv_rs_rmapi_alloc_lock);
         if (alloc->dma_retirements) {
             alloc->dma_release_pending = true;
+            alloc->retained_charge = charge;
             mutex_unlock(&nv_rs_rmapi_alloc_lock);
             return;
         }
         if (alloc->dma_quarantined) {
+            alloc->retained_charge = charge;
             mutex_unlock(&nv_rs_rmapi_alloc_lock);
             return;
         }
@@ -2431,13 +2420,17 @@ static void nv_rs_rmapi_alloc_destroy(struct nv_rs_rmapi_alloc *alloc, u64 charg
         nv_rs_rmapi_dma_map_destroy(dm);
     if (alloc->dma_retirements) {
         alloc->dma_release_pending = true;
+        alloc->retained_charge = charge;
         mutex_unlock(&nv_rs_rmapi_alloc_lock);
         return;
     }
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
     nv_rs_rmapi_alloc_unmap(alloc);
-    if (alloc->dma_quarantined)
-        return; /* The pinned pages and their source allocations stay live. */
+    if (alloc->dma_quarantined) {
+        /* The pinned pages and their source allocations stay live, and so does their charge. */
+        alloc->retained_charge = charge;
+        return;
+    }
     if (alloc->coherent_cpu) {
         dma_free_coherent(alloc->coherent_dev, alloc->coherent_bytes,
                           alloc->coherent_cpu, alloc->coherent_dma);
@@ -2501,7 +2494,7 @@ static void nv_rs_rmapi_dma_finish_retirement(struct nv_rs_rmapi_dma_retirement 
 
     list_for_each_entry_safe(alloc, next_alloc, &release, dma_release) {
         list_del(&alloc->dma_release);
-        nv_rs_rmapi_alloc_destroy(alloc);
+        nv_rs_rmapi_alloc_destroy(alloc, alloc->retained_charge);
     }
 }
 
@@ -3493,7 +3486,7 @@ u32 nv_rs_rmapi_os_alloc_rusd(u32 gpu_id, u64 *token_out, u64 *dma_out)
     }
 
     mutex_lock(&nv_rs_rmapi_alloc_lock);
-    if (!nv_rs_rmapi_gpu_device_live(gpu_id, dev)) {
+    if (nv_rs_rmapi_dma_retiring(dev) || !nv_rs_rmapi_gpu_device_live(gpu_id, dev)) {
         mutex_unlock(&nv_rs_rmapi_alloc_lock);
         kvfree(dm);
         dma_free_coherent(dev, bytes, cpu, dma);
@@ -3506,6 +3499,7 @@ u32 nv_rs_rmapi_os_alloc_rusd(u32 gpu_id, u64 *token_out, u64 *dma_out)
     ok = nv_rs_alloc_reg_insert(alloc, count, count, 0, false, &tok);
     if (ok) {
         dm->dev = dev;
+        dm->alloc = alloc;
         dm->alloc_token = tok;
         dm->gpu_id = gpu_id;
         dm->count = 1;
@@ -3980,8 +3974,8 @@ u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out)
             return NV_RS_STATUS_NO_MEMORY;
         }
         dm->dev = dev;
-        dm->alloc_token = alloc->token;
         dm->alloc = alloc;
+        dm->alloc_token = alloc->token;
         dm->gpu_id = gpu_id;
         dm->user_pinned = user_pinned;
         dm->charge = map_pages;
@@ -4010,7 +4004,6 @@ u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out)
             }
         }
         if (!nv_rs_dma_reg_insert(alloc, gpu_id, dev, dm)) {
-            mutex_unlock(&nv_rs_rmapi_alloc_lock);
             /* drops the mapping, the charge and the device reference */
             nv_rs_rmapi_dma_map_destroy(dm);
             mutex_unlock(&nv_rs_rmapi_alloc_lock);
@@ -4151,8 +4144,8 @@ u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 cou
             return NV_RS_STATUS_NO_MEMORY;
         }
         dm->dev = dev;
-        dm->alloc_token = alloc->token;
         dm->alloc = alloc;
+        dm->alloc_token = alloc->token;
         dm->gpu_id = gpu_id;
         dm->user_pinned = user_pinned;
         dm->charge = map_pages;
@@ -4165,9 +4158,9 @@ u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 cou
          * on (sysmem_contiguous_dma checks consecutive addresses). */
         (void)nv_rs_rmapi_dma_map_whole(dm, alloc->pages);
         if (!nv_rs_dma_reg_insert(alloc, gpu_id, dev, dm)) {
-            mutex_unlock(&nv_rs_rmapi_alloc_lock);
-            /* drops the charge and the device reference */
+            /* drops the mapping, the charge and the device reference */
             nv_rs_rmapi_dma_map_destroy(dm);
+            mutex_unlock(&nv_rs_rmapi_alloc_lock);
             return NV_RS_STATUS_NO_MEMORY;
         }
     }
@@ -4229,13 +4222,6 @@ u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 cou
     return rc;
 }
 
-/* Batch variant of nv_rs_rmapi_os_page_dma (allows count == 0). */
-u32 nv_rs_rmapi_os_pages_dma(u32 gpu_id, u64 token, u64 start_page, u64 count, u64 *dma_out)
-{
-    if (!count)
-        return 0;
-    return nv_rs_rmapi_os_page_dma_batch(gpu_id, token, start_page, count, dma_out);
-}
 #ifdef NV_RS_PCI_TEST_EDU
 static void nv_rs_rmapi_test_external_release(void *cookie)
 {
@@ -4273,7 +4259,8 @@ static int nv_rs_rmapi_test_external_dma_retirement(struct device *dev, u32 gpu_
     alloc->count = 1;
     INIT_LIST_HEAD(&alloc->external_dma_link);
     mutex_lock(&nv_rs_rmapi_alloc_lock);
-    inserted = nv_rs_alloc_reg_insert(alloc, 1, true, &token);
+    /* The synthetic record owns no pages, so it carries no charge. */
+    inserted = nv_rs_alloc_reg_insert(alloc, 1, 0, 0, true, &token);
     if (inserted)
         list_add(&alloc->external_dma_link, &nv_rs_rmapi_external_dma);
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
@@ -4298,7 +4285,7 @@ static int nv_rs_rmapi_test_external_dma_retirement(struct device *dev, u32 gpu_
     /* No GPU accessed the synthetic allocation. Reclaim a test quarantine. */
     if (!released) {
         alloc->dma_quarantined = false;
-        nv_rs_rmapi_alloc_destroy(alloc);
+        nv_rs_rmapi_alloc_destroy(alloc, alloc->retained_charge);
         if (nv_rs_ext_release_wq)
             flush_workqueue(nv_rs_ext_release_wq);
     }
@@ -4345,9 +4332,11 @@ int nv_rs_rmapi_test_retained_dma(struct device *dev, u32 gpu_id)
         error = -EIO;
     /* Drain the synthetic quarantine while the test device is still bound. */
     if (!error) {
+        mutex_lock(&nv_rs_rmapi_alloc_lock);
         nv_rs_rmapi_dma_map_destroy(dm);
+        mutex_unlock(&nv_rs_rmapi_alloc_lock);
         alloc->dma_quarantined = false;
-        nv_rs_rmapi_alloc_destroy(alloc);
+        nv_rs_rmapi_alloc_destroy(alloc, alloc->retained_charge);
     }
     put_page(page);
     if (!error)
@@ -4357,6 +4346,14 @@ int nv_rs_rmapi_test_retained_dma(struct device *dev, u32 gpu_id)
     return error;
 }
 #endif
+
+/* Batch variant of nv_rs_rmapi_os_page_dma (allows count == 0). */
+u32 nv_rs_rmapi_os_pages_dma(u32 gpu_id, u64 token, u64 start_page, u64 count, u64 *dma_out)
+{
+    if (!count)
+        return 0;
+    return nv_rs_rmapi_os_page_dma_batch(gpu_id, token, start_page, count, dma_out);
+}
 
 /* nv_alloc_user_mapping: the physical address of the page plus the offset in it. */
 u32 nv_rs_rmapi_os_user_map(u64 token, u64 page_index, u32 page_offset, u64 *address)
