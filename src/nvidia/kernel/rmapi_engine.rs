@@ -5159,7 +5159,14 @@ impl Engine for LiveEngine {
     fn channel_idle(&mut self, _gpu: u32, _channel: u32) {}
 
     fn unbind(&mut self, _gpu: u32, channel: u32) -> NvStatus {
-        if self.arch_mode.is_legacy_8b_runlist() {
+        if self.has_gp107_graphics() {
+            let reg = CCSR_BASE + 8 * u64::from(channel);
+            if self.write_pascal_register(reg, 0).is_err()
+                || self.read_pascal_register(reg as u32) != Some(0)
+            {
+                return status::INVALID_STATE;
+            }
+        } else if self.arch_mode.is_legacy_8b_runlist() {
             self.exec_legacy_mmio(legacy_fifo::ccsr_unbind_mmio(channel));
         } else {
             self.wr32(CCSR_BASE + 8 * u64::from(channel), 0);

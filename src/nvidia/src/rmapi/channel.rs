@@ -4498,7 +4498,13 @@ impl<A: RmAlloc> Table<A> {
                 {
                     continue;
                 }
-                if ch.bound {
+                // Context eviction clears the software binding while CCSR may
+                // still reference the instance. Keep the CHID until unbind succeeds.
+                if engine.uses_gp107_ramfc(gpu) {
+                    if engine.unbind(ch.gpu, ch.id) != status::OK {
+                        continue;
+                    }
+                } else if ch.bound {
                     let _ = engine.unbind(ch.gpu, ch.id);
                 }
                 engine.instance_free(ch.gpu, ch.id, ch.instance);
@@ -4723,9 +4729,9 @@ impl<A: RmAlloc> Table<A> {
             if removal_confirmed {
                 engine.runlist_flush(gpu);
                 engine.channel_status(gpu, id);
-                let _ = engine.unbind(gpu, id);
+                removal_confirmed = engine.unbind(gpu, id) == status::OK || !gp107;
                 if let Some(channel) = self.channels[index].as_mut() {
-                    channel.bound = false;
+                    channel.bound = !removal_confirmed;
                 }
             }
         }
@@ -5749,6 +5755,27 @@ mod unit_tests {
         assert!(!table.channel(client, channel).unwrap().on_runlist);
         assert_eq!(table.physical_of(client, channel), Some(4));
         table.channel_free(&mut engine, client, channel);
+        assert!(table.has_retired_gp107_group(0, 1));
+        engine.fail = None;
+        table.reap_retired_channels(&mut engine, 0, 0);
+        assert!(!table.has_retired_gp107_group(0, 1));
+    }
+
+    #[test]
+    fn audit_retirement_requires_hardware_unbind() {
+        let (client, group, channel) = (1, 2, 3);
+        let mut table = Table::new();
+        seed_group_and_channel(&mut table, client, group, channel);
+        let mut engine = crate::rmapi::channel_tests::RecordingEngine::default();
+        engine.gp107_ramfc = true;
+        let slot = table.channels.alloc_slot().unwrap();
+        table.channels[slot] = Some(Channel {
+            client: 0, group: 0, handle: 0, id: 7, retire_pending: true,
+            retire_group: Some(1), ..table.channel(client, channel).unwrap()
+        });
+        engine.fail = Some(("unbind", status::INVALID_STATE));
+        table.reap_retired_channels(&mut engine, 0, 0);
+        assert!(engine.log.iter().any(|s| s == "unbind ch=7"));
         assert!(table.has_retired_gp107_group(0, 1));
         engine.fail = None;
         table.reap_retired_channels(&mut engine, 0, 0);
