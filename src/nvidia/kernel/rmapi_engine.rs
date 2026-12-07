@@ -5411,17 +5411,20 @@ impl Engine for LiveEngine {
         self.used_runlists |= 1u32 << rl;
         let idx = usize::from(self.runlist_flip[rl]);
         let buf = self.runlist_bufs[rl][idx];
-        self.flush_bus();
         let base = (buf >> 12) as u32;
         let submit = (runlist << 20) | self.runlist_entries;
         let gp107 = self.has_gp107_graphics();
         if gp107 {
+            if let Err(error) = self.flush_bus_checked() {
+                return error;
+            }
             if self.write_pascal_register(RUNLIST_BASE_REG, base).is_err()
                 || self.write_pascal_register(RUNLIST_SUBMIT_REG, submit).is_err()
             {
                 return status::INVALID_STATE;
             }
         } else {
+            self.flush_bus();
             self.wr32(RUNLIST_BASE_REG, base);
             self.wr32(RUNLIST_SUBMIT_REG, submit);
         }
