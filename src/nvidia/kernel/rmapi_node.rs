@@ -1805,6 +1805,16 @@ pub(crate) unsafe fn stop_channel_context(
             return ChannelStop::Stopped;
         }
         let node = &mut *ptr;
+        if let Some((gpu, runlist)) = node.classes.channels.retired_context_runlist(client, handle) {
+            let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+            if let Some(engine) = engines.by_gpu_mut(gpu) {
+                node.classes.channels.reap_retired_channels(engine, gpu, runlist);
+            }
+            if node.classes.channels.retired_context_runlist(client, handle).is_some() {
+                return ChannelStop::Unconfirmed;
+            }
+            return ChannelStop::Stopped;
+        }
         if let Some(info) = node.classes.channels.channel_info(client, handle) {
             let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
             if let Some(engine) = engines.by_gpu_mut(info.gpu) {

@@ -1233,6 +1233,7 @@ pub struct Channel {
     pub retire_pending: bool,
     // GP107 hardware TSG still referenced by a channel pending retirement.
     retire_group: Option<u32>,
+    retire_owner: Option<(u32, u32)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1507,6 +1508,12 @@ impl<A: RmAlloc> Table<A> {
             })
             .copied()
     }
+    pub fn retired_context_runlist(&self, client: u32, handle: u32) -> Option<(u32, u32)> {
+        self.channels.iter().flatten().find_map(|ch| {
+            (ch.retire_owner == Some((client, handle))).then_some((ch.gpu, ch.runlist))
+        })
+    }
+
     fn channel_mut(&mut self, client: u32, handle: u32) -> Option<&mut Channel> {
         self.channels.iter_mut().flatten().find(|channel| {
             !channel.retire_pending && channel.client == client && channel.handle == handle
@@ -1886,6 +1893,9 @@ impl<A: RmAlloc> Table<A> {
         // The unique id is taken before anything else can fail; it is written back only
         // when construction succeeds (RM only copies out params on NV_OK).
         let cid = self.next_unique();
+        if self.retired_context_runlist(request.client, request.handle).is_some() {
+            return status::STATE_IN_USE;
+        }
         let (error, share_handle, space_handle) = (
             word(request.params, 0),
             word(request.params, 0x18),
@@ -2337,6 +2347,7 @@ impl<A: RmAlloc> Table<A> {
             rm_group,
             retire_pending: false,
             retire_group: None,
+            retire_owner: None,
         });
         if group.in_use && !flag_3b0 {
             // `_nv019338rm` step 5: a channel that joins a group in use is scheduled by
@@ -4926,6 +4937,7 @@ impl<A: RmAlloc> Table<A> {
             if let Some(ch) = self.channels[index].as_mut() {
                 ch.retire_pending = true;
                 ch.retire_group = retire_group;
+                ch.retire_owner = gp107.then_some((client, handle));
                 ch.on_runlist = false;
                 ch.client = 0;
                 ch.handle = 0;
@@ -5434,6 +5446,7 @@ mod unit_tests {
                 rm_group: 0,
                 retire_pending: false,
                 retire_group: None,
+                retire_owner: None,
             });
         }
 
@@ -5774,6 +5787,7 @@ mod unit_tests {
             rm_group: 0,
             retire_pending: false,
             retire_group: None,
+            retire_owner: None,
         });
     }
 
@@ -5813,6 +5827,7 @@ mod unit_tests {
             id: 7,
             retire_pending: true,
             retire_group: Some(1),
+            retire_owner: None,
             ..table.channel(client, channel).unwrap()
         });
         engine.fail = Some(("unbind", status::INVALID_STATE));
@@ -5837,6 +5852,7 @@ mod unit_tests {
             id: 7,
             retire_pending: true,
             retire_group: Some(1),
+            retire_owner: None,
             ..table.channel(client, channel).unwrap()
         });
         let slot = table.objects.alloc_slot().unwrap();
@@ -5882,6 +5898,7 @@ mod unit_tests {
             id: 7,
             retire_pending: true,
             retire_group: Some(1),
+            retire_owner: None,
             ..table.channel(client, channel).unwrap()
         });
         let state = table.group_mut(client, group).unwrap();
@@ -6423,6 +6440,7 @@ mod unit_tests {
             rm_group: 0,
             retire_pending: false,
             retire_group: None,
+            retire_owner: None,
         });
 
         eng2.fail_submit = None;
@@ -6663,6 +6681,7 @@ mod unit_tests {
                 rm_group: 0,
                 retire_pending: false,
                 retire_group: None,
+                retire_owner: None,
             });
         }
 
@@ -6918,6 +6937,7 @@ mod unit_tests {
             rm_group: 0,
             retire_pending: false,
             retire_group: None,
+            retire_owner: None,
         });
 
         // 1. Ordinary rebuild hits the pending-runlist guard (returns 0x65).
@@ -7003,6 +7023,7 @@ mod unit_tests {
             rm_group: 0,
             retire_pending: false,
             retire_group: None,
+            retire_owner: None,
         });
         eng.pending_blocked = true;
         eng.wait_clears_pending = true;
@@ -7346,6 +7367,7 @@ mod unit_tests {
             rm_group: 0,
             retire_pending: false,
             retire_group: None,
+            retire_owner: None,
         });
         let c2 = table.channels.alloc_slot().unwrap();
         table.channels[c2] = Some(Channel {
@@ -7396,6 +7418,7 @@ mod unit_tests {
             rm_group: 0,
             retire_pending: false,
             retire_group: None,
+            retire_owner: None,
         });
 
         let mut eng = PendingRecoveryEngine {
