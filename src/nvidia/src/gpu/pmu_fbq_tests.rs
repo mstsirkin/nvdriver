@@ -801,6 +801,7 @@ fn halt_arriving_during_reply_payload_retry_is_serviced() {
         Err(NOT_SUPPORTED)
     );
     assert_eq!(model.passes, 2);
+    assert!(transport.has_failed());
 }
 
 #[test]

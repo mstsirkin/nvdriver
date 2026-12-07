@@ -429,6 +429,12 @@ impl Transport {
         self.failed
     }
 
+    pub(super) fn handle_halt<S: Io>(&mut self, io: &mut S) -> Result<(), NvStatus> {
+        // A fatal Falcon halt invalidates the queue even when the last
+        // request retired before the same interrupt pass reported HALT.
+        io.halted().inspect_err(|_| self.failed = true)
+    }
+
     /// Firmware replied, but the host has not confirmed command retirement.
     pub fn has_unretired_reply(&self) -> bool {
         self.pending

@@ -145,7 +145,7 @@ pub fn service<S: Io>(
         }
     }
     if pass.pending & BIT_HALT != 0 {
-        io.halted()?;
+        transport.handle_halt(io)?;
     }
     io.write32(IRQSCLR, pass.pending)?;
     if serviced {
