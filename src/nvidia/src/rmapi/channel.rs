@@ -4663,9 +4663,13 @@ impl<A: RmAlloc> Table<A> {
         engine.channel_status(gpu, id);
         let mut removal_confirmed = true;
         let gp107 = engine.uses_gp107_ramfc(gpu);
-        let mut preempt_confirmed = !gp107 || (!bound && !on_runlist);
+        // A child stop may have removed the runlist entry after its preempt
+        // timed out. The parent free must get a positive preempt on retry.
+        let pending_preempt = self.channels[index].is_some_and(|ch| ch.retire_group.is_some());
+        let needs_preempt = gp107 && (bound || on_runlist || pending_preempt);
+        let mut preempt_confirmed = !needs_preempt;
         // The allocation-time skip cannot override explicit scheduling.
-        let skip_hardware_stop = flag_3b0 && !(gp107 && (bound || on_runlist));
+        let skip_hardware_stop = flag_3b0 && !needs_preempt;
         if !skip_hardware_stop {
             if several {
                 self.for_each_member_in_order(client, group_handle, count, |member| {
@@ -4711,6 +4715,9 @@ impl<A: RmAlloc> Table<A> {
                 }
             } else if bound && engine.runlist_wait(gpu, runlist) != status::OK {
                 removal_confirmed = false;
+            }
+            if gp107 && let Some(channel) = self.channels[index].as_mut() {
+                channel.retire_group = if preempt_confirmed { None } else { group_id };
             }
             removal_confirmed &= preempt_confirmed;
             if removal_confirmed {
@@ -5725,6 +5732,27 @@ mod unit_tests {
             retire_pending: false,
             retire_group: None,
         });
+    }
+
+    #[test]
+    fn audit_repeated_stop_requires_confirmed_preemption() {
+        let (client, group, channel) = (1, 2, 3);
+        let mut table = Table::new();
+        seed_group_and_channel(&mut table, client, group, channel);
+        let mut engine = crate::rmapi::channel_tests::RecordingEngine::default();
+        engine.gp107_ramfc = true;
+        let member = table.channel_mut(client, channel).unwrap();
+        member.on_runlist = true;
+        member.physical = 4;
+        engine.fail = Some(("preempt", status::TIMEOUT));
+        table.internal_free(&mut engine, client, 4);
+        assert!(!table.channel(client, channel).unwrap().on_runlist);
+        assert_eq!(table.physical_of(client, channel), Some(4));
+        table.channel_free(&mut engine, client, channel);
+        assert!(table.has_retired_gp107_group(0, 1));
+        engine.fail = None;
+        table.reap_retired_channels(&mut engine, 0, 0);
+        assert!(!table.has_retired_gp107_group(0, 1));
     }
 
     #[test]
