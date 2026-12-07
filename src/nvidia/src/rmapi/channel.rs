@@ -1952,6 +1952,10 @@ impl<A: RmAlloc> Table<A> {
             cleanup_rm_group(self, engine);
             return status::INVALID_STATE;
         };
+        if group.in_use && !flag_3b0 && self.members(request.client, group_handle).any(|ch| ch.uvm_stop_pending) {
+            // The join would bind and enable a new channel while UVM is stopping this group.
+            return status::INVALID_STATE;
+        }
         let notifier = match Self::notifier(
             resolver,
             request.client,
