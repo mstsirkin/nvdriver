@@ -1055,7 +1055,13 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
         put_task_struct(task);
         WRITE_ONCE(owner->runtime_task, NULL);
     } else {
-        smp_store_release(&owner->runtime_started, true);
+        /* The worker can request retirement after signalling runtime_ready. */
+        mutex_lock(&owner->runtime_clock_lock);
+        if (READ_ONCE(owner->runtime_stopping))
+            err = -EBUSY;
+        else
+            smp_store_release(&owner->runtime_started, true);
+        mutex_unlock(&owner->runtime_clock_lock);
     }
     atomic_dec(&owner->runtime_starting);
     mutex_unlock(&owner->runtime_lock);
@@ -1084,9 +1090,9 @@ bool nv_rs_gpu_owner_gp107_runtime_retired(struct nv_rs_gpu_owner *owner)
 
 static void request_runtime_stop(struct nv_rs_gpu_owner *owner)
 {
+    mutex_lock(&owner->runtime_clock_lock);
     smp_store_release(&owner->runtime_stopping, true);
     smp_store_release(&owner->runtime_started, false);
-    mutex_lock(&owner->runtime_clock_lock);
     owner->runtime_clock_available = false;
     WRITE_ONCE(owner->runtime_stop_req, true);
     if (owner->runtime_clock_pending) {
