@@ -352,6 +352,8 @@ pub struct Transport {
     /// Messages whose number or checksum the original would report.
     pub irregular_messages: u32,
     pending: Option<Pending>,
+    /// Original arguments of the synchronous region command while its reply is in flight.
+    registering_region: Option<(u32, u32)>,
     /// The region command was accepted (OBJACR+37d).
     acknowledged_region: Option<(u32, u32)>,
     pub build: [[u8; BUILD_FIELD_BYTES]; 2],
@@ -396,6 +398,7 @@ impl Transport {
             next_number: 1,
             irregular_messages: 0,
             pending: None,
+            registering_region: None,
             acknowledged_region: None,
             build: [[0; BUILD_FIELD_BYTES]; 2],
             message: [0; MESSAGE_ELEMENT as usize],
@@ -617,20 +620,30 @@ impl Transport {
         let source = pending.queue.offset() + pending.index * COMMAND_ELEMENT + REQUEST_OFFSET;
         let read = if pending.reply_short.ok_or(INVALID_STATE)? {
             let mut short = [0u8; 0x10];
-            io.surface_read(source, &mut short)
+            io.surface_read(source, &mut short).map(|()| short[5])
         } else {
             let target = reply.get_mut(..pending.bytes).ok_or(INVALID_STATE)?;
-            io.surface_read(source, target)
+            io.surface_read(source, target).map(|()| target[5])
         };
-        if let Err(status) = read {
-            if status == NvStatus::INVALID_ARGUMENT || status == INVALID_STATE {
+        match read {
+            Ok(status) => {
+                if let Some(region) = self.registering_region {
+                    // Region ownership takes effect in firmware before the
+                    // host checks the command head and releases its heap slot.
+                    reply[5] = status;
+                    if firmware_status(status) == NvStatus::OK {
+                        self.acknowledged_region = Some(region);
+                    }
+                }
+            }
+            Err(status) if status == NvStatus::INVALID_ARGUMENT || status == INVALID_STATE => {
                 // Retrying a malformed range cannot recover the consumed
                 // reply. Keep PMU memory owned until transport teardown.
                 self.failed = true;
                 self.pending = None;
                 return Err(status);
             }
-            return Ok(false);
+            Err(_) => return Ok(false),
         }
         self.pending = Some(Pending {
             reply_read: true,
@@ -892,11 +905,10 @@ impl Transport {
             return Err(NOT_READY);
         }
         let mut request = region_request(region.0, region.1);
-        let status = self.execute(io, &mut request)?;
-        if status == NvStatus::OK {
-            self.acknowledged_region = Some(region);
-        }
-        Ok(status)
+        self.registering_region = Some(region);
+        let status = self.execute(io, &mut request);
+        self.registering_region = None;
+        status
     }
 
     fn falcon_request_body<S: Io>(

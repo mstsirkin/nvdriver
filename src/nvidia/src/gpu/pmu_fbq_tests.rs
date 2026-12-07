@@ -834,6 +834,28 @@ fn repeated_reply_payload_read_failures_stop_at_the_request_deadline() {
 }
 
 #[test]
+fn a_region_acknowledgment_survives_a_command_head_read_failure() {
+    for reply_status in [0, 1] {
+        let (mut model, mut transport) = ready();
+        model.fail_head_after_reply = Some(LPQ_HEAD);
+        model.replies.push((1, 1, 1, 0, reply_status, 0, 4));
+        assert_eq!(
+            transport.register_region(&mut model, (1, 0)),
+            Err(NvStatus(0x999))
+        );
+        assert_eq!(transport.region_sent(), reply_status == 0);
+        assert!(transport.has_unretired_reply());
+        if reply_status == 0 {
+            assert_eq!(
+                transport.register_region(&mut model, (2, 0)),
+                Err(INVALID_STATE)
+            );
+            assert_eq!(model.registers[&LPQ_HEAD], 1);
+        }
+    }
+}
+
+#[test]
 fn a_read_failure_after_reply_retirement_preserves_the_transport() {
     let (mut model, mut transport) = ready();
     let tail = model.registers[&MSGQ_TAIL];
