@@ -516,7 +516,9 @@ static int nv_rs_pmops_runtime_suspend(struct device *dev)
     if (decision == 1) {
         if (!nv_rs_pm_stop_runtime(owner)) {
             nv_rs_gpu_pm_suspend_rollback(nv_rs_gpu_owner_state(owner));
-            return -EIO;
+            /* Runtime PM keeps this device active on a busy return. A later
+             * open can reclaim a worker that finished after the deadline. */
+            return -EBUSY;
         }
         pci_save_state(pdev);
         pci_disable_device(pdev);
