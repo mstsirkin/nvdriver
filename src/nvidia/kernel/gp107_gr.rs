@@ -290,8 +290,8 @@ impl Topology {
     fn read(guard: &mut LockedGpuRegisters) -> Result<Self, i32> {
         // These configuration registers pack fields. Nouveau's GP107
         // topology stores the TPC and ROP counts as eight-bit values.
-        let gpc_config = guard.read(0x409604)?;
-        let rop_config = guard.read(0x12006c)?;
+        let gpc_config = super::gp107_firmware::read_pri_status(guard, 0x409604)?;
+        let rop_config = super::gp107_firmware::read_pri_status(guard, 0x12006c)?;
         let gpcs = (gpc_config & 0x1f) as usize;
         let rops = rop_config & 0xff;
         let pci = guard.pci_token();
@@ -305,13 +305,13 @@ impl Topology {
         let mut tpcs = [0; MAX_GPCS];
         let mut tpc_masks = [0; MAX_GPCS];
         for gpc in 0..gpcs {
-            let tpc_config = guard.read(gpc_register(gpc, 0x2608))?;
+            let tpc_config = super::gp107_firmware::read_pri_status(guard, gpc_register(gpc, 0x2608))?;
             unsafe { nv_rs_bringup_note(pci, 0x4c47_00b2 + gpc as u32, tpc_config) };
             tpcs[gpc] = tpc_config & 0xff;
             if !(1..=MAX_TPCS_PER_GPC).contains(&tpcs[gpc]) {
                 return Err(-19);
             }
-            tpc_masks[gpc] = guard.read(gpc_register(gpc, 0x0c30))? & 0xff;
+            tpc_masks[gpc] = super::gp107_firmware::read_pri_status(guard, gpc_register(gpc, 0x0c30))? & 0xff;
             // Per-GPC PES masks (`pes0 | pes1<<8 | pes2<<16`), matching GP100's 0x4c47_0336..3b.
             unsafe {
                 nv_rs_bringup_note(pci, 0x4c47_0336 + gpc as u32, tpc_masks[gpc]);
