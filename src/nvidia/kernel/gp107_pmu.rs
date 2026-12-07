@@ -131,7 +131,7 @@ fn prepare(
         aperture.write(address, 0).map_err(StartError::Init)?;
     }
     for (register, value) in GATING_REGISTERS.into_iter().zip(saved_gating) {
-        *value = aperture.guard.read(register).map_err(StartError::Init)?;
+        *value = super::read_pri_status(aperture.guard, register).map_err(StartError::Init)?;
     }
     Ok(tables)
 }
