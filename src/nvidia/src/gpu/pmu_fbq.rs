@@ -864,13 +864,14 @@ impl Transport {
     fn reply_pass<S: Io>(&mut self, io: &mut S, request: &mut [u8]) -> Result<(), NvStatus> {
         let needs_payload =
             |pending: &Pending| pending.reply_short.is_some() && !pending.reply_read;
-        if let Some(pending) = self.pending.filter(needs_payload) {
-            self.read_reply_payload(io, request, pending)?;
-        }
-        if io.interrupt_pass()? {
+        let payload = match self.pending.filter(needs_payload) {
+            Some(pending) => self.read_reply_payload(io, request, pending).map(|_| ()),
+            None => Ok(()),
+        };
+        if !self.failed && io.interrupt_pass()? {
             self.pass(io, request)?;
         }
-        Ok(())
+        payload
     }
 
     /// _nv043191rm -> _nv016743rm for a GPU without SEC2-managed bootstrap:

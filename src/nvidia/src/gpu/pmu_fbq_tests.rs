@@ -889,6 +889,11 @@ fn a_sampled_halt_takes_precedence_over_a_reply_retirement_error() {
 }
 
 #[test]
+fn a_halt_latched_during_payload_retry_precedes_the_retirement_error() {
+    check_halt_with_retirement_error(true);
+}
+
+#[test]
 fn a_read_failure_after_reply_retirement_preserves_the_transport() {
     let (mut model, mut transport) = ready();
     let tail = model.registers[&MSGQ_TAIL];
