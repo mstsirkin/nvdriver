@@ -332,6 +332,7 @@ const RUNLIST_BYTES: u64 = 0x2_0000;
 #[derive(Clone, Copy)]
 pub struct TsgTrack {
     preempt_command: u32,
+    staged_command: Option<(u8, u32)>,
     pub tsg_id: u32,
     pub runlist: u8,
 }
@@ -703,12 +704,11 @@ impl LiveEngine {
     fn record_tsg(&mut self, tsg_id: u32, runlist: u8, preempt_command: u32) -> bool {
         for slot in self.tracked_tsgs.iter_mut() {
             if slot.tsg_id == tsg_id {
-                slot.runlist = runlist;
-                slot.preempt_command = preempt_command;
+                slot.staged_command = Some((runlist, preempt_command));
                 return true;
             }
         }
-        self.tracked_tsgs.push(TsgTrack { tsg_id, runlist, preempt_command }).is_some()
+        self.tracked_tsgs.push(TsgTrack { tsg_id, runlist, preempt_command: 0x0100_0000 | tsg_id, staged_command: Some((runlist, preempt_command)) }).is_some()
     }
 
     fn tsg_runlist_of(&self, tsg_id: u32) -> Option<u8> {
@@ -5240,6 +5240,9 @@ impl Engine for LiveEngine {
             }
             self.runlist_pending[rl] = [false; 2];
         }
+        for entry in self.tracked_tsgs.iter_mut() {
+            entry.staged_command = None;
+        }
         self.runlist_active = runlist;
         self.runlist_write_pos = 0;
         self.runlist_entries = 0;
@@ -5415,6 +5418,13 @@ impl Engine for LiveEngine {
         } else {
             self.wr32(RUNLIST_BASE_REG, base);
             self.wr32(RUNLIST_SUBMIT_REG, submit);
+        }
+        // PFIFO has accepted this buffer, even if the subsequent wait times out.
+        for entry in self.tracked_tsgs.iter_mut() {
+            if let Some((rl, command)) = entry.staged_command.take() {
+                entry.runlist = rl;
+                entry.preempt_command = command;
+            }
         }
         let eng_rl_reg = 0x2284u64 + 8 * u64::from(runlist);
         let cleared = runlist_wait_loop(
