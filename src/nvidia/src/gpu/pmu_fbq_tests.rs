@@ -20,6 +20,7 @@ struct Model {
     reply_queue: (Queue, u32),
     fail_head_after_reply: Option<u32>,
     fail_payload_reads: u32,
+    halt_on_pass: Option<u32>,
 }
 
 impl Model {
@@ -34,6 +35,7 @@ impl Model {
             reply_queue: (Queue::Low, LPQ_HEAD),
             fail_head_after_reply: None,
             fail_payload_reads: 0,
+            halt_on_pass: None,
         }
     }
 
@@ -153,6 +155,10 @@ impl Io for Model {
     fn interrupt_pass(&mut self) -> Result<bool, NvStatus> {
         self.trace.push("irq".to_string());
         self.passes += 1;
+        if self.halt_on_pass == Some(self.passes) {
+            self.registers.insert(pmu_irq_service::IRQSTAT, pmu_irq_service::BIT_HALT);
+            return Ok(true);
+        }
         let Some(reply) = self
             .replies
             .iter()
@@ -767,6 +773,24 @@ fn halt_is_serviced_when_the_acknowledged_reply_read_fails() {
     );
     assert_eq!(model.fail_payload_reads, 0);
     assert!(transport.has_failed());
+}
+
+#[test]
+fn halt_arriving_during_reply_payload_retry_is_serviced() {
+    use pmu_irq_service::*;
+    let (mut model, mut transport) = ready();
+    transport.interrupt_entry = Some(Gate::running(STATE_INIT_DONE));
+    model.registers.insert(IRQSTAT, BIT_MESSAGE);
+    model.registers.insert(IRQMASK, BIT_MESSAGE | BIT_HALT);
+    model.registers.insert(IRQDEST, BIT_MESSAGE | BIT_HALT);
+    model.registers.insert(MAILBOX0, 0);
+    model.halt_on_pass = Some(2);
+    let tail = model.registers[&MSGQ_TAIL];
+    model.fail_payload_reads = 1;
+    model.replies.push((1, tail, 1, 0, 0, 0, 4));
+    let mut request = bootstrap_request(FALCON_FECS, true);
+    assert_eq!(transport.execute(&mut model, &mut request), Err(NOT_SUPPORTED));
+    assert_eq!(model.passes, 2);
 }
 
 #[test]

@@ -840,7 +840,8 @@ impl Transport {
             |pending: &Pending| pending.reply_short.is_some() && !pending.reply_read;
         if let Some(pending) = self.pending.filter(needs_payload) {
             self.read_reply_payload(io, request, pending)?;
-        } else if io.interrupt_pass()? {
+        }
+        if io.interrupt_pass()? {
             self.pass(io, request)?;
         }
         Ok(())
