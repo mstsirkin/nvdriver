@@ -62,7 +62,7 @@ pub(super) struct RecordingEngine {
     pub timeslice: Option<(u8, u8)>,
     pub dummy: Option<u64>,
     pascal_pool: Option<u64>,
-    gp107_ramfc: bool,
+    pub(super) gp107_ramfc: bool,
     ce2_runlist: Option<u32>,
     unavailable_userd_block: Option<u32>,
     userd_block_owners: BTreeMap<(u32, u32), u64>,

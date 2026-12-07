@@ -4912,6 +4912,7 @@ impl<A: RmAlloc> Table<A> {
                 if engine.uses_gp107_ramfc(channel.gpu) {
                     group.in_use = false;
                     group.schedule_pending = false;
+                    group.compute_preemption_restore_pending = false;
                 }
             }
         }
@@ -5724,6 +5725,22 @@ mod unit_tests {
             retire_pending: false,
             retire_group: None,
         });
+    }
+
+    #[test]
+    fn freeing_last_gp107_channel_discards_its_pending_enable() {
+        let (client, group, channel) = (1, 2, 3);
+        let mut table = Table::new();
+        seed_group_and_channel(&mut table, client, group, channel);
+        let state = table.group_mut(client, group).unwrap();
+        state.compute_preemption_restore_pending = true;
+        state.compute_preemption_unverified = true;
+        let mut engine = crate::rmapi::channel_tests::RecordingEngine::default();
+        engine.gp107_ramfc = true;
+        table.channel_free(&mut engine, client, channel);
+        let state = table.group(client, group).unwrap();
+        assert!(!state.compute_preemption_restore_pending);
+        assert!(state.compute_preemption_unverified);
     }
 
     #[test]
