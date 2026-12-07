@@ -851,6 +851,7 @@ fn a_read_failure_after_reply_retirement_preserves_the_transport() {
 #[test]
 fn a_command_head_failure_can_retire_a_read_reply_before_retrying() {
     let (mut model, mut transport) = ready();
+    let initial_free = transport.memory.as_ref().unwrap().largest_free_bytes();
     let tail = model.registers[&MSGQ_TAIL];
     model.fail_head_after_reply = Some(LPQ_HEAD);
     model.replies.push((1, tail, 1, 0, 0, 0, 4));
@@ -869,6 +870,10 @@ fn a_command_head_failure_can_retire_a_read_reply_before_retrying() {
         Ok(NvStatus::OK)
     );
     assert_eq!(transport.pending, None);
+    assert_eq!(
+        transport.memory.as_ref().unwrap().largest_free_bytes(),
+        initial_free
+    );
 }
 
 #[test]
