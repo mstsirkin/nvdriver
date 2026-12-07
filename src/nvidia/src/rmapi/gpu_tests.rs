@@ -1537,16 +1537,31 @@ fn check_gp107_copy_controls(pci: u32) {
     node.gpu_open(0).unwrap();
     let mut registers = [0xbadf_5040u32; super::node::ATTACH_REGISTERS.len()];
     registers[0] = 0xa;
-    registers[1] = 1;
+    registers[1] = u32::from(pci == 0x1cba_10de);
     node.gpu_attach_registers(0, &registers).unwrap();
     let facts = node.gpus.facts(0xb300).unwrap();
-    let stage = facts.class_stage().unwrap();
-    for engine in [1, 3] {
-        assert!(
-            class_db::records_for_arch(facts.arch(), stage).any(|(class, descriptor)| {
-                class == 0xc0b5 && descriptor == class_db::ENGINE_COPY + engine
-            }),
-            "missing Pascal Copy A on CE{engine}"
+    let fuse = facts.display_fuse.unwrap();
+    assert_eq!(fuse.display_present(), pci == 0x1c82_10de);
+    let loaded = CeMapping::from_present_mask(0xff, 0);
+    for state in [
+        CeState::NotLoaded,
+        CeState::Unknown,
+        CeState::Loaded(loaded),
+    ] {
+        let facts = node.gpus.facts_mut(0xb300).unwrap();
+        facts.ce = state;
+        let stage = facts.class_stage().unwrap();
+        for engine in 0..10 {
+            let supported = state != CeState::NotLoaded && engine < 4;
+            assert_eq!(
+                class_db::records_for_arch(facts.arch(), stage)
+                    .any(|record| record == (0xc0b5, class_db::ENGINE_COPY + engine)),
+                supported
+            );
+        }
+        assert_eq!(
+            stage.removed(class_db::ENGINE_KERNEL_DISPLAY),
+            !fuse.display_present()
         );
     }
 
@@ -1556,7 +1571,7 @@ fn check_gp107_copy_controls(pci: u32) {
     assert_eq!(rc, 0);
     let (rc, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
     assert_eq!(rc, 0);
-    let mut control = |cmd: u32, len: usize| {
+    let control = |node: &mut Node, cmd: u32, len: usize, expected: u32| {
         let mut request = [0u8; 32];
         request[..4].copy_from_slice(&client.to_le_bytes());
         request[4..8].copy_from_slice(&subdevice.to_le_bytes());
@@ -1569,19 +1584,31 @@ fn check_gp107_copy_controls(pci: u32) {
             control_node: true,
         };
         let mut params = std::vec![0; len];
-        let (rc, reply) = escape_call(&mut node, &call, &request, &mut params);
-        assert_eq!((rc, word(&reply, 28)), (0, 0));
+        let (rc, reply) = escape_call(node, &call, &request, &mut params);
+        assert_eq!((rc, word(&reply, 28)), (0, expected));
         params
     };
 
-    let caps = control(CMD_CE_ALL_CAPS, 136);
+    let caps = control(&mut node, CMD_CE_ALL_CAPS, 136, 0);
     assert_eq!(word(&caps, 0), 0x03e3_03e3);
     assert_eq!(word(&caps, 4), 0x03e0_03e0);
     assert_eq!(word(&caps, 0x80), 0x0f);
-    let engines = control(CMD_ENGINES, kernel_ce::ENGINES_BYTES);
+    let engines = control(&mut node, CMD_ENGINES, kernel_ce::ENGINES_BYTES, 0);
     assert_eq!(word(&engines, 0), 9);
     let ids: Vec<_> = (0..9).map(|index| word(&engines, 4 + index * 4)).collect();
     assert_eq!(ids, [1, 9, 10, 11, 12, 0x13, 0x1b, 0x22, 0x26]);
+    for (ce, display) in [(CeState::NotLoaded, Some(fuse)), (CeState::Unknown, None)] {
+        let facts = node.gpus.facts_mut(0xb300).unwrap();
+        facts.ce = ce;
+        facts.display_fuse = display;
+        control(&mut node, CMD_CE_ALL_CAPS, 136, status::NOT_SUPPORTED.0);
+        control(
+            &mut node,
+            CMD_ENGINES,
+            kernel_ce::ENGINES_BYTES,
+            status::NOT_SUPPORTED.0,
+        );
+    }
 }
 
 #[test]
