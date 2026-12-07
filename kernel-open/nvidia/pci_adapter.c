@@ -143,6 +143,7 @@ struct nv_rs_pci {
     raw_spinlock_t pmu_dmem_irq;
     struct kref refs;
     bool removed;
+    bool bar0_frozen;
     struct nv_rs_pci *next_retained;
     bool devinit_dma_retained;
     bool devinit_dma_drained;
@@ -934,12 +935,21 @@ unlock:
     mutex_unlock(&p->access);
     return error;
 }
+/* Frozen GP107 recovery and clock-register accesses share this mutex.
+ * Once the freeze returns, even a worker already inside its polling loop
+ * cannot start another process-context BAR0 register transaction. */
+void nv_rs_pci_set_bar0_frozen(struct nv_rs_pci *p, bool frozen)
+{
+    mutex_lock(&p->access);
+    p->bar0_frozen = frozen;
+    mutex_unlock(&p->access);
+}
 static int nv_rs_pci_access(struct nv_rs_pci *p, u64 offset, u32 *value, bool write)
 {
     int error = 0;
     if (!p || !value || (offset & 3)) return -EINVAL;
     mutex_lock(&p->access);
-    if (nv_rs_pci_is_removed(p)) error = -ENODEV;
+    if (p->bar0_frozen || nv_rs_pci_is_removed(p)) error = -ENODEV;
     else if (p->length < 4 || offset > p->length - 4) error = -ERANGE;
     else if (write) writel(*value, p->bar0 + offset);
     else *value = readl(p->bar0 + offset);

@@ -66,6 +66,13 @@ int main(void){
  lookup_device=NULL;
  u32 v=0xabcdef;CHECK(nv_rs_pci_read32(lease,1,&v)==-EINVAL&&v==0xabcdef);CHECK(nv_rs_pci_read32(lease,sizeof mmio,&v)==-ERANGE);
  CHECK(!nv_rs_pci_write32(lease,4,0x12345678));CHECK(!nv_rs_pci_read32(lease,4,&v)&&v==0x12345678);CHECK(!nv_rs_pci_flush32(lease,4,&v));
+ nv_rs_pci_set_bar0_frozen(lease, true);
+ unsigned int frozen_reads = mmio_reads, frozen_writes = mmio_writes;
+ CHECK(nv_rs_pci_read32(lease, 4, &v) == -ENODEV);
+ CHECK(nv_rs_pci_write32(lease, 4, 0) == -ENODEV);
+ CHECK(mmio_reads == frozen_reads && mmio_writes == frozen_writes);
+ nv_rs_pci_set_bar0_frozen(lease, false);
+ CHECK(!nv_rs_pci_read32(lease, 4, &v) && v == 0x12345678);
  CHECK(!nv_rs_pci_dma_acquire(lease,48));CHECK(!nv_rs_pci_dma_acquire(lease,48));CHECK(nv_rs_pci_negotiate_dma(lease,32)==-EBUSY);CHECK(nv_rs_pci_dma_acquire(lease,32)==-EBUSY);CHECK(p.dev.mask==((1ULL<<48)-1));
  nv_rs_pci_dma_release(lease);CHECK(nv_rs_pci_negotiate_dma(lease,32)==-EBUSY);nv_rs_pci_dma_release(lease);CHECK(!nv_rs_pci_negotiate_dma(lease,32));
  CHECK(nv_rs_pci_negotiate_dma(lease,0)==-EINVAL);CHECK(nv_rs_pci_negotiate_dma(lease,65)==-EINVAL);

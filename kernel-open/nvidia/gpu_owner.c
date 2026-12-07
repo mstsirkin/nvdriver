@@ -1203,6 +1203,7 @@ bool nv_rs_gpu_owner_stop_lost_runtime(struct nv_rs_gpu_owner *owner)
 
     if (!owner || !owner->gp107)
         return true;
+    nv_rs_pci_set_bar0_frozen(owner->pci, true);
     /* A direct diagnostic open can still issue MMIO without a worker. */
     if (!lock_until(&owner->diagnostic_open_lock, deadline))
         return false;
@@ -1227,6 +1228,7 @@ bool nv_rs_gpu_owner_stop_frozen_runtime(struct nv_rs_gpu_owner *owner, bool per
     unsigned long deadline = jiffies + msecs_to_jiffies(10000);
     bool stopped;
 
+    nv_rs_pci_set_bar0_frozen(owner->pci, true);
     /* A direct diagnostic open can still issue MMIO without a worker. */
     if (!lock_until(&owner->diagnostic_open_lock, deadline))
         return false;
@@ -1303,8 +1305,10 @@ void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool reco
 {
     if (!owner)
         return;
-    if (!recovering)
+    if (!recovering) {
+        nv_rs_pci_set_bar0_frozen(owner->pci, false);
         WRITE_ONCE(owner->runtime_abandon, false);
+    }
     smp_store_release(&owner->aer_recovering, recovering);
 }
 void nv_rs_bringup_note(struct nv_rs_pci *pci, u32 code, u32 value)
