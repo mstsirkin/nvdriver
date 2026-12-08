@@ -233,7 +233,8 @@ if [ "$EXTRACT_FIRMWARE" = "1" ] && [ -f tools/extract_gv100_firmware.py ]; then
   firmware_dir=target/firmware/nvidia-rs/580.178.04
   if [ ! -f "$firmware_dir/gv100.fw" ] ||
      [ ! -f "$firmware_dir/gp107-acr.fw" ] ||
-     [ ! -f "$firmware_dir/gp107-pmu.fw" ]; then
+     [ ! -f "$firmware_dir/gp107-pmu.fw" ] ||
+     [ ! -f "$firmware_dir/gp107-nvenc.fw" ]; then
     for cand in \
       /usr/src/nvidia-srv-580.178.04/nvidia/nv-kernel.o_binary \
       /usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary \
@@ -244,7 +245,7 @@ if [ "$EXTRACT_FIRMWARE" = "1" ] && [ -f tools/extract_gv100_firmware.py ]; then
           python3 tools/extract_gv100_firmware.py --rm-object "$cand" --family all ||
             echo "WARN: could not extract pre-GSP firmware packs from $cand." >&2
         else
-          for pack in gp107-acr gp107-pmu; do
+          for pack in gp107-acr gp107-pmu gp107-nvenc; do
             [ -f "$firmware_dir/$pack.fw" ] && continue
             python3 tools/extract_gv100_firmware.py --rm-object "$cand" "--$pack" ||
               echo "WARN: could not extract $pack.fw from $cand." >&2
@@ -252,7 +253,8 @@ if [ "$EXTRACT_FIRMWARE" = "1" ] && [ -f tools/extract_gv100_firmware.py ]; then
         fi
         if [ -f "$firmware_dir/gv100.fw" ] &&
            [ -f "$firmware_dir/gp107-acr.fw" ] &&
-           [ -f "$firmware_dir/gp107-pmu.fw" ]; then
+           [ -f "$firmware_dir/gp107-pmu.fw" ] &&
+           [ -f "$firmware_dir/gp107-nvenc.fw" ]; then
           break
         fi
       fi

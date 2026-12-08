@@ -4733,9 +4733,9 @@ impl Engine for LiveEngine {
             1 | 9 | 10 => Some(0),
             11..=17 => Some(engine - 5),
             0x13 => Some(1),
-            // The signed GP107 CUDA path has no verified encoder runlist or
-            // firmware setup. Reject encoder allocation before submitting DMA.
-            0x1b..=0x1d if matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp107)) => None,
+            0x1b..=0x1d if matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp107)) => {
+                (engine == 0x1b && self.gp107_graphics.as_ref()?.encoder_ready).then_some(2)
+            }
             0x1b => Some(2),
             0x26 => Some(3),
             0x1c => Some(4),
@@ -5364,6 +5364,14 @@ impl Engine for LiveEngine {
         status::OK
     }
 
+    fn runlist_standalone(&mut self, gpu: u32, group: u32, entry: [u32; 4]) -> NvStatus {
+        let chid = entry[2] & 0xfff;
+        if !self.record_tsg(group, self.runlist_active as u8, chid) {
+            return status::NO_MEMORY;
+        }
+        self.runlist_channel(gpu, entry)
+    }
+
     fn runlist_channel(&mut self, _gpu: u32, entry: [u32; 4]) -> NvStatus {
         let entry_bytes = if self.arch_mode.is_legacy_8b_runlist() {
             8u32
@@ -5598,7 +5606,7 @@ impl Engine for LiveEngine {
         channel: u32,
         runlist: u32,
         instance: Instance,
-        _class: u32,
+        class: u32,
     ) -> NvStatus {
         if !self.active || self.pci.is_null() {
             return status::OK;
@@ -5613,8 +5621,21 @@ impl Engine for LiveEngine {
         if sched == u32::MAX {
             return NvStatus(0x65); // NV_ERR_TIMEOUT
         }
+        let nvenc0 = self.arch_mode == EngineArchMode::Pascal(ChipId::Gp107)
+            && class == nv_rs_core::rmapi::channel::CLASS_NVENC_PASCAL
+            && runlist == 2;
         self.wr32(SCHED_DISABLE_REG, sched | rl_bit);
-        self.wr32(RUNLIST_PREEMPT_REG, rl_bit);
+        if nvenc0 {
+            let disabled = self.rd32(SCHED_DISABLE_REG);
+            if disabled == u32::MAX || disabled >> 20 == 0xbad || disabled & rl_bit == 0 {
+                return status::INVALID_STATE;
+            }
+            if let Err(st) = self.pci_write32_checked(RUNLIST_PREEMPT_REG, rl_bit) {
+                return st;
+            }
+        } else {
+            self.wr32(RUNLIST_PREEMPT_REG, rl_bit);
+        }
         let mut preempted = false;
         for _ in 0..50_000 {
             let v = self.rd32(RUNLIST_PREEMPT_REG);
@@ -5667,6 +5688,23 @@ impl Engine for LiveEngine {
         } else {
             ((ctx_phys as u32) & !0xfff, ((ctx_phys >> 32) as u32) & 0xff)
         };
+        if nvenc0 {
+            // _nv027695rm selects the NVENC0 context slot for engine 0xe97b6c00.
+            // Keep scheduling disabled on an ambiguous write to either half.
+            let slot = instance.address + 0x290;
+            let pointer = u64::from(wfi_lo) | (u64::from(wfi_hi) << 32);
+            if let Err((st, _)) = self.pramin_write64_checked(slot, pointer) {
+                return st;
+            }
+            if let Err(st) = self.flush_bus_checked() {
+                return st;
+            }
+            match self.pramin_read64_checked(slot) {
+                Ok(value) if value == pointer => {}
+                Ok(_) => return status::INVALID_STATE,
+                Err(st) => return st,
+            }
+        }
         self.pramin_write32(instance.address + 0x210, wfi_lo);
         self.pramin_write32(instance.address + 0x214, wfi_hi);
         let ramfc_ac = self.pramin_read32(instance.address + 0xac);
@@ -7059,6 +7097,13 @@ impl Engine for LiveEnginePool {
     fn runlist_group(&mut self, gpu: u32, header: [u32; 4]) -> NvStatus {
         match self.by_gpu_mut(gpu) {
             Some(e) => e.runlist_group(gpu, header),
+            None => status::INVALID_STATE,
+        }
+    }
+
+    fn runlist_standalone(&mut self, gpu: u32, group: u32, entry: [u32; 4]) -> NvStatus {
+        match self.by_gpu_mut(gpu) {
+            Some(e) => e.runlist_standalone(gpu, group, entry),
             None => status::INVALID_STATE,
         }
     }

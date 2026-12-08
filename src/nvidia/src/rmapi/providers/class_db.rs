@@ -122,6 +122,9 @@ pub const fn map_class_for_arch(arch: [u32; 3], class: u32) -> Option<u32> {
         // Tegra194 GV11B NVDEC (15480000.nvdec) and NVENC (154c0000.nvenc) are
         // Host1x SoC engines outside 17000000.gpu, not discrete BAR0 engines.
         0xc3b0 | 0xc3b7 if (arch[0] >> 4) == 0x15 => None,
+        0xc3b7 if arch[0] == 0x130 && arch[1] == 7 => {
+            Some(crate::gpu::video_falcon::VideoEngine::Nvenc0.class_id_for_arch(0x137))
+        }
         other => Some(other),
     }
 }
@@ -358,6 +361,13 @@ mod tests {
             .collect();
         assert_eq!(gp100_classes.iter().filter(|&&c| c == 0xc0b5).count(), 1);
         assert!(!gp100_classes.contains(&0xc1b5));
+    }
+
+    #[test]
+    fn gp107_reports_the_pascal_encoder_on_nvenc0() {
+        let mut records = records_for_arch([0x130, 7, 0xa1], Stage::Swept(PRESENT));
+        assert!(records.any(|record| record == (0xc2b7, 0xe97b6c00)));
+        assert_eq!(map_class_for_arch([0x140, 0, 0xa1], 0xc3b7), Some(0xc3b7));
     }
 
     #[test]
