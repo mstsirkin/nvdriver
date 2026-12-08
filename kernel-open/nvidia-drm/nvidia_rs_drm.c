@@ -72,10 +72,15 @@
 #include <drm/drm_client_setup.h>
 #endif
 
-#ifdef NV_RS_HAVE_DRM_FBDEV_TTM_H
+#if defined(NV_RS_HAVE_DRM_FBDEV_TTM_H) && IS_REACHABLE(CONFIG_DRM_TTM_HELPER)
 #include <drm/drm_fbdev_ttm.h>
+#define NV_RS_USE_DRM_FBDEV_TTM
 #elif defined(NV_RS_HAVE_DRM_FBDEV_GENERIC_H)
 #include <drm/drm_fbdev_generic.h>
+#define NV_RS_USE_DRM_FBDEV_GENERIC
+#elif defined(NV_RS_HAVE_DRM_FB_HELPER_GENERIC_SETUP)
+#include <drm/drm_fb_helper.h>
+#define NV_RS_USE_DRM_FBDEV_GENERIC
 #endif
 
 #include "nv_rs_kms_abi.h"
@@ -3081,11 +3086,12 @@ static void nv_rs_drm_setup_fbdev(struct drm_device *dev)
 {
 	if (!modeset || !fbdev)
 		return;
-#if defined(NV_RS_HAVE_DRM_CLIENTS_CLIENT_SETUP_H) || defined(NV_RS_HAVE_DRM_CLIENT_SETUP_H)
+#if (defined(NV_RS_HAVE_DRM_CLIENTS_CLIENT_SETUP_H) || defined(NV_RS_HAVE_DRM_CLIENT_SETUP_H)) && \
+    defined(DRM_FBDEV_TTM_DRIVER_OPS)
 	drm_client_setup(dev, NULL);
-#elif defined(NV_RS_HAVE_DRM_FBDEV_TTM_H)
+#elif defined(NV_RS_USE_DRM_FBDEV_TTM)
 	drm_fbdev_ttm_setup(dev, 32);
-#elif defined(NV_RS_HAVE_DRM_FBDEV_GENERIC_H)
+#elif defined(NV_RS_USE_DRM_FBDEV_GENERIC)
 	drm_fbdev_generic_setup(dev, 32);
 #endif
 }
@@ -3320,6 +3326,13 @@ static int __init nv_rs_drm_init(void)
 	u32 count, i;
 	int ret;
 
+#if !IS_ENABLED(CONFIG_DRM_FBDEV_EMULATION) || !defined(NV_RS_HAVE_DRM_IOSYS_MAP) || \
+    (!defined(NV_RS_USE_DRM_FBDEV_TTM) && !defined(NV_RS_USE_DRM_FBDEV_GENERIC))
+	if (modeset && fbdev) {
+		pr_err("nvidia_rs_drm: fbdev emulation requested but no kernel helper is available\n");
+		return -EOPNOTSUPP;
+	}
+#endif
 	nv_rs_drm_exiting = false;
 	ret = nv_rs_kms_get_ops(&nv_kms);
 	if (ret)
