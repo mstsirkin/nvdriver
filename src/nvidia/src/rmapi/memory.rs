@@ -3762,6 +3762,16 @@ impl<A: RmAlloc> Table<A> {
         self.objects.has_room()
     }
     pub fn remove(&mut self, client: u32, handle: u32) -> Option<Object> {
+        self.remove_with_video_userd(client, handle, false)
+    }
+
+    /// Remove a named object while optionally keeping its contiguous USERD extent.
+    pub fn remove_with_video_userd(
+        &mut self,
+        client: u32,
+        handle: u32,
+        retain_video_userd: bool,
+    ) -> Option<Object> {
         let obj_slot = self.obj_slot(client, handle);
         let need_dma_scan = self.dma_refs_disabled
             || obj_slot.is_none_or(|s| s >= self.dma_refs.len() || self.dma_refs[s] > 0);
@@ -3775,11 +3785,25 @@ impl<A: RmAlloc> Table<A> {
             }
         }
         let slot = obj_slot?;
-        let removed = self.objects.clear_slot(slot)?;
+        let removed = self.objects[slot]?;
         self.obj_index.remove(client, handle, slot);
         if !self.dma_refs_disabled && slot < self.dma_refs.len() {
             self.dma_refs[slot] = 0;
         }
+        if retain_video_userd
+            && !self.objects.iter().flatten().any(|obj| {
+                obj.handle == 0
+                    && backing_shares_resource(obj.gpu, obj.backing, removed.gpu, removed.backing)
+            })
+        {
+            // Reuse the existing slot so allocation failure cannot expose live USERD.
+            let retained = self.objects[slot].as_mut()?;
+            retained.client = 0;
+            retained.handle = 0;
+            self.obj_index.insert(0, 0, slot);
+            return Some(removed);
+        }
+        self.objects.clear_slot(slot)?;
         self.video_cache_on_remove(removed.gpu, removed.backing);
         if let Backing::Virtual {
             space,

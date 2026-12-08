@@ -263,6 +263,11 @@ pub trait Engine {
     /// `_nv028020rm`). No hardware access.
     fn ramfc_policy(&mut self, gpu: u32) -> RamfcPolicy;
 
+    /// GP107's client RAMFC layout uses Pascal CONFIG and no VEID or method buffer.
+    fn uses_gp107_ramfc(&self, _gpu: u32) -> bool {
+        false
+    }
+
     /// `tmrGetCurrentTime` for a notification record: R 0x9410 (high word), R 0x9400 (low
     /// word), R 0x9410 again (the high word must not have changed). Returns the two words
     /// in the order the record stores them: `[high, low]`. Level 6 (the timer is running
@@ -1273,7 +1278,7 @@ pub fn release_userd_orphan<A: RmAlloc>(
 ) {
     match userd_aperture {
         Aperture::Video => {
-            if !channels.userd_orphan(gpu, userd_base) {
+            if !channels.has_video_userd(gpu, userd_base) {
                 memory.drop_video_orphan(gpu, userd_base);
             }
         }
@@ -1365,9 +1370,11 @@ pub struct ChannelRequest<'a> {
     pub admin: bool,
     /// Integrated Volta (`GV11B`) permits unified system-memory USERD (`CLASS_SYSTEM` -> `SystemCoherent`).
     pub allow_sysmem_userd: bool,
-    /// Isolation id of the caller's channel ids. The original uses (domain, process id,
-    /// subprocess id) of the client; here the file the client was allocated through.
+    /// Channel-ID isolation uses the client's PID when known, with the client
+    /// file token as a fallback.
     pub owner: u64,
+    /// The caller's control-file token owns pinned Pascal BAR1 USERD pages.
+    pub userd_owner: u64,
     pub params: &'a mut [u8],
     /// `server::Scope::internal`.
     pub internal: &'a dyn Fn(u32, u32) -> Option<u32>,
@@ -1489,6 +1496,7 @@ impl<A: RmAlloc> Table<A> {
         &self,
         gpu: u32,
         owner: u64,
+        userd_owner: u64,
         kernel: &KernelIds,
         owner_of: &dyn Fn(u32) -> Option<u64>,
         engine: &dyn Engine,
@@ -1496,7 +1504,7 @@ impl<A: RmAlloc> Table<A> {
         let mut id = 0;
         while id < kernel.channels {
             let block = id / CHID_BLOCK;
-            let foreign = !engine.userd_block_available(gpu, block, owner)
+            let foreign = !engine.userd_block_available(gpu, block, userd_owner)
                 || (block < 64 && kernel.channel_blocks >> block & 1 != 0)
                 || self.channels.iter().flatten().any(|channel| {
                     channel.gpu == gpu
@@ -2014,9 +2022,14 @@ impl<A: RmAlloc> Table<A> {
         };
         // kchannelAllocHwID.
         let kernel = engine.kernel_ids(request.gpu);
-        let Some(id) =
-            self.allocate_channel_id(request.gpu, request.owner, &kernel, owner_of, engine)
-        else {
+        let Some(id) = self.allocate_channel_id(
+            request.gpu,
+            request.owner,
+            request.userd_owner,
+            &kernel,
+            owner_of,
+            engine,
+        ) else {
             cleanup_rm_group(self, engine);
             return status::NO_MEMORY;
         };
@@ -2065,7 +2078,12 @@ impl<A: RmAlloc> Table<A> {
                     scatter_id: 0,
                     ..
                 } => {
-                    let Some(addr) = base.checked_add(userd_offset).filter(|_| in_bounds) else {
+                    let video_offset = if engine.uses_gp107_ramfc(request.gpu) {
+                        slot_offset
+                    } else {
+                        userd_offset
+                    };
+                    let Some(addr) = base.checked_add(video_offset).filter(|_| in_bounds) else {
                         cleanup_rm_group(self, engine);
                         return status::INVALID_ADDRESS;
                     };
@@ -2364,7 +2382,11 @@ impl<A: RmAlloc> Table<A> {
         }
         let mut result = engine.instance_zero(gpu, instance, 0, image::RAMFC_BYTES);
         if result == status::OK {
-            result = ramfc(&parameters, &mut |op| apply(engine, gpu, instance, op));
+            result = if engine.uses_gp107_ramfc(gpu) {
+                image::gp107_ramfc(parameters, &mut |op| apply(engine, gpu, instance, op))
+            } else {
+                ramfc(&parameters, &mut |op| apply(engine, gpu, instance, op))
+            };
         }
         engine.instance_end(gpu, instance, Phase::Ramfc);
         if result != status::OK {
@@ -4582,13 +4604,12 @@ impl<A: RmAlloc> Table<A> {
         }
         held
     }
-    /// Whether a channel still holds the video frames of a freed memory object at `base`.
-    pub fn userd_orphan(&self, gpu: u32, base: u64) -> bool {
+    /// Whether any live or retiring channel uses caller-supplied video USERD at `base`.
+    pub fn has_video_userd(&self, gpu: u32, base: u64) -> bool {
         self.channels.iter().flatten().any(|channel| {
             channel.gpu == gpu
                 && channel.userd_aperture == Aperture::Video
                 && !channel.internal_userd
-                && channel.userd_memory == 0
                 && channel.userd_base == base
         })
     }

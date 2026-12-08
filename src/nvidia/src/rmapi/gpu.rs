@@ -3054,6 +3054,15 @@ impl GpuFacts {
         let fuse = self
             .display_fuse
             .or_else(|| self.is_gv11b().then_some(DisplayFuse { jtag: 0, fuse: 1 }))?;
+        if self.has_gp107_four_copy_engines() {
+            // The two board captures expose CE0 through CE3 after KernelCE StateLoad.
+            let present = if self.ce == CeState::NotLoaded {
+                0
+            } else {
+                0x0f
+            };
+            return Some(Stage::Loaded(fuse, !present));
+        }
         Some(match self.ce {
             CeState::Loaded(mapping) => kernel_ce::stage(fuse, &mapping),
             // With the mapping unknown the class list is taken as unaffected, which holds
@@ -3091,6 +3100,15 @@ impl GpuFacts {
     pub fn pwr_limits(&self) -> crate::rmapi::nvml_ctrl::PwrLimits {
         crate::rmapi::nvml_ctrl::pwr_limits_for_board(self.arch(), self.pci_device_id)
     }
+
+    fn has_gp107_four_copy_engines(&self) -> bool {
+        matches!(self.pci_device_id, 0x1cba_10de | 0x1c82_10de)
+            && matches!(self.arch(), [0x130, 7, _])
+    }
+    fn gp107_copy_report_ready(&self) -> bool {
+        self.display_fuse.is_some() && self.ce != CeState::NotLoaded
+    }
+
     /// Any pre-GSP GPU (Maxwell GM10x/GM20x, Pascal GP100..GP108, Volta GV100, Xavier GV11B).
     pub fn is_pre_gsp(&self) -> bool {
         matches!(self.arch()[0], 0x110 | 0x120 | 0x130 | 0x140) || self.is_gv11b()
@@ -8015,6 +8033,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 admin: scope.caller.admin,
                 allow_sysmem_userd,
                 owner,
+                userd_owner: scope.caller.owner,
                 params,
                 internal: scope.internal,
             },
@@ -9254,9 +9273,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 // object that was freed meanwhile gives its frames back with the last
                 // such channel.
                 if let Some(channel) = channel {
-                    if channel.userd_aperture != Aperture::Video
-                        || (!channel.internal_userd && channel.userd_memory == 0)
-                    {
+                    // A different handle for the same backing may have
+                    // been freed while this channel still held it.
+                    if channel.userd_aperture != Aperture::Video || !channel.internal_userd {
                         channel::release_userd_orphan(
                             &self.classes.channels,
                             &mut self.classes.memory,
@@ -9312,9 +9331,6 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             _ => {}
         }
-        // A video memory object that still holds the USERD of a live channel: the frames
-        // Freeing a USERD memory object immediately returns its frames to the allocator
-        // (verified against the executed original in chan-channel-free line 38818).
         let held_by_channel = self
             .classes
             .channels
@@ -9530,7 +9546,30 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
             }
         }
-        if let Some(memory) = self.classes.memory.remove(object.client, object.handle) {
+        let retain_video_userd = self
+            .classes
+            .memory
+            .find(object.client, object.handle)
+            .is_some_and(|memory| {
+                let Backing::Video {
+                    offset,
+                    scatter_id: 0,
+                    ..
+                } = memory.backing
+                else {
+                    return false;
+                };
+                self.classes.channels.has_video_userd(memory.gpu, offset)
+                    && self.gpus.facts_mut(memory.gpu).is_some_and(|facts| {
+                        let arch = facts.arch();
+                        arch[0] == 0x130 && arch[1] == 7
+                    })
+            });
+        if let Some(memory) = self.classes.memory.remove_with_video_userd(
+            object.client,
+            object.handle,
+            retain_video_userd,
+        ) {
             if let Some((orphan_pdb, orphan_sid)) = keep_sparse_orphan {
                 if let Backing::Virtual {
                     range: Some(ext), ..
@@ -10693,6 +10732,17 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 );
                 status::OK
             }
+            CMD_CE_ALL_CAPS if gpu.swept && gpu.has_gp107_four_copy_engines() => {
+                if !gpu.gp107_copy_report_ready() {
+                    return status::NOT_SUPPORTED;
+                }
+                clear(params);
+                // NVIDIA reports two shared graphics CEs and two bidirectional async CEs.
+                put(params, 0, 0x03e3_03e3);
+                put(params, 4, 0x03e0_03e0);
+                put(params, 0x80, 0x0f);
+                status::OK
+            }
             CMD_CE_ALL_CAPS => match gpu.ce {
                 CeState::Loaded(mapping) => {
                     ce_all_caps_for_arch(gpu.arch(), gpu.active_nvlink_mask, &mapping, params)
@@ -11082,10 +11132,18 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_HOST_CAPS => host_caps(&system, &gpu.props, params),
             CMD_ENGINES => {
                 let stage = gpu.engine_stage();
+                let four_copy_engines = gpu.swept && gpu.has_gp107_four_copy_engines();
+                let ready = gpu.gp107_copy_report_ready();
                 // The handler takes the GPU's device lock itself (`_nv054100rm`), which
                 // fails for a GPU that gpumgrGetGpu no longer returns.
                 if self.gpus.instance_of(entry.gpu_id).is_none() {
                     return status::INVALID_DEVICE;
+                }
+                if four_copy_engines {
+                    if !ready {
+                        return status::NOT_SUPPORTED;
+                    }
+                    return kernel_ce::gp107_four_copy_engine_list(params);
                 }
                 match stage {
                     Some(stage) => kernel_ce::engines(stage, params),

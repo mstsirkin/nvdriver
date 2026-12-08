@@ -329,6 +329,24 @@ pub fn engines(stage: Stage, params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
+/// Engine list returned by NVIDIA on the Quadro P2000 Mobile and desktop GTX 1050 Ti.
+pub(crate) fn gp107_four_copy_engine_list(params: &mut [u8]) -> NvStatus {
+    const ENGINES: [u32; 9] = [1, 9, 10, 11, 12, 0x13, 0x1b, 0x22, 0x26];
+    if params.len() < ENGINES_BYTES {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    params[..4].copy_from_slice(&(ENGINES.len() as u32).to_le_bytes());
+    for (word, &engine) in params[4..]
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(ENGINES.iter())
+    {
+        *word = core::hint::black_box(engine).to_le_bytes();
+    }
+    status::OK
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
