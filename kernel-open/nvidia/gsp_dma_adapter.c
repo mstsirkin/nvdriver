@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <linux/acpi.h>
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
 #include <linux/errno.h>
@@ -470,6 +471,37 @@ static int prom_read_u8(struct nv_rs_pci *pci, size_t off, u8 *out)
 		return err;
 	*out = (u8)((lo >> shift) & 0xffU);
 	return 0;
+}
+
+/* The caller retains the GPU lease for the complete ROM acquisition. */
+int nv_rs_board_rom_source(struct nv_rs_pci *pci, u16 *device, bool *acpi)
+{
+	struct pci_dev *pdev = nv_rs_pci_pdev(pci);
+
+	if (!pdev || nv_rs_pci_is_removed(pci))
+		return -ENODEV;
+	*device = pdev->device;
+	*acpi = ACPI_HANDLE(&pdev->dev) &&
+		acpi_has_method(ACPI_HANDLE(&pdev->dev), "_ROM");
+	return 0;
+}
+
+int nv_rs_board_pci_rom(struct nv_rs_pci *pci, u8 *dst, size_t capacity,
+			size_t *copied)
+{
+	struct pci_dev *pdev = nv_rs_pci_pdev(pci);
+	void __iomem *rom;
+	size_t size;
+
+	if (!pdev || nv_rs_pci_is_removed(pci))
+		return -ENODEV;
+	rom = pci_map_rom(pdev, &size);
+	if (!rom)
+		return -ENOENT;
+	*copied = min(size, capacity);
+	memcpy_fromio(dst, rom, *copied);
+	pci_unmap_rom(pdev, rom);
+	return nv_rs_pci_is_removed(pci) ? -ENODEV : 0;
 }
 
 static bool is_vbios_rom_sig(u16 sig)

@@ -33,7 +33,23 @@
 #else
 #include <asm/unaligned.h>
 #endif
-void nv_rs_uvm_unmap_gpu_dev(struct device *dev) { (void)dev; }
+void nv_rs_uvm_begin_dma_retirement(struct nv_rs_uvm_dma_retirement *retirement,
+                                    struct device *dev)
+{
+    (void)retirement;
+    (void)dev;
+}
+void nv_rs_uvm_finish_dma_retirement(struct nv_rs_uvm_dma_retirement *retirement,
+                                     bool dma_quiesced)
+{
+    (void)retirement;
+    (void)dma_quiesced;
+}
+void nv_rs_uvm_retire_gpu_dma(struct device *dev, bool dma_quiesced)
+{
+    (void)dev;
+    (void)dma_quiesced;
+}
 void *nv_rs_uvm_kvzalloc(size_t size);
 void nv_rs_uvm_kvfree(void *ptr);
 void *nv_rs_uvm_kvzalloc(size_t size) { return kvzalloc(size, GFP_KERNEL); }
@@ -148,6 +164,14 @@ static void gpu_lifetime(struct nv_rs_pci *pci)
   * This preparation does not issue GPU register writes or publish readiness. */
  struct nv_rs_probe_info info={0x10de,0x1db5,0x10de,0,0x140000a1,0,0x14000000};
  CHECK(!nv_rs_gpu_owner_queue_init());
+ {
+  struct nv_rs_probe_info gp107={0x10de,0x1cba,0x17aa,0x2266,0x137000a1,0,0x13700000};
+  /* EDU has no PCIe Transaction Pending status. A new GP107 owner must
+   * reject this unverifiable fence before acquiring the caller's PCI lease. */
+  error = nv_rs_gpu_owner_create(pci, &gp107, &duplicate);
+  if (error != -ENODEV || duplicate)
+   panic("NV_RS_VM_FAIL GP107 DMA fence at probe: %d", error);
+ }
  CHECK(nv_rs_pci_get(pci));
  CHECK(!nv_rs_gpu_owner_create(pci,&info,&owner));
  CHECK(nv_rs_gpu_owner_pending()==1);
@@ -667,17 +691,64 @@ static int rmapi_user_pages_split_check(void)
  if(e)pr_err("NV_RS_VM_FAIL rmapi pinned split mapping: %d\n",e);
  return e;
 }
+/* Reuse a hardware GPU's minor for a synthetic GPU. Only the synthetic
+ * ID may resolve a CPU page without a DMA device. */
+static int rmapi_dma_minor_reuse_check(struct device *dev)
+{
+ struct nv_rs_rmapi_gpu_desc gpu = {
+  .domain = 0x1234, .bus = 1, .slot = 1, .dev = dev,
+  .vendor = 0x10de, .device = 0x1db4, .boot0 = 0x140000a1,
+ };
+ const u32 old_id = 0x12340101, new_id = 0x12340102;
+ u64 token, address, phys;
+ int old_minor, new_minor, error = 0;
+
+ old_minor = nv_rs_rmapi_node_gpu_add_desc(&gpu);
+ if (old_minor < 0)
+  return old_minor;
+ nv_rs_rmapi_node_gpu_remove_by_bdf(gpu.domain, gpu.bus, gpu.slot);
+ gpu.slot = 2;
+ gpu.dev = NULL;
+ new_minor = nv_rs_rmapi_node_gpu_add_desc(&gpu);
+ if (new_minor < 0)
+  return new_minor;
+ if (new_minor != old_minor)
+  error = -EINVAL;
+ else if (nv_rs_rmapi_os_alloc_pages(1, PAGE_SIZE, false, 0, &token))
+  error = -ENOMEM;
+ else {
+  if (!nv_rs_rmapi_os_page_dma(old_id, token, 0, &address) ||
+      !nv_rs_rmapi_os_page_dma_batch(old_id, token, 0, 1, &address))
+   error = -ESTALE;
+  if (nv_rs_rmapi_os_page_phys(token, 0, &phys) ||
+      nv_rs_rmapi_os_page_dma(new_id, token, 0, &address) || address != phys ||
+      nv_rs_rmapi_os_page_dma_batch(new_id, token, 0, 1, &address) || address != phys)
+   error = -EIO;
+  nv_rs_rmapi_os_free_pages(token);
+ }
+ nv_rs_rmapi_node_gpu_remove_by_bdf(gpu.domain, gpu.bus, gpu.slot);
+ return error;
+}
 static int rmapi_start(void)
 {
  int e=nv_rs_rmapi_node_init();
  if(e)return e;
  rmapi_gpu=pci_get_device(0x1234,0x11e8,NULL);
  if(!rmapi_gpu){nv_rs_rmapi_node_exit();return -ENODEV;}
- e=nv_rs_rmapi_node_gpu_add(rmapi_gpu,0x140000a1);
+ e=rmapi_dma_minor_reuse_check(&rmapi_gpu->dev);
+ if(e)pr_err("NV_RS_VM_FAIL rmapi DMA minor reuse: %d\n",e);
+ if(!e)e=nv_rs_rmapi_node_gpu_add(rmapi_gpu,0x140000a1);
  if(e!=0){pci_dev_put(rmapi_gpu);rmapi_gpu=NULL;nv_rs_rmapi_node_exit();return e<0?e:-EINVAL;}
  e=nv_rs_rmapi_node_gpu_reader(rmapi_gpu,rmapi_read32,NULL,NULL);
  if(!e)e=rmapi_sysmem_check(rmapi_gpu,0);
  if(!e)e=rmapi_sysmem_check(rmapi_gpu,2);
+ if(!e){
+  u32 id=((u32)(pci_domain_nr(rmapi_gpu->bus)&0xffff)<<16)|
+         ((u32)rmapi_gpu->bus->number<<8)|PCI_SLOT(rmapi_gpu->devfn);
+  e=nv_rs_rmapi_test_retained_dma(&rmapi_gpu->dev,id);
+  if(e)pr_err("NV_RS_VM_FAIL rmapi retained DMA: %d\n",e);
+  else pr_info("NV_RS_VM_NOTE rmapi retained DMA detached before close\n");
+ }
  if(!e)e=rmapi_user_pages_check();
  if(!e)e=rmapi_user_pages_memtype_check(1);
  if(!e)e=rmapi_user_pages_memtype_check(2);
