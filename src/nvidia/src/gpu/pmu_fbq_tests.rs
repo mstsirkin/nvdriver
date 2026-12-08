@@ -17,6 +17,11 @@ struct Model {
     checks: Vec<u32>,
     replies: Vec<Reply>,
     passes: u32,
+    reply_queue: (Queue, u32),
+    fail_head_after_reply: Option<u32>,
+    fail_payload_reads: u32,
+    payload_error: NvStatus,
+    halt_on_pass: Option<u32>,
 }
 
 impl Model {
@@ -28,6 +33,11 @@ impl Model {
             checks: Vec::new(),
             replies: Vec::new(),
             passes: 0,
+            reply_queue: (Queue::Low, LPQ_HEAD),
+            fail_head_after_reply: None,
+            fail_payload_reads: 0,
+            payload_error: NvStatus(0x999),
+            halt_on_pass: None,
         }
     }
 
@@ -78,6 +88,13 @@ impl Io for Model {
     type Timeout = ();
 
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        if self.fail_head_after_reply == Some(offset)
+            && self.passes != 0
+            && self.registers[&MSGQ_HEAD] == self.registers[&MSGQ_TAIL]
+        {
+            self.fail_head_after_reply = None;
+            return Err(NvStatus(0x999));
+        }
         let value = *self
             .registers
             .get(&offset)
@@ -93,6 +110,10 @@ impl Io for Model {
     }
 
     fn surface_read(&mut self, offset: u32, out: &mut [u8]) -> Result<(), NvStatus> {
+        if offset == LPQ_OFFSET + REQUEST_OFFSET && self.fail_payload_reads != 0 {
+            self.fail_payload_reads -= 1;
+            return Err(self.payload_error);
+        }
         self.trace.push(format!(
             "l:{:x}+{:x}",
             SURFACE + u64::from(offset),
@@ -136,6 +157,11 @@ impl Io for Model {
     fn interrupt_pass(&mut self) -> Result<bool, NvStatus> {
         self.trace.push("irq".to_string());
         self.passes += 1;
+        if self.halt_on_pass == Some(self.passes) {
+            self.registers
+                .insert(pmu_irq_service::IRQSTAT, pmu_irq_service::BIT_HALT);
+            return Ok(true);
+        }
         let Some(reply) = self
             .replies
             .iter()
@@ -144,8 +170,9 @@ impl Io for Model {
         else {
             return Ok(false);
         };
-        let index = (self.registers[&LPQ_HEAD] + ELEMENTS - 1) % ELEMENTS;
-        let start = (LPQ_OFFSET + index * COMMAND_ELEMENT) as usize;
+        let (queue, head) = self.reply_queue;
+        let index = (self.registers[&head] + ELEMENTS - 1) % ELEMENTS;
+        let start = (queue.offset() + index * COMMAND_ELEMENT) as usize;
         let sequence = self.surface[start + 0xb];
         self.surface[start + 0x18] = 0;
         self.surface[start + 0x19] = reply.4;
@@ -228,6 +255,40 @@ fn traced_layout_and_request_bytes() {
 }
 
 #[test]
+fn gp107_requests_use_the_pascal_command_heads() {
+    for (queue, register) in [(Queue::High, 0x10_a4a0), (Queue::Low, 0x10_a4a4)] {
+        let mut transport = Transport::for_gp107();
+        let mut model = Model::new(0);
+        model.registers.remove(&LPQ_HEAD);
+        model.registers.insert(register, 0);
+        model.reply_queue = (queue, register);
+        model.surface[MSGQ_OFFSET as usize..][..MESSAGE_ELEMENT as usize]
+            .copy_from_slice(&init_message(&BTreeMap::new()));
+        assert_eq!(transport.receive_init(&mut model), Ok(NvStatus::OK));
+        model.replies.push((1, 1, 1, 0, 0, 0, 4));
+
+        let mut request = region_request(1, 0);
+        assert_eq!(
+            transport.execute_on(&mut model, queue, &mut request),
+            Ok(NvStatus::OK)
+        );
+        assert_eq!(request[0x10], 0x77);
+        assert_eq!(model.registers[&register], 1);
+        assert_eq!(model.registers[&MSGQ_TAIL], 2);
+        assert!(!model.registers.contains_key(&HPQ_HEAD));
+        assert!(!model.registers.contains_key(&LPQ_HEAD));
+        assert_eq!(
+            model
+                .trace
+                .iter()
+                .filter(|event| event.starts_with(&format!("r:{register:x}:")))
+                .count(),
+            4,
+        );
+    }
+}
+
+#[test]
 fn message_element_checks() {
     let message = reply_message(3, (1, 1, 7, 2, 0, 0, 4));
     let parsed = MessageElement::parse(&message);
@@ -282,6 +343,34 @@ fn ready() -> (Model, Transport) {
     model.registers.insert(MSGQ_HEAD, 1);
     model.trace.clear();
     (model, transport)
+}
+
+#[test]
+fn acr_region_registration_reuses_an_acknowledged_region() {
+    let (mut model, mut transport) = ready();
+    model.replies.push((1, 1, 1, 0, 0, 0, 4));
+    assert_eq!(
+        transport.register_region(&mut model, (1, 0)),
+        Ok(NvStatus::OK)
+    );
+    assert!(transport.region_sent());
+    model.trace.clear();
+    assert_eq!(
+        transport.register_region(&mut model, (1, 1)),
+        Err(INVALID_STATE)
+    );
+    assert_eq!(
+        transport.register_region(&mut model, (1, 0)),
+        Ok(NvStatus::OK)
+    );
+    assert!(model.trace.is_empty());
+
+    transport.shut_down();
+    assert!(!transport.region_sent());
+    assert_eq!(
+        transport.register_region(&mut model, (1, 0)),
+        Err(NOT_READY)
+    );
 }
 
 #[test]
@@ -597,6 +686,8 @@ fn a_reply_for_a_longer_request_is_refused_not_indexed() {
         index: 0,
         heap_offset: 0,
         bytes: 0x18,
+        reply_short: None,
+        reply_read: false,
         done: false,
     });
     let tail = model.registers[&MSGQ_TAIL];
@@ -611,8 +702,8 @@ fn a_reply_for_a_longer_request_is_refused_not_indexed() {
     );
 }
 
-/// Fails the interrupt query of the wait.
-struct Broken(Model);
+/// Fails staging or the interrupt query of the published request.
+struct Broken(Model, bool);
 impl Io for Broken {
     type Timeout = ();
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
@@ -628,7 +719,11 @@ impl Io for Broken {
         self.0.surface_write(offset, bytes)
     }
     fn bus_flush(&mut self) -> Result<(), NvStatus> {
-        self.0.bus_flush()
+        if self.1 {
+            Err(NvStatus(0x999))
+        } else {
+            self.0.bus_flush()
+        }
     }
     fn timeout_start(&mut self) -> Result<(), NvStatus> {
         self.0.timeout_start()
@@ -651,13 +746,255 @@ impl Io for Broken {
 }
 
 #[test]
+fn transient_reply_payload_read_failure_is_retried_after_tail_advance() {
+    let (mut model, mut transport) = ready();
+    let tail = model.registers[&MSGQ_TAIL];
+    model.fail_payload_reads = 1;
+    model.replies.push((1, tail, 1, 0, 0, 0, 4));
+    let mut request = bootstrap_request(FALCON_FECS, true);
+    assert_eq!(
+        transport.execute(&mut model, &mut request),
+        Ok(NvStatus::OK)
+    );
+    assert_eq!(model.registers[&MSGQ_TAIL], (tail + 1) % ELEMENTS);
+    assert_eq!(model.fail_payload_reads, 0);
+    assert_eq!(request[0x10], 0x77);
+    assert!(!transport.has_failed());
+}
+
+#[test]
+fn halt_is_serviced_when_the_acknowledged_reply_read_fails() {
+    use pmu_irq_service::*;
+    let (mut model, mut transport) = ready();
+    transport.interrupt_entry = Some(Gate::running(STATE_INIT_DONE));
+    for addr in [IRQSTAT, IRQMASK, IRQDEST] {
+        model.registers.insert(addr, BIT_MESSAGE | BIT_HALT);
+    }
+    model.registers.insert(MAILBOX0, 0);
+    let tail = model.registers[&MSGQ_TAIL];
+    model.fail_payload_reads = 1;
+    model.replies.push((1, tail, 1, 0, 0, 0, 4));
+    let mut request = bootstrap_request(FALCON_FECS, true);
+    assert_eq!(
+        transport.execute(&mut model, &mut request),
+        Err(NOT_SUPPORTED)
+    );
+    assert_eq!(model.fail_payload_reads, 0);
+    assert!(transport.has_failed());
+}
+
+#[test]
+fn halt_arriving_during_reply_payload_retry_is_serviced() {
+    use pmu_irq_service::*;
+    let (mut model, mut transport) = ready();
+    transport.interrupt_entry = Some(Gate::running(STATE_INIT_DONE));
+    model.registers.insert(IRQSTAT, BIT_MESSAGE);
+    model.registers.insert(IRQMASK, BIT_MESSAGE | BIT_HALT);
+    model.registers.insert(IRQDEST, BIT_MESSAGE | BIT_HALT);
+    model.registers.insert(MAILBOX0, 0);
+    model.halt_on_pass = Some(2);
+    let tail = model.registers[&MSGQ_TAIL];
+    model.fail_payload_reads = 1;
+    model.replies.push((1, tail, 1, 0, 0, 0, 4));
+    let mut request = bootstrap_request(FALCON_FECS, true);
+    assert_eq!(
+        transport.execute(&mut model, &mut request),
+        Err(NOT_SUPPORTED)
+    );
+    assert_eq!(model.passes, 2);
+    assert!(transport.has_failed());
+}
+
+#[test]
+fn malformed_reply_payload_fails_without_retry() {
+    for error in [NvStatus::INVALID_ARGUMENT, INVALID_STATE] {
+        let (mut model, mut transport) = ready();
+        let tail = model.registers[&MSGQ_TAIL];
+        model.fail_payload_reads = 1;
+        model.payload_error = error;
+        model.replies.push((1, tail, 1, 0, 0, 0, 4));
+        let mut request = bootstrap_request(FALCON_FECS, true);
+        assert_eq!(transport.execute(&mut model, &mut request), Err(error));
+        assert_eq!(model.passes, 1);
+        assert!(transport.has_failed());
+    }
+}
+
+#[test]
+fn repeated_reply_payload_read_failures_stop_at_the_request_deadline() {
+    let (mut model, mut transport) = ready();
+    let tail = model.registers[&MSGQ_TAIL];
+    model.fail_payload_reads = 3;
+    model.checks.push(TIMEOUT.0);
+    model.replies.push((1, tail, 1, 0, 0, 0, 4));
+    let mut request = bootstrap_request(FALCON_FECS, true);
+    assert_eq!(transport.execute(&mut model, &mut request), Ok(TIMEOUT));
+    assert_eq!(model.fail_payload_reads, 1);
+    assert!(transport.has_failed());
+}
+
+#[test]
+fn a_region_acknowledgment_survives_a_command_head_read_failure() {
+    for reply_status in [0, 1] {
+        let (mut model, mut transport) = ready();
+        model.fail_head_after_reply = Some(LPQ_HEAD);
+        model.replies.push((1, 1, 1, 0, reply_status, 0, 4));
+        assert_eq!(
+            transport.register_region(&mut model, (1, 0)),
+            Err(NvStatus(0x999))
+        );
+        assert_eq!(transport.region_sent(), reply_status == 0);
+        assert!(transport.has_unretired_reply());
+        if reply_status == 0 {
+            assert_eq!(
+                transport.register_region(&mut model, (2, 0)),
+                Err(INVALID_STATE)
+            );
+            assert_eq!(model.registers[&LPQ_HEAD], 1);
+        }
+    }
+}
+
+fn check_halt_with_retirement_error(retry: bool) {
+    use pmu_irq_service::*;
+    let (mut model, mut transport) = ready();
+    transport.interrupt_entry = Some(Gate::running(STATE_INIT_DONE));
+    let bits = BIT_MESSAGE | BIT_HALT;
+    model
+        .registers
+        .insert(IRQSTAT, if retry { BIT_MESSAGE } else { bits });
+    model.registers.insert(IRQMASK, bits);
+    model.registers.insert(IRQDEST, bits);
+    model.registers.insert(MAILBOX0, 0);
+    model.fail_head_after_reply = Some(LPQ_HEAD);
+    model.fail_payload_reads = u32::from(retry);
+    model.halt_on_pass = retry.then_some(2);
+    model.replies.push((1, 1, 1, 0, 0, 0, 4));
+    let mut request = bootstrap_request(FALCON_FECS, true);
+    assert_eq!(
+        transport.execute(&mut model, &mut request),
+        Err(NOT_SUPPORTED)
+    );
+    assert!(transport.has_failed());
+    assert_eq!(
+        transport.execute(&mut model, &mut request),
+        Err(INVALID_STATE)
+    );
+    assert_eq!(model.registers[&LPQ_HEAD], 1);
+}
+
+#[test]
+fn a_sampled_halt_takes_precedence_over_a_reply_retirement_error() {
+    check_halt_with_retirement_error(false);
+}
+
+#[test]
+fn a_halt_latched_during_payload_retry_precedes_the_retirement_error() {
+    check_halt_with_retirement_error(true);
+}
+
+#[test]
+fn a_halt_after_deferred_retirement_blocks_the_next_doorbell() {
+    use pmu_irq_service::*;
+    let (mut model, mut transport) = ready();
+    transport.interrupt_entry = Some(Gate::running(STATE_INIT_DONE));
+    model.registers.insert(IRQSTAT, BIT_MESSAGE);
+    model.registers.insert(IRQMASK, BIT_MESSAGE | BIT_HALT);
+    model.registers.insert(IRQDEST, BIT_MESSAGE | BIT_HALT);
+    model.registers.insert(MAILBOX0, 0);
+    model.fail_head_after_reply = Some(LPQ_HEAD);
+    model.replies.push((1, 1, 1, 0, 0, 0, 4));
+    let mut request = bootstrap_request(FALCON_FECS, true);
+    assert_eq!(
+        transport.execute(&mut model, &mut request),
+        Err(NvStatus(0x999))
+    );
+    assert!(transport.has_unretired_reply());
+    model.halt_on_pass = Some(2);
+    assert_eq!(
+        transport.execute(&mut model, &mut request),
+        Err(NOT_SUPPORTED)
+    );
+    assert_eq!(model.registers[&LPQ_HEAD], 1);
+    assert!(transport.has_failed());
+}
+
+#[test]
+fn a_read_failure_after_reply_retirement_preserves_the_transport() {
+    let (mut model, mut transport) = ready();
+    let tail = model.registers[&MSGQ_TAIL];
+    model.fail_head_after_reply = Some(MSGQ_HEAD);
+    model.replies.push((1, tail, 1, 0, 0, 0, 4));
+    let mut request = bootstrap_request(FALCON_FECS, true);
+    assert_eq!(
+        transport.execute(&mut model, &mut request),
+        Err(NvStatus(0x999))
+    );
+    assert_eq!(transport.pending, None);
+    assert!(!transport.has_failed());
+}
+
+#[test]
+fn a_command_head_failure_can_retire_a_read_reply_before_retrying() {
+    let (mut model, mut transport) = ready();
+    let initial_free = transport.memory.as_ref().unwrap().largest_free_bytes();
+    let tail = model.registers[&MSGQ_TAIL];
+    model.fail_head_after_reply = Some(LPQ_HEAD);
+    model.replies.push((1, tail, 1, 0, 0, 0, 4));
+    let mut request = bootstrap_request(FALCON_FECS, true);
+    assert_eq!(
+        transport.execute(&mut model, &mut request),
+        Err(NvStatus(0x999))
+    );
+    assert!(transport.pending.is_some_and(|p| p.reply_read && !p.done));
+    assert!(!transport.has_failed());
+
+    let tail = model.registers[&MSGQ_TAIL];
+    model.replies.push((2, tail, 2, 0, 0, 0, 4));
+    assert_eq!(
+        transport.execute(&mut model, &mut request),
+        Ok(NvStatus::OK)
+    );
+    assert_eq!(transport.pending, None);
+    assert_eq!(
+        transport.memory.as_ref().unwrap().largest_free_bytes(),
+        initial_free
+    );
+}
+
+#[test]
 fn a_failed_wait_leaves_no_pending_request() {
     let (model, mut transport) = ready();
-    let mut broken = Broken(model);
+    let mut broken = Broken(model, false);
     let mut request = bootstrap_request(FALCON_FECS, true);
     assert_eq!(
         transport.execute(&mut broken, &mut request),
         Err(NvStatus(0x999))
     );
     assert_eq!(transport.pending, None);
+    assert!(transport.has_failed());
+    assert_eq!(
+        transport.execute(&mut broken, &mut request),
+        Err(INVALID_STATE)
+    );
+}
+
+#[test]
+fn a_failed_stage_preserves_the_sequence_and_command_heap() {
+    let (model, mut transport) = ready();
+    let mut broken = Broken(model, true);
+    let sequence = transport.last_sequence;
+    let head = transport.command_head(Queue::Low);
+    let index = broken.0.registers[&head];
+    for _ in 0..128 {
+        let mut request = bootstrap_request(FALCON_FECS, true);
+        assert_eq!(
+            transport.execute(&mut broken, &mut request),
+            Err(NvStatus(0x999))
+        );
+        assert_eq!(transport.pending, None);
+        assert!(!transport.has_failed());
+        assert_eq!(transport.last_sequence, sequence);
+        assert_eq!(broken.0.registers[&head], index);
+    }
 }

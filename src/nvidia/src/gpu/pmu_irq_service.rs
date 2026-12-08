@@ -125,28 +125,32 @@ pub fn service<S: Io>(
     if pass.pending == 0 {
         return Ok(pass);
     }
-    if pass.pending & BIT_EXTERNAL_ERROR != 0 {
-        io.state_dump(DUMP_KIND)?;
-        let value = io.read32(EXTERNAL_ERROR)?;
-        io.write32(EXTERNAL_ERROR, value & 0x7fff_ffff)?;
-    }
     let mut serviced = false;
-    if pass.pending & BIT_MESSAGE != 0 {
-        if io.read32(MAILBOX0)? == MAILBOX_MARKER {
-            io.write32(MAILBOX0, 0)?;
-            pass.marker = true;
-        } else {
-            serviced = true;
-            if transport.is_ready() {
-                transport.receive(io, reply)?;
+    let service_messages = (|| {
+        if pass.pending & BIT_EXTERNAL_ERROR != 0 {
+            io.state_dump(DUMP_KIND)?;
+            let value = io.read32(EXTERNAL_ERROR)?;
+            io.write32(EXTERNAL_ERROR, value & 0x7fff_ffff)?;
+        }
+        if pass.pending & BIT_MESSAGE != 0 {
+            if io.read32(MAILBOX0)? == MAILBOX_MARKER {
+                io.write32(MAILBOX0, 0)?;
+                pass.marker = true;
             } else {
-                pass.init = Some(transport.receive_init(io)?);
+                serviced = true;
+                if transport.is_ready() {
+                    transport.receive(io, reply)?;
+                } else {
+                    pass.init = Some(transport.receive_init(io)?);
+                }
             }
         }
-    }
+        Ok(())
+    })();
     if pass.pending & BIT_HALT != 0 {
-        io.halted()?;
+        transport.handle_halt(io)?;
     }
+    service_messages?;
     io.write32(IRQSCLR, pass.pending)?;
     if serviced {
         if !transport.is_ready() {

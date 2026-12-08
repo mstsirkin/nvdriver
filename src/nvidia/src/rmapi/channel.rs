@@ -269,6 +269,19 @@ pub trait Engine {
         false
     }
 
+    /// Route a CUDA boost acquire, clear or subdevice destruction to the live GP107 PMU.
+    fn gp107_cuda_boost(
+        &mut self,
+        _gpu: u32,
+        _client: u32,
+        _handle: u32,
+        _flags: u32,
+        _duration: u32,
+        _destroy: bool,
+    ) -> NvStatus {
+        NvStatus::NOT_SUPPORTED
+    }
+
     /// `tmrGetCurrentTime` for a notification record: R 0x9410 (high word), R 0x9400 (low
     /// word), R 0x9410 again (the high word must not have changed). Returns the two words
     /// in the order the record stores them: `[high, low]`. Level 6 (the timer is running
