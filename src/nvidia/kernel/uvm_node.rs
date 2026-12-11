@@ -1026,23 +1026,6 @@ fn find_tree(token: u64) -> Option<&'static SysmemPageTree> {
         .find(|t| t.active && t.token == token && t.hold.takes_new_mappings())
 }
 
-fn find_tree_by_client_and_gpu_mut(
-    client: u32,
-    gpu_id: u32,
-) -> Option<&'static mut SysmemPageTree> {
-    let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
-    let matches_client = |tree: &SysmemPageTree| {
-        tree.active && tree.hold.takes_new_mappings() && (tree.token >> 32) as u32 == client
-    };
-    if let Some(pos) = trees
-        .iter()
-        .position(|t| matches_client(t) && t.gpu_id == gpu_id)
-    {
-        return Some(&mut trees.as_mut_slice()[pos]);
-    }
-    trees.iter_mut().find(|t| matches_client(t))
-}
-
 /// UVM peer mapping into a GA10x pair's BAR1 window: system-memory-aperture PTEs to the owner's BAR1 bus address,
 /// uncached, without atomics (PCIe), pitch kind; 2 MiB PTEs where the VA, the bus address and the length allow (as
 /// nvdriver's own video-memory path and NVIDIA's UVM for external memory), 4 KiB at the edges. With 4 KiB tables for
@@ -1761,7 +1744,7 @@ impl Backend for KernelUvmBackend {
 
     fn retain_channel_into(
         &mut self,
-        _gpu_va_space: u64,
+        gpu_va_space: u64,
         channel: &RmUserObject,
         out: &mut ChannelInfo,
     ) -> Result<NvStatus, Unavailable> {
@@ -1776,8 +1759,17 @@ impl Backend for KernelUvmBackend {
         if crate::gsp_route::ga10x_retain_into(channel.client, channel.object, out) {
             return Ok(status::OK);
         }
-        let (runlist_id, group_id, _chid, _inst_addr, ctx_vram, ctx_size) =
-            match unsafe { rmapi_node::lookup_channel(channel.client, channel.object) } {
+        let Some(tree) = find_tree(gpu_va_space) else {
+            return Ok(status::INVALID_STATE);
+        };
+        let lookup = unsafe {
+            rmapi_node::lookup_channel(
+                channel.client, channel.object, Some(tree.gpu_id), Some(gpu_va_space),
+                Some((tree.root_phys, true)),
+            )
+        };
+        let (runlist_id, group_id, _chid, _inst_addr, graphics, ctx_vram, ctx_size) =
+            match lookup {
                 Ok(found) => found,
                 Err(st) => return Ok(st),
             };
@@ -1786,7 +1778,7 @@ impl Backend for KernelUvmBackend {
         out.token = (u64::from(channel.client) << 32) | u64::from(channel.object);
         out.runlist_id = runlist_id;
         out.tsg = Some(group_id);
-        if runlist_id == 0 && ctx_vram != 0 && ctx_size != 0 {
+        if graphics && ctx_vram != 0 && ctx_size != 0 {
             out.resources[0] = ChannelResource {
                 id: 0,
                 descriptor: ctx_vram,
@@ -1860,42 +1852,50 @@ impl Backend for KernelUvmBackend {
 
     fn bind_channel(
         &mut self,
+        gpu_va_space: u64,
         channel: u64,
         resources: &[(u32, u64)],
     ) -> Result<NvStatus, Unavailable> {
         let client = (channel >> 32) as u32;
         let handle = channel as u32;
-        if let Ok(gpu_id) = unsafe { rmapi_node::channel_gpu_id(client, handle) }
-            && let Some(tree) = find_tree_by_client_and_gpu_mut(client, gpu_id)
-            && let Err(st) = tree.ensure_ready()
-        {
-            return Ok(st);
-        }
         // GA10x: GSP-RM binds the buffers at UVM's VAs (PROMOTE_CTX); the mappings are in place
         #[cfg(not(nv_rs_edu_guest))]
         if let Some(st) = crate::gsp_route::ga10x_bind(client, handle, resources) {
             return Ok(NvStatus(st));
         }
-        let gpu_id = match unsafe { rmapi_node::channel_gpu_id(client, handle) } {
+        let gpu_id = match unsafe { rmapi_node::channel_gpu_id(client, handle, Some(gpu_va_space)) } {
             Ok(id) => id,
             Err(st) => return Ok(st),
         };
-        if let Some(tree) = find_tree_by_client_and_gpu_mut(client, gpu_id) {
-            // Map the 3 global GR circular buffers (BUNDLE_CB, PAGEPOOL, ATTRIBUTE_CB)
-            // referenced by the saved golden context image once per V2 VA space, before
-            // promoting the channel context so OOM leaves channel state untouched and
-            // fails the current bind while preserving retry on a later bind.
-            if !resources.is_empty() && !tree.globals_mapped {
-                let globals = unsafe { rmapi_node::global_ctx_buffers_phys(gpu_id) };
-                if !map_global_ctx_buffers(tree, &globals) {
-                    unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
-                    return Ok(status::NO_MEMORY);
-                }
-                tree.globals_mapped = true;
+        let Some(tree) = find_tree_mut(gpu_va_space) else {
+            return Ok(status::INVALID_STATE);
+        };
+        if tree.gpu_id != gpu_id {
+            return Ok(status::INVALID_DEVICE);
+        }
+        if let Err(st) = tree.ensure_ready() {
+            return Ok(st);
+        }
+        // Map the three global GR buffers in the exact tree that owns MAIN.
+        if !resources.is_empty() && !tree.globals_mapped {
+            let globals = unsafe { rmapi_node::global_ctx_buffers_phys(gpu_id) };
+            if !map_global_ctx_buffers(tree, &globals) {
+                unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+                return Ok(status::NO_MEMORY);
+            }
+            tree.globals_mapped = true;
+        }
+        // Confirm the graphics mappings before promotion makes the context
+        // schedulable. On error the caller unwinds its channel ranges, and
+        // the next tree user must invalidate again before using those VAs.
+        if !resources.is_empty() {
+            if let Err(st) = tree.flush_tlb_checked() {
+                tree.tlb_rollback_pending = true;
+                return Ok(st);
             }
         }
-        let (st, gpu_id) = unsafe { rmapi_node::bind_channel_context(client, handle, resources) };
-        if let Some(tree) = find_tree_by_client_and_gpu_mut(client, gpu_id) {
+        let (st, _) = unsafe { rmapi_node::bind_channel_context(client, handle, resources) };
+        if resources.is_empty() {
             unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
         }
         Ok(st)
@@ -2287,7 +2287,7 @@ impl Backend for KernelUvmBackend {
             let page_idx = ((va - range.base) / PAGE_4K) as usize;
             let cpu = unsafe { ptr::read(range.cpu_pages.add(page_idx)) };
             let phys = unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, cpu) };
-            if !tree.map_page_4k(va, phys, false, Protection::ReadWriteAtomic, false) {
+            if phys == 0 || !tree.map_page_4k(va, phys, false, Protection::ReadWriteAtomic, false) {
                 if i > 0 {
                     unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
                 }

@@ -2412,6 +2412,16 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         }
     }
 
+    /// Physical address and system-memory aperture registered for this UVM VA space.
+    pub fn vas_page_directory(&self, va_space: u64) -> Option<(u64, bool)> {
+        let slot = self
+            .address_spaces
+            .iter()
+            .flatten()
+            .find(|slot| slot.handle == va_space)?;
+        slot.page_dir.map(|root| (root.phys, !root.vidmem))
+    }
+
     /// Returns `(user_client, user_va_space)` for a duped user VA space, or `None` for
     /// UVM-internal VA spaces.
     pub fn vas_user_handles(&self, va_space: u64) -> Option<(u32, u32)> {
@@ -2957,17 +2967,11 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         Ok((index, slot))
     }
 
-    /// Returns `(va_space_handle, gpu_id, bar0_vaddr, hw_pde3, hw_pde0, hw_runlist, hw_tsg_id)`
+    /// Returns `(va_space_handle, gpu_id, bar0_vaddr, hw_pde3, hw_pde0, ce_index, hw_tsg_id)`
     /// for an allocating TSG.
     pub fn tsg_hw_info(&self, tsg: u64) -> Option<(u64, u32, usize, u64, u64, u32, u16)> {
         let (idx, t) = self.active_tsg_slot(tsg).ok()?;
         let (gpu_id, bar0, pde3, pde0) = self.vas_hw_info(t.va_space_handle)?;
-        // GV100: CE2..CE8 -> runlists 6..=12; CE0/1 -> runlist 0.
-        let runlist = if t.engine_index >= 2 && t.engine_index <= 8 {
-            t.engine_index + 4
-        } else {
-            0
-        };
         let hw_tsg_id = (32 + idx) as u16;
         Some((
             t.va_space_handle,
@@ -2975,7 +2979,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
             bar0,
             pde3,
             pde0,
-            runlist,
+            t.engine_index,
             hw_tsg_id,
         ))
     }
@@ -4768,7 +4772,6 @@ mod tests {
         assert_eq!(n_excl, 1);
         assert_eq!(scratch[0].1, chid2);
         assert_eq!(reg.channel_hw_info(ch1), Some((1, 2, 3, chid1)));
-
         reg.mark_channel_retiring(ch1);
         assert_eq!(reg.collect_runlist_channels(1, 0, 2, &mut scratch), 1);
         assert_eq!(scratch[0].1, chid2);

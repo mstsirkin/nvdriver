@@ -4,6 +4,7 @@
  * Exports all 76 `nvUvmInterface*` symbols with exact 580.178.04 C prototypes
  * and Linux CONFIG_MODVERSIONS CRCs, forwarding every call into `nvidia_rs.ko`'s
  * Rust `nv_rs_uvm_iface_*` state machine. */
+#include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/io.h>
 #include <linux/module.h>
@@ -1558,7 +1559,12 @@ EXPORT_SYMBOL(nvUvmInterfaceReleaseChannel);
 
 void nvUvmInterfaceStopChannel(void *retainedChannel, NvBool bImmediate)
 {
-	(void)nv_rs_uvm_iface_stop_channel(h2u(retainedChannel), !!bImmediate);
+	/* UVM unmaps after this void callback returns. Keep it waiting while
+	 * hardware retirement is unconfirmed, even on permanent failure.
+	 * Each attempt drops the RM and node locks before we sleep. */
+	while (nv_rs_uvm_iface_stop_channel(h2u(retainedChannel), !!bImmediate) ==
+	       NV_ERR_NOT_READY)
+		msleep(100);
 }
 EXPORT_SYMBOL(nvUvmInterfaceStopChannel);
 

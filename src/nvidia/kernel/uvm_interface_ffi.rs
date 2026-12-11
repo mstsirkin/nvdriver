@@ -41,6 +41,10 @@ use nv_rs_core::uvm::interface_dispatch::{
 unsafe extern "C" {
     fn nv_rs_rm_api_lock();
     fn nv_rs_rm_api_unlock();
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_node_lock();
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_node_unlock();
     fn nv_rs_uvm_fault_poll_stop();
     fn nv_rs_rmapi_gpu_dma_bits(gpu_id: u32) -> u32;
     #[cfg(not(nv_rs_edu_guest))]
@@ -401,6 +405,24 @@ impl Drop for LockGuard {
     #[inline(always)]
     fn drop(&mut self) {
         unsafe { nv_rs_rm_api_unlock() };
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+struct NodeLockGuard;
+
+#[cfg(not(nv_rs_edu_guest))]
+impl NodeLockGuard {
+    unsafe fn acquire() -> Self {
+        unsafe { nv_rs_rmapi_node_lock() };
+        Self
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl Drop for NodeLockGuard {
+    fn drop(&mut self) {
+        unsafe { nv_rs_rmapi_node_unlock() };
     }
 }
 
@@ -1686,7 +1708,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
             Ok(h) => h,
             Err(st) => return st.0,
         };
-        let Some((va_space, gpu_id, bar0, pde3, pde0, runlist, hw_tsg_id)) =
+        let Some((va_space, gpu_id, bar0, pde3, pde0, ce_index, hw_tsg_id)) =
             tsg_hw.filter(|&(_, gpu_id, ..)| bind && gpu_id != 0)
         else {
             *channel_out = h;
@@ -1700,6 +1722,13 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
             let _ = iface.channel_destroy(h);
             return status::INVALID_STATE.0;
         }
+        let runlist = match crate::rmapi_node::uvm_hw_ce_runlist(gpu_id, ce_index) {
+            Ok(runlist) => runlist,
+            Err(st) => {
+                let _ = iface.channel_destroy(h);
+                return st.0;
+            }
+        };
         let (Some(hw_chid), Some(gpfifo_va)) =
             (iface.channel_hw_chid(h), iface.alloc_internal_gpu_va(gpu_id, gpfifo_bytes, 0x1000))
         else {
@@ -2186,28 +2215,40 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel(
         if retained_out.is_null() {
             return NvStatus::INVALID_ARGUMENT.0;
         }
+        // The node lock serializes PRAMIN access. Acquire it after the RM
+        // API lock, which modeset also takes before entering the node.
         let _guard = LockGuard::acquire();
+        #[cfg(not(nv_rs_edu_guest))]
+        let _node_guard = NodeLockGuard::acquire();
         let iface = iface_mut();
         match iface.retain_channel(va_space, user_client, user_channel) {
             Ok(h) => {
                 *retained_out = h;
                 #[cfg(not(nv_rs_edu_guest))]
-                let ch_lookup = match crate::rmapi_node::lookup_channel(user_client, user_channel) {
+                let ch_lookup = match crate::rmapi_node::lookup_channel(
+                    user_client,
+                    user_channel,
+                    iface.vas_hw_info(va_space).map(|(gpu, _, _, _)| gpu),
+                    iface.vas_user_handles(va_space)
+                        .map(|(client, handle)| (u64::from(client) << 32) | u64::from(handle)),
+                    iface.vas_page_directory(va_space),
+                ) {
                     Ok(v) => Some(v),
-                    Err(st)
-                        if st == NvStatus(0x65) || st == nv_rs_core::rmapi::status::NO_MEMORY =>
-                    {
+                    // Only the missing native channel case uses the bridge's
+                    // synthetic context. A failed native context lookup must
+                    // release the reference and return the actual error.
+                    Err(st) if st == nv_rs_core::rmapi::status::INVALID_CHANNEL => None,
+                    Err(st) => {
                         let _ = iface.release_channel(h);
                         *retained_out = 0;
                         return st.0;
                     }
-                    Err(_) => None,
                 };
                 #[cfg(nv_rs_edu_guest)]
-                let ch_lookup: Option<(u32, u32, u32, u64, u64, u64)> = None;
-                let (runlist_id, group_id, chid, inst_addr, ctx_vram, ctx_size) =
-                    ch_lookup.unwrap_or((0, 0, 0, 0, 0, 0));
-                let engine_type = if runlist_id == 0 { 1u32 } else { 2u32 };
+                let ch_lookup: Option<(u32, u32, u32, u64, bool, u64, u64)> = None;
+                let (runlist_id, group_id, chid, inst_addr, graphics, ctx_vram, ctx_size) =
+                    ch_lookup.unwrap_or((0, 0, 0, 0, true, 0, 0));
+                let engine_type = if graphics { 1u32 } else { 2u32 };
                 if !inst_base_out.is_null() {
                     *inst_base_out = inst_addr;
                 }
@@ -2224,10 +2265,10 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel(
                     *engine_type_out = engine_type;
                 }
                 if !ctx_vram_out.is_null() {
-                    *ctx_vram_out = if runlist_id == 0 { ctx_vram } else { 0 };
+                    *ctx_vram_out = ctx_vram;
                 }
                 if !ctx_size_out.is_null() {
-                    *ctx_size_out = if runlist_id == 0 { ctx_size } else { 0 };
+                    *ctx_size_out = ctx_size;
                 }
                 if !uuid_out.is_null() {
                     let uuid = iface
@@ -2275,7 +2316,11 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_bind_channel_resources(
         if count > 0 && (resource_ids.is_null() || resource_vas.is_null()) {
             return NvStatus::INVALID_ARGUMENT.0;
         }
+        // The node lock serializes PRAMIN access. Acquire it after the RM
+        // API lock, which modeset also takes before entering the node.
         let _guard = LockGuard::acquire();
+        #[cfg(not(nv_rs_edu_guest))]
+        let node_guard = crate::rmapi_node::RmapiNodeLockGuard::acquire();
         let iface = iface_mut();
         #[cfg(not(nv_rs_edu_guest))]
         let channel = iface.retained_channel_info(retained_channel);
@@ -2295,7 +2340,12 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_bind_channel_resources(
                 *slot = (*resource_ids.add(i), *resource_vas.add(i));
             }
             let st = crate::rmapi_node::uvm_bind_channel_resources(
-                user_client, user_channel, &res_pairs[..n], iface.vas_hw_lifetime(va_space), pde3,
+                &node_guard,
+                user_client,
+                user_channel,
+                &res_pairs[..n],
+                iface.vas_hw_lifetime(va_space),
+                pde3,
             );
             if st != NvStatus::OK {
                 return st.0;
@@ -2312,15 +2362,21 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_stop_channel(
     immediate: bool,
 ) -> u32 {
     unsafe {
+        // The node lock serializes PRAMIN access. Acquire it after the RM
+        // API lock, which modeset also takes before entering the node.
         let _guard = LockGuard::acquire();
+        #[cfg(not(nv_rs_edu_guest))]
+        let _node_guard = NodeLockGuard::acquire();
         let iface = iface_mut();
         #[cfg(not(nv_rs_edu_guest))]
         if let Some((_va_space, user_client, user_channel)) =
             iface.retained_channel_info(retained_channel)
         {
-            // the stock UVM module's own bImmediate, as nvGpuOpsStopChannel sends it (nv_gpu_ops.c:10960); stock
-            // nvUvmInterfaceStopChannel returns void, so the stock module gets no confirmation either way
-            let _ = crate::rmapi_node::stop_channel_context(user_client, user_channel, immediate);
+            if crate::rmapi_node::stop_channel_context(user_client, user_channel, immediate)
+                == nv_rs_core::uvm::channel_stop::ChannelStop::Unconfirmed
+            {
+                return nv_rs_core::rmapi::status::NOT_READY.0;
+            }
         }
         iface.stop_channel(retained_channel, immediate).0
     }
@@ -4298,6 +4354,45 @@ fn pma_bulk_free_preserves_split_capacity_under_memory_pressure() {
     assert_eq!(registry.pma_alloc_pages(device, 8 * GIB, &mut whole), NvStatus::OK);
     assert_eq!(whole[0], 8 * GIB);
     assert_eq!(registry.pma_free_pages(device, &whole, 8 * GIB), NvStatus::OK);
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn retained_channel_bind_takes_node_lock_once() {
+    use crate::rmapi_node::{lock_test_engine_pool, test_after_next_node_unlock, test_node_lock_depth, test_rmapi_node};
+
+    std::thread_local! {
+        static DEPTH_AT_FIRST_UNLOCK: core::cell::Cell<Option<usize>> = const { core::cell::Cell::new(None) };
+    }
+
+    let _serial = lock_test_engine_pool();
+    let _node = test_rmapi_node();
+    let (session, device, va_space, channel) = unsafe {
+        let iface = iface_mut();
+        let uuid = [0xba; 16];
+        iface.add_probed_gpu(UvmGpuDescriptor::tesla_v100(uuid, 0x1db1 << 16, 16 << 30)).unwrap();
+        let (session, _) = iface.session_create().unwrap();
+        let device = iface.device_create(session, &uuid).unwrap();
+        let (va_space, _) = iface.address_space_create(device, 0, 1 << 20, false).unwrap();
+        let channel = iface.retain_channel(va_space, 1, 2).unwrap();
+        (session, device, va_space, channel)
+    };
+
+    // The node lookup rejects the stale RM handles, but it must return
+    // without acquiring the same non-recursive mutex a second time.
+    test_after_next_node_unlock(|| DEPTH_AT_FIRST_UNLOCK.set(Some(test_node_lock_depth())));
+    let st = unsafe { nv_rs_uvm_iface_bind_channel_resources(channel, ptr::null(), ptr::null(), 0) };
+    let depth = DEPTH_AT_FIRST_UNLOCK.take();
+    unsafe {
+        let iface = iface_mut();
+        assert_eq!(iface.release_channel(channel), NvStatus::OK);
+        assert_eq!(iface.address_space_destroy(va_space), NvStatus::OK);
+        iface.device_destroy(device);
+        iface.session_destroy(session);
+    }
+    assert_eq!(st, status::INVALID_CHANNEL.0);
+    assert_eq!(test_node_lock_depth(), 0);
+    assert_eq!(depth, Some(0));
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest)))]

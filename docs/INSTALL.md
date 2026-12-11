@@ -326,13 +326,34 @@ Some custom kernels (such as CachyOS or custom Gentoo kernels) disable `CONFIG_M
   sudo python3 tools/extract_gv100_firmware.py --family all
   sudo cp -r target/firmware/nvidia-rs /lib/firmware/
   ```
+- **GP107 CUDA:** Install the GP107 firmware from the Linux firmware project. The graphics initialization files belong under `/lib/firmware/nvidia/gp107/gr/`. The driver needs `sw_nonctx.bin`, `sw_ctx.bin`, `sw_bundle_init.bin` and `sw_method_init.bin` in addition to the signed GPU firmware. Compression is supported when enabled by your kernel.
 - **GSP-RM cards (Turing / Ampere / Ada / Hopper / Blackwell):** Ensure `/lib/firmware/nvidia/<version>/gsp_tu10x.bin` or `gsp_ga10x.bin` is installed (provided by your distro's `linux-firmware` or NVIDIA driver package).
+
+GP107 CUDA bring-up does not initialize NVENC. Encoder allocations are
+rejected before scheduling work.
+
+A GP107 bring-up note `4c470026` reports the usable VRAM in MiB when
+initialization stops for insufficient memory. A zero value can indicate that
+the platform firmware did not initialize the GPU.
 
 ### GP104 recovery after a Devinit DMA timeout
 
 If a Tesla P4 or GTX 1070 logs `Devinit DMA retained`, close its clients and unbind it from `nvidia_rs`. The driver keeps the DMA buffers and pins the module, so an unload attempt reports that the module is in use. Cleanup checks for disabled bus mastering and drained PCIe transactions while the function is unbound.
 
 Binding the function to `nvidia_rs` retries the drain during PCI probe. The probe returns `EAGAIN` while the old owner finishes cleanup. Once the kernel logs `Devinit DMA cleanup complete; BAR0 released`, bind again. If the device remains connected and the drain keeps failing, arrange a maintenance power cycle. The driver can also release the buffers when PCI reports a physical disconnect.
+
+### Preparing a GP107 device for manual unbind
+
+Close GPU applications first. As root, write `1` to
+`/sys/bus/pci/devices/<BDF>/prepare_remove` before writing the device address
+to the driver's `unbind` file. Preparation stops the runtime worker and
+blocks new runtime starts until the next bind. Only proceed with unbind if
+preparation succeeds. If preparation is interrupted or times out, the driver
+keeps the device bound while the worker retires, and the write can be retried.
+
+If firmware retirement fails and the driver reports that a reboot is required,
+it retains the hardware backing and keeps the module pinned. Reboot before
+trying to bind this GPU again or unload the module.
 
 ### Testing Safely Without Risking Your Host Desktop (VFIO VM)
 

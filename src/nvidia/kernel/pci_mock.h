@@ -256,5 +256,19 @@ static u32 readl(const void *address)
 }
 static void writel(u32 value,void*address){mmio_writes++;assert(address>=(void*)mmio&&(char*)address<(char*)mmio+sizeof mmio);*(u32*)address=value;}
 static inline void writel_relaxed(u32 value, void *address) { writel(value, address); }
+static inline void writeq(u64 value, void *address)
+{
+    writel((u32)value, address);
+    writel((u32)(value >> 32), (char *)address + 4);
+}
+static inline void *ioremap_wc(resource_size_t phys, unsigned long bytes)
+{
+    if (!current || phys < current->start || bytes > sizeof mmio ||
+        phys - current->start > sizeof mmio - bytes)
+        return NULL;
+    return (char *)mmio + (phys - current->start);
+}
+#define min_t(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))
+static inline void cond_resched(void) {}
 static inline void iounmap(void *addr) { (void)addr; }
 static inline void wmb(void) {}

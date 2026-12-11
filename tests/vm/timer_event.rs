@@ -157,7 +157,7 @@ unsafe extern "C" {
         call: unsafe extern "C" fn(*mut c_void) -> i32,
     ) -> i32;
 }
-pub unsafe fn run(gpu: &GpuLease) -> i32 {
+unsafe fn run(gpu: &GpuLease) -> i32 {
     unsafe {
         let mut checks = 0;
         macro_rules! check {
@@ -347,4 +347,9 @@ pub unsafe fn run(gpu: &GpuLease) -> i32 {
         check!(DROPS.load(Ordering::Acquire) == 2); //32
         checks
     }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vm_os_event(lease: *const GpuLease) -> i32 {
+    unsafe { run(&*lease) }
 }

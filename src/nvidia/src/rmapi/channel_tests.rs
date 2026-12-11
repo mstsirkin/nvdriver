@@ -57,12 +57,14 @@ pub(super) struct RecordingEngine {
     pub buffers: Vec<ContextBuffer>,
     /// The call with this name fails with the status.
     pub fail: Option<(&'static str, NvStatus)>,
+    pub(super) fail_first_preempts: usize,
+    pub(super) fail_enable_once: Option<u32>,
     pub scrub_rebuild_runlist: Option<u32>,
     pub runlist_prefix: usize,
     pub timeslice: Option<(u8, u8)>,
     pub dummy: Option<u64>,
     pascal_pool: Option<u64>,
-    gp107_ramfc: bool,
+    pub(super) gp107_ramfc: bool,
     ce2_runlist: Option<u32>,
     unavailable_userd_block: Option<u32>,
     userd_block_owners: BTreeMap<(u32, u32), u64>,
@@ -88,6 +90,8 @@ impl Default for RecordingEngine {
             words: BTreeMap::new(),
             buffers: Vec::new(),
             fail: None,
+            fail_first_preempts: 0,
+            fail_enable_once: None,
             scrub_rebuild_runlist: None,
             runlist_prefix: 0,
             timeslice: None,
@@ -270,6 +274,10 @@ impl Engine for RecordingEngine {
     }
     fn enable(&mut self, _: u32, channel: u32) -> NvStatus {
         self.log.push(format!("enable ch={channel:x}"));
+        if self.fail_enable_once == Some(channel) {
+            self.fail_enable_once = None;
+            return status::INVALID_STATE;
+        }
         self.result("enable")
     }
     fn disable(&mut self, _: u32, channel: u32) -> NvStatus {
@@ -338,6 +346,10 @@ impl Engine for RecordingEngine {
             "preempt group={group:x} wait={} timeout={timeout_us:x?}",
             u8::from(wait)
         ));
+        if self.fail_first_preempts != 0 {
+            self.fail_first_preempts -= 1;
+            return status::INVALID_STATE;
+        }
         self.result("preempt")
     }
     fn gr_object_alloc(&mut self, _: u32, object: &GrObject) -> NvStatus {
@@ -948,6 +960,44 @@ fn group_validation_and_ids() {
 }
 
 #[test]
+fn channels_keep_the_directory_programmed_at_allocation() {
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    let replacement = PageDir {
+        address: 0x1_2345_6000,
+        sysmem: true,
+        ..DIRECTORY
+    };
+    for (handle, directory) in [(CH0, DIRECTORY), (CH1, replacement)] {
+        assert_eq!(
+            world
+                .node
+                .classes
+                .set_page_directory(world.client, SPACE, Some(directory)),
+            status::OK
+        );
+        let params = ChannelParams::workload(u64::from(handle - CH0), NOTIFIER, SHARE);
+        assert_eq!(world.channel(TSG, handle, &params).0, 0);
+    }
+    for (handle, directory) in [(CH0, DIRECTORY), (CH1, replacement)] {
+        let info = world
+            .node
+            .classes
+            .channels
+            .channel_info(world.client, handle)
+            .unwrap();
+        assert_eq!(info.page_directory, directory);
+        let lo = world.engine.word(info.instance.address, 0x200).unwrap();
+        let hi = world.engine.word(info.instance.address, 0x204).unwrap();
+        assert_eq!(
+            (u64::from(hi) << 32) | u64::from(lo & !0xfff),
+            directory.address
+        );
+        assert_eq!(lo & 3 == 2, directory.sysmem);
+    }
+}
+
+#[test]
 fn share_ids_and_the_page_directory_precondition() {
     let mut world = World::new();
     assert_eq!(
@@ -1276,6 +1326,7 @@ fn image_has_the_words_of_the_traced_kernel_channel() {
     let resolver = Fixed {
         space: SpaceInfo {
             handle: 7,
+            identity: 0,
             space: VaSpace {
                 externally_owned: true,
                 ..VaSpace::DEVICE_DEFAULT
@@ -2135,6 +2186,7 @@ fn work_submit_token_writes_the_notifier() {
     let resolver = Fixed {
         space: SpaceInfo {
             handle: 7,
+            identity: 0,
             space: VaSpace {
                 externally_owned: true,
                 ..VaSpace::DEVICE_DEFAULT
@@ -4698,6 +4750,195 @@ fn gp107_caller_video_userd_remains_reserved_until_the_last_channel_is_freed() {
 }
 
 #[test]
+fn gp107_parent_free_resubmits_failed_child_runlist_removal() {
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, 0, SHARE))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH0, 0x5c00_0050, channel::CLASS_COMPUTE, &[0; 16])
+            .0,
+        0
+    );
+    let client = world.client;
+    world
+        .node
+        .classes
+        .channels
+        .set_context_bound(client, CH0, true);
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    let physical = world
+        .node
+        .classes
+        .channels
+        .channel(client, CH0)
+        .unwrap()
+        .physical;
+    world.engine.gp107_ramfc = true;
+    world.engine.fail = Some(("runlist-submit", status::INVALID_STATE));
+    world
+        .node
+        .classes
+        .channels
+        .internal_free(&mut world.engine, client, physical);
+    world.engine.take();
+    world
+        .node
+        .classes
+        .channels
+        .internal_free(&mut world.engine, client, physical);
+    let retry = world.engine.take();
+    assert!(retry.iter().any(|op| op.starts_with("runlist-submit")));
+    assert!(!retry.iter().any(|op| op.starts_with("unbind")));
+    world.engine.fail = None;
+    assert_eq!(world.free(CH0), 0);
+    let recovered = world.engine.take();
+    let submit = recovered
+        .iter()
+        .position(|op| op.starts_with("runlist-submit"))
+        .unwrap();
+    let unbind = recovered
+        .iter()
+        .position(|op| op.starts_with("unbind"))
+        .unwrap();
+    assert!(submit < unbind);
+}
+
+#[test]
+fn gp107_device_parent_channels_preempt_their_implicit_tsg_before_free() {
+    for (class, runlist, timeout) in [
+        (channel::CLASS_COMPUTE_PASCAL_B, 0, false),
+        (channel::CLASS_COPY_PASCAL_A, 5, false),
+        (channel::CLASS_COMPUTE_PASCAL_B, 0, true),
+        (channel::CLASS_COPY_PASCAL_A, 5, true),
+    ] {
+        let mut world = World::bare();
+        let mut facts = GpuFacts::new(0x1370_00a1, 0x1cba_10de, 0x0000_10de, 0xa1);
+        facts.video = v100().facts.unwrap().video;
+        world.node.gpus.set_facts(GPU, facts).unwrap();
+        world.engine.gp107_ramfc = true;
+        world.engine.ce2_runlist = Some(5);
+        let client = world.client;
+        world.populate(client);
+        let mut params = ChannelParams::workload(0, NOTIFIER, 0);
+        params.space = SPACE;
+        params.userd = 0;
+        params.userd_offset = 0;
+        assert_eq!(
+            world
+                .alloc(DEVICE, CH0, channel::CLASS_CHANNEL_PASCAL, &params.bytes())
+                .0,
+            0
+        );
+        let object_params = if class == channel::CLASS_COPY_PASCAL_A {
+            copy_params(0, 2).to_vec()
+        } else {
+            vec![0; 16]
+        };
+        assert_eq!(world.alloc(CH0, CH0 + 3, class, &object_params).0, 0);
+        // The fixture's address space is externally owned, as with a UVM client.
+        assert!(world
+            .node
+            .classes
+            .channels
+            .set_context_bound(client, CH0, true));
+        assert_eq!(
+            world
+                .control(CH0, channel::CMD_CHANNEL_SCHEDULE, &[1, 0, 0])
+                .0,
+            0
+        );
+        let info = world
+            .node
+            .classes
+            .channels
+            .channel_info(client, CH0)
+            .unwrap();
+        assert_eq!(info.runlist, runlist);
+        let submit = world.engine.take();
+        assert!(submit.iter().any(|op| op.starts_with("runlist-group ")));
+        assert!(submit.iter().any(|op| op.starts_with("runlist-channel ")));
+
+        if timeout {
+            world.engine.fail = Some(("preempt", NvStatus(0x65)));
+        }
+        assert_eq!(world.free(CH0), 0);
+        let mut ops = world.engine.take();
+        if timeout {
+            let unbind = format!("unbind ch={:x}", info.id);
+            let free = format!("instance-free ch={:x} {:x}", info.id, info.instance.address);
+            let group_free = format!("method-buffers-free group={:x}", info.group_id);
+            let assert_retained = |events: &[String]| {
+                assert!(!events.contains(&unbind));
+                assert!(!events.contains(&free));
+                assert!(!events.contains(&group_free));
+            };
+            assert_retained(&ops);
+            assert!(world
+                .node
+                .classes
+                .channels
+                .channels
+                .iter()
+                .flatten()
+                .any(|ch| {
+                    ch.retire_pending && ch.id == info.id && ch.instance == info.instance
+                }));
+            world
+                .node
+                .classes
+                .channels
+                .reap_retired_channels(&mut world.engine, GPU, runlist);
+            let retry = world.engine.take();
+            assert_retained(&retry);
+
+            world.engine.fail = None;
+            world
+                .node
+                .classes
+                .channels
+                .reap_retired_channels(&mut world.engine, GPU, runlist);
+            let recovery = world.engine.take();
+            let preempt = format!("preempt group={:x} wait=1 timeout=None", info.group_id);
+            let position = |event: &str| {
+                recovery
+                    .iter()
+                    .position(|op| op == event)
+                    .unwrap_or_else(|| {
+                        panic!("Missing {event} in {recovery:?}");
+                    })
+            };
+            assert!(position(&preempt) < position(&unbind));
+            assert!(position(&unbind) < position(&free));
+            assert!(position(&free) < position(&group_free));
+            ops.extend(recovery);
+        }
+        let first = |name: &str| {
+            ops.iter().position(|op| op == name).unwrap_or_else(|| {
+                panic!("Missing {name} in {ops:?}");
+            })
+        };
+        let preempt = first(&format!(
+            "preempt group={:x} wait=1 timeout=None",
+            info.group_id
+        ));
+        let remove = first(&format!("runlist-submit rl={runlist:x}"));
+        let unbind = first(&format!("unbind ch={:x}", info.id));
+        let free = first(&format!(
+            "instance-free ch={:x} {:x}",
+            info.id, info.instance.address
+        ));
+        assert!(first(&format!("disable ch={:x}", info.id)) < preempt);
+        assert!(preempt < remove && remove < unbind && unbind < free);
+    }
+}
+
+#[test]
 fn gp100_ce2_allocation_preserves_the_compute_channel_runlist() {
     let mut world = World::bare();
     let mut facts = GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x0000_10de, 0xa1);
@@ -5825,6 +6066,7 @@ fn gv11b_sysmem_userd_fails_when_page_dma_is_unsupported() {
     let resolver = Fixed {
         space: SpaceInfo {
             handle: SPACE,
+            identity: 0,
             space: VaSpace {
                 externally_owned: true,
                 ..VaSpace::DEVICE_DEFAULT

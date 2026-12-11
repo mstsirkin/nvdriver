@@ -83,7 +83,7 @@ $(AUDIT_CFG_DIR)/audit.o: $(AUDIT_CFG_DIR)/audit.a Makefile
 .PHONY: audit-os-event
 audit-os-event: $(RLIB_DIR)/libnv_rs_core.rlib $(RLIB_DIR)/libnv_rs_abi.rlib
 	@mkdir -p $(ROOT)/target/codegen
-	"$(RUSTC)" $(RUST_COMMON) --crate-type=staticlib -C lto=fat --crate-name nv_rs_os_event_audit $(ROOT)/tests/vm/rust_backing.rs --extern nv_rs_abi=$(RLIB_DIR)/libnv_rs_abi.rlib --extern nv_rs_core=$(RLIB_DIR)/libnv_rs_core.rlib -L dependency=$(RLIB_DIR) -o $(ROOT)/target/codegen/os-event-production-rustc.a
+	"$(RUSTC)" $(RUST_COMMON) --crate-type=staticlib -C lto=fat --crate-name nv_rs_os_event_audit $(ROOT)/tests/vm/os_event_audit.rs --extern nv_rs_abi=$(RLIB_DIR)/libnv_rs_abi.rlib --extern nv_rs_core=$(RLIB_DIR)/libnv_rs_core.rlib -L dependency=$(RLIB_DIR) -o $(ROOT)/target/codegen/os-event-production-rustc.a
 	python3 $(ROOT)/tools/prepare_kernel_archive.py $(ROOT)/target/codegen/os-event-production-rustc.a $(ROOT)/target/codegen/os-event-production.a --ar "$(AR)" --nm "$(NM)"
 	$(LD) -r --gc-sections --whole-archive $(ROOT)/target/codegen/os-event-production.a --no-whole-archive -u vm_os_event -o $(ROOT)/target/codegen/os-event-production.o
 	$(OBJCOPY) --remove-section=.llvmbc --remove-section=.llvmcmd --remove-section=.eh_frame --remove-section=.eh_frame_hdr --remove-section=.gcc_except_table $(ROOT)/target/codegen/os-event-production.o
@@ -91,3 +91,6 @@ audit-os-event: $(RLIB_DIR)/libnv_rs_core.rlib $(RLIB_DIR)/libnv_rs_abi.rlib
 
 # The OsMemory provider of the RM API nodes is a submodule file of kernel/rmapi_node.rs.
 $(OUT)/libnv_rs_kernel.a: kernel/rmapi_memory.rs
+
+# Retain the GP107 retirement query for the C GPU owner.
+$(OUT)/nv-rust.o_binary: private override LD += -u nv_rs_gp107_runtime_quarantined

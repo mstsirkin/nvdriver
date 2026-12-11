@@ -11,6 +11,7 @@ use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::chip_arch::ArchFamily;
 use nv_rs_core::gpu::gr_global_buffers;
+use nv_rs_core::gpu::cilp_preempt::ComputePreemptMode;
 use nv_rs_core::gpu::gv100_irq_service::{
     clear_pgraph_exceptions, ServiceOutcome, StormGuardedServicer, PMC_BIT_PGRAPH,
     PMC_INTR_EN_SET_0, XVE_EOI,
@@ -50,6 +51,9 @@ use nv_rs_core::uvm::replayable_faults::{
 unsafe extern "C" {
     fn nv_rs_pci_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
+    fn nv_rs_pci_bar0_fill32(pci: *mut c_void, offset: u64, value: u32, count: u32) -> i32;
+    fn nv_rs_rmapi_kvzalloc(size: usize) -> *mut c_void;
+    fn nv_rs_rmapi_kvfree(ptr: *mut c_void);
     fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32_irq(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_pci_bar1_map(pci: *mut c_void, offset: u64, bytes: u64) -> i32;
@@ -343,6 +347,8 @@ const fn global_buffer_size(size: Option<gr_global_buffers::Size>) -> u32 {
         None => panic!("global context buffer size out of range"),
     }
 }
+// GP107 _nv033715rm writes the compute mode in the FECS MAIN header.
+const GP107_MAIN_COMPUTE_PREEMPTION_OFFSET: u64 = 0x84;
 
 const PRAMIN_WIN_REG: u64 = 0x1700;
 const PRAMIN_BASE: u64 = 0x70_0000;
@@ -572,6 +578,8 @@ struct Pt4kAllocation {
 /// Per-TSG runlist tracking entry for clean preemption/teardown without a 64-TSG cap.
 #[derive(Clone, Copy)]
 pub struct TsgTrack {
+    preempt_command: Option<u32>,
+    staged_command: Option<(u8, u32)>,
     pub tsg_id: u32,
     pub runlist: u8,
 }
@@ -799,6 +807,78 @@ impl DynamicBar1Hw {
     }
 }
 
+/// Host-RAM shadow of the immutable Pascal FECS-saved golden GR context image.
+/// Backed by `nv_rs_rmapi_kvzalloc` / `nv_rs_rmapi_kvfree`.
+pub struct GoldenShadow {
+    ptr: *mut u32,
+    words: usize,
+    source_vram: u64,
+}
+
+impl GoldenShadow {
+    pub const fn empty() -> Self {
+        Self {
+            ptr: core::ptr::null_mut(),
+            words: 0,
+            source_vram: 0,
+        }
+    }
+
+    pub fn clear_and_free(&mut self) {
+        if !self.ptr.is_null() {
+            // SAFETY: `self.ptr` was allocated by `nv_rs_rmapi_kvzalloc`.
+            unsafe { nv_rs_rmapi_kvfree(self.ptr.cast()) };
+        }
+        self.ptr = core::ptr::null_mut();
+        self.words = 0;
+        self.source_vram = 0;
+    }
+
+    #[inline(never)]
+    pub fn populate_from_bytes(&mut self, source_vram: u64, bytes: &[u8]) -> bool {
+        self.clear_and_free();
+        if source_vram == 0 || source_vram & 3 != 0 || bytes.is_empty() || bytes.len() & 3 != 0 {
+            return false;
+        }
+        let word_count = bytes.len() / 4;
+        // SAFETY: `nv_rs_rmapi_kvzalloc` returns zeroed `kvzalloc` memory or NULL on OOM.
+        let raw = unsafe { nv_rs_rmapi_kvzalloc(bytes.len()) };
+        if raw.is_null() {
+            return false;
+        }
+        if (raw as usize) & (core::mem::align_of::<u32>() - 1) != 0 {
+            unsafe { nv_rs_rmapi_kvfree(raw) };
+            return false;
+        }
+        let dst = raw.cast::<u32>();
+        for i in 0..word_count {
+            let off = i * 4;
+            let word =
+                u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
+            // Volatile word store avoids LLVM `memcpy` GOT relocations and SIMD.
+            unsafe { core::ptr::write_volatile(dst.add(i), word) };
+        }
+        self.ptr = dst;
+        self.words = word_count;
+        self.source_vram = source_vram;
+        true
+    }
+
+    #[inline]
+    pub fn words_for(&self, src: u64, bytes: u64) -> Option<&[u32]> {
+        if self.ptr.is_null() || self.words == 0 || self.source_vram == 0 {
+            return None;
+        }
+        let expected_bytes = (self.words as u64).checked_mul(4)?;
+        if src != self.source_vram || bytes != expected_bytes {
+            return None;
+        }
+        // SAFETY: `self.ptr` points to `self.words` initialized `u32` elements
+        // allocated by `nv_rs_rmapi_kvzalloc` and verified 4-byte aligned.
+        Some(unsafe { core::slice::from_raw_parts(self.ptr, self.words) })
+    }
+}
+
 /// Live hardware state of one initialized GPU behind the RM API node.
 pub struct LiveEngine {
     #[cfg(not(nv_rs_edu_guest))]
@@ -825,6 +905,8 @@ pub struct LiveEngine {
     pub method_buf_bytes: u32,
     pub method_bufs: KernelVec<Bar2MethodBuf>,
     pascal_userd_bar1: Option<PascalUserdBar1>,
+    bar1_restore_pending: bool,
+    drain_pending: bool,
     pub num_channels: u32,
     /// Top-down internal VRAM allocator (instance blocks, dummy page, runlists).
     pub vram_cursor: u64,
@@ -853,6 +935,9 @@ pub struct LiveEngine {
     pub gr_ctx_count: usize,
     /// Backing VRAM physical address of the immutable FECS-saved golden GR context image.
     pub gr_ctx_vram: u64,
+    /// Host-RAM shadow of the immutable Pascal FECS-saved golden GR context image.
+    golden_shadow: GoldenShadow,
+    gp107_graphics: Option<crate::gp107_firmware::Gp107RuntimeResources>,
     /// Per-TSG copies of the golden GR MAIN context buffer so concurrent processes/contexts
     /// never clobber each other's PGRAPH context state.
     pub tsg_gr_ctxs: KernelVec<TsgGrCtx>,
@@ -1075,6 +1160,8 @@ impl LiveEngine {
             method_buf_bytes: DEFAULT_GV100_METHOD_BUF_BYTES,
             method_bufs: KernelVec::new(),
             pascal_userd_bar1: None,
+            bar1_restore_pending: false,
+            drain_pending: false,
             num_channels: 0x1000,
             vram_cursor: 0x7_fd00_0000,
             vram_floor: 0x7_e000_0000,
@@ -1096,6 +1183,8 @@ impl LiveEngine {
             }; CONTEXT_BUFFERS],
             gr_ctx_count: 0,
             gr_ctx_vram: 0,
+            golden_shadow: GoldenShadow::empty(),
+            gp107_graphics: None,
             tsg_gr_ctxs: KernelVec::new(),
             bundle_cb_phys: 0,
             pagepool_phys: 0,
@@ -1161,26 +1250,45 @@ impl LiveEngine {
         }
     }
 
-    fn record_channel(&mut self, channel: u32) {
-        if !self.tracked_channels.as_slice().contains(&channel) {
-            let _ = self.tracked_channels.push(channel);
-        }
+    fn record_channel(&mut self, channel: u32) -> bool {
+        self.tracked_channels.as_slice().contains(&channel)
+            || self.tracked_channels.push(channel).is_some()
     }
 
+    #[cfg(test)]
     fn record_tsg(&mut self, tsg_id: u32, runlist: u8) {
+        let _ = self.stage_tsg(tsg_id, runlist, 0x0100_0000 | tsg_id);
+        self.commit_staged_tsgs();
+    }
+
+    fn stage_tsg(&mut self, tsg_id: u32, runlist: u8, preempt_command: u32) -> bool {
         for slot in self.tracked_tsgs.iter_mut() {
             if slot.tsg_id == tsg_id {
-                slot.runlist = runlist;
-                return;
+                slot.staged_command = Some((runlist, preempt_command));
+                return true;
             }
         }
-        let _ = self.tracked_tsgs.push(TsgTrack { tsg_id, runlist });
+        self.tracked_tsgs.push(TsgTrack {
+            tsg_id,
+            runlist,
+            preempt_command: None,
+            staged_command: Some((runlist, preempt_command)),
+        }).is_some()
+    }
+
+    fn commit_staged_tsgs(&mut self) {
+        for entry in self.tracked_tsgs.iter_mut() {
+            if let Some((runlist, command)) = entry.staged_command.take() {
+                entry.runlist = runlist;
+                entry.preempt_command = Some(command);
+            }
+        }
     }
 
     fn tsg_runlist_of(&self, tsg_id: u32) -> Option<u8> {
         self.tracked_tsgs
             .iter()
-            .find(|t| t.tsg_id == tsg_id)
+            .find(|t| t.tsg_id == tsg_id && t.preempt_command.is_some())
             .map(|t| t.runlist)
     }
 
@@ -1252,6 +1360,7 @@ impl LiveEngine {
     }
 
     pub fn clear_and_free(&mut self) {
+        self.golden_shadow.clear_and_free();
         self.unresolved_pt_detaches.clear_and_free();
         self.clear_runtime_vecs_preserving_unconfirmed(true, true, true);
         self.dyn_bar1.clear_and_free();
@@ -1600,6 +1709,17 @@ impl LiveEngine {
     #[inline]
     fn mmu_entry_half_all_ones(val: u64) -> bool {
         (val as u32) == u32::MAX || ((val >> 32) as u32) == u32::MAX
+    }
+
+    fn write_legacy_runlist_entry(&self, base: u64, words: [u32; 2]) -> Result<(), NvStatus> {
+        if self.has_gp107_graphics() {
+            let entry = u64::from(words[0]) | (u64::from(words[1]) << 32);
+            self.pramin_write64_checked(base, entry).map_err(|(status, _)| status)
+        } else {
+            self.pramin_write32(base, words[0]);
+            self.pramin_write32(base + 4, words[1]);
+            Ok(())
+        }
     }
 
     fn pramin_write64_checked(&self, phys: u64, val: u64) -> Result<(), (NvStatus, bool)> {
@@ -5129,6 +5249,11 @@ impl LiveEngine {
     }
 
     fn flush_bus_checked(&self) -> Result<(), NvStatus> {
+        if self.has_gp107_graphics() {
+            return self.flush_pascal_bar1().map_err(|err| {
+                if err == -110 { status::TIMEOUT } else { status::INVALID_STATE }
+            });
+        }
         self.flush_bus_mask_checked(1)
     }
 
@@ -5254,6 +5379,7 @@ impl LiveEngine {
         self.vram_floor = vram_floor;
         self.disarm_pgraph_irq();
         self.used_runlists = 0;
+        self.golden_shadow.clear_and_free();
         self.tracked_tsgs.clear_and_free();
         self.tracked_channels.clear_and_free();
         self.free_pt_4k.clear_and_free();
@@ -6852,6 +6978,61 @@ impl LiveEngine {
         ScrubCeOutcome::Done
     }
 
+    pub(crate) fn mark_lost(&mut self) {
+        // The template in host RAM is CPU-only. Firmware and GPU-reachable allocations
+        // remain owned by the retained engine until the device is retired.
+        self.golden_shadow.clear_and_free();
+        self.active = false;
+    }
+
+    pub(crate) fn has_gp107_graphics(&self) -> bool {
+        self.gp107_graphics.is_some()
+    }
+
+    // On failure, report whether the backing is safe to reuse.
+    fn copy_gr_context(
+        &mut self,
+        address: u64,
+        image_bytes: u64,
+        mapping_bytes: u64,
+        runlists: &dyn RunlistOwner,
+        compute_preemption: Option<ComputePreemptMode>,
+    ) -> Result<(), bool> {
+        if let Some(mode) = compute_preemption {
+            if self.copy_gp107_pramin(address, self.gr_ctx_vram, image_bytes).is_err() {
+                return Err(true);
+            }
+            for &(offset, value) in &crate::gp107_firmware::CLONED_CONTEXT_HEADER {
+                if !write_pramin_word_verified(
+                    address + offset as u64,
+                    value,
+                    |reg| self.read_pci_checked(reg),
+                    |reg, word| self.write_pascal_register(reg, word).is_ok(),
+                    || self.flush_pascal_bar1().is_ok(),
+                ) {
+                    return Err(true);
+                }
+            }
+            if self.pramin_zero_pascal_checked(address + image_bytes, mapping_bytes - image_bytes).is_err() {
+                return Err(true);
+            }
+            return if self.gp107_program_main_compute_preemption(address, mode) {
+                Ok(())
+            } else {
+                Err(true)
+            };
+        }
+        match self.scrub_ce_copy(address, self.gr_ctx_vram, image_bytes, runlists) {
+            ScrubCeOutcome::Done => Ok(()),
+            ScrubCeOutcome::Unavailable => {
+                self.pramin_copy(address, self.gr_ctx_vram, image_bytes);
+                self.flush_bus();
+                Ok(())
+            }
+            ScrubCeOutcome::RetirePending { submitted } => Err(!submitted),
+        }
+    }
+
     /// Returns a per-TSG GR MAIN context buffer in VRAM, initializing it on first use by
     /// copying the immutable FECS-saved golden context image (`gr_ctx_vram`, `_nv033210rm`).
     /// Propagates `NV_ERR_TIMEOUT` (`0x65`) when a timed-out CE scrub/copy cannot be retired so
@@ -6866,11 +7047,25 @@ impl LiveEngine {
         if self.gr_ctx_vram == 0 || main_sz == 0 {
             return Ok((0, 0));
         }
+        let mapping_size = if self.has_gp107_graphics() {
+            main_sz.next_multiple_of(0x1000)
+        } else {
+            main_sz
+        };
         for slot in self.tsg_gr_ctxs.iter() {
             if slot.active && slot.group_id == group_id {
-                return Ok((slot.vram, main_sz));
+                return Ok((slot.vram, mapping_size));
             }
         }
+        let compute_preemption = if self.has_gp107_graphics() {
+            Some(
+                runlists
+                    .gp107_compute_preemption(self.gpu_id, group_id)
+                    .ok_or(status::INVALID_STATE)?,
+            )
+        } else {
+            None
+        };
         // Resolve any already-pending CE retirement BEFORE selecting an inactive cached slot
         // or allocating fresh VRAM from the monotonic internal arena.
         if self.scrub_ce.retire_pending && !self.stop_scrub_ce(runlists) {
@@ -6885,69 +7080,58 @@ impl LiveEngine {
             let vram = if self.tsg_gr_ctxs.as_slice()[pos].vram != 0 {
                 self.tsg_gr_ctxs.as_slice()[pos].vram
             } else {
-                match self.alloc_vram(main_sz, 0x1000) {
+                match self.alloc_vram(mapping_size, 0x1000) {
                     Some(v) => v,
                     None => return Err(status::NO_MEMORY),
                 }
             };
-            match self.scrub_ce_copy(vram, self.gr_ctx_vram, main_sz, runlists) {
-                ScrubCeOutcome::Done => {}
-                ScrubCeOutcome::Unavailable => {
-                    self.pramin_copy(vram, self.gr_ctx_vram, main_sz);
-                    self.flush_bus();
-                }
-                ScrubCeOutcome::RetirePending { submitted } => {
-                    // Quarantine only a destination that actually received a submitted copy
-                    // whose CE retirement failed; retain unsubmitted backings for reuse.
-                    self.tsg_gr_ctxs.as_mut_slice()[pos].vram = if submitted { 0 } else { vram };
-                    return Err(NvStatus(0x65));
-                }
+            if let Err(reusable) =
+                self.copy_gr_context(vram, main_sz, mapping_size, runlists, compute_preemption)
+            {
+                self.tsg_gr_ctxs.as_mut_slice()[pos].vram = if reusable { vram } else { 0 };
+                return Err(NvStatus(0x65));
             }
             self.tsg_gr_ctxs.as_mut_slice()[pos] = TsgGrCtx {
                 active: true,
                 group_id,
                 vram,
             };
-            return Ok((vram, main_sz));
+            return Ok((vram, mapping_size));
         }
-        // Reserve the context-record slot before advancing the monotonic VRAM arena so neither
-        // the `RetirePending { submitted: false }` retention path nor final insertion can drop
-        // the freshly allocated backing on heap-growth failure.
+        // Reserve the context record before advancing the monotonic VRAM arena.
         if !self.tsg_gr_ctxs.reserve_one() {
             return Err(status::NO_MEMORY);
         }
-        let vram = match self.alloc_vram(main_sz, 0x1000) {
+        let vram = match self.alloc_vram(mapping_size, 0x1000) {
             Some(v) => v,
             None => return Err(status::NO_MEMORY),
         };
-        match self.scrub_ce_copy(vram, self.gr_ctx_vram, main_sz, runlists) {
-            ScrubCeOutcome::Done => {}
-            ScrubCeOutcome::Unavailable => {
-                self.pramin_copy(vram, self.gr_ctx_vram, main_sz);
-                self.flush_bus();
+        if let Err(reusable) =
+            self.copy_gr_context(vram, main_sz, mapping_size, runlists, compute_preemption)
+        {
+            if reusable {
+                let _ = self.tsg_gr_ctxs.push(TsgGrCtx {
+                    active: false,
+                    group_id: 0,
+                    vram,
+                });
             }
-            ScrubCeOutcome::RetirePending { submitted } => {
-                if !submitted {
-                    let _ = self.tsg_gr_ctxs.push(TsgGrCtx {
-                        active: false,
-                        group_id: 0,
-                        vram,
-                    });
-                }
-                return Err(NvStatus(0x65));
-            }
+            return Err(NvStatus(0x65));
         }
         let _ = self.tsg_gr_ctxs.push(TsgGrCtx {
             active: true,
             group_id,
             vram,
         });
-        Ok((vram, main_sz))
+        Ok((vram, mapping_size))
     }
 
     /// Returns `(va, phys, size)` triples for the 3 global GR circular buffers
     /// (`BUNDLE_CB`, `PAGEPOOL`, `ATTRIBUTE_CB`) referenced by the saved golden context.
     pub fn global_ctx_buffers_phys(&self) -> [(u64, u64, u64); 3] {
+        if let Some(resources) = self.gp107_graphics.as_ref() {
+            return resources.global_mappings();
+        }
         let attrib_bytes = u64::from(GOLDEN_ATTRIB_CB_SIZE).div_ceil(0x1000) * 0x1000;
         [
             (
@@ -6991,7 +7175,9 @@ impl LiveEngine {
     fn unbind_tracked_channels(&self) -> bool {
         let mut clean = true;
         for &ch in self.tracked_channels.as_slice() {
-            clean &= self.pci_write32_checked(CCSR_BASE + 8 * u64::from(ch), 0).is_ok();
+            let reg = CCSR_BASE + 8 * u64::from(ch);
+            clean &= self.pci_write32_checked(reg, 0).is_ok()
+                && (!self.has_gp107_graphics() || self.read_pri_register(reg as u32) == Some(0));
         }
         clean
     }
@@ -7006,11 +7192,17 @@ impl LiveEngine {
             return true;
         }
         self.pt_quiescence_unconfirmed()
+            || self.has_gp107_graphics()
             || self.has_pascal_userd_bar1()
             || self.has_bar1_pinned_vram()
     }
 
-    #[cfg(not(nv_rs_edu_guest))]
+    fn clear_retired_runtime(&mut self) {
+        self.uvm_lifetime = 0;
+        self.gp107_graphics = None;
+        self.drain_pending = false;
+    }
+
     fn retry_retirement(&mut self, pci: *mut c_void) -> bool {
         if !self.pt_quiescence_unconfirmed()
             && !self.has_pascal_userd_bar1()
@@ -7023,8 +7215,23 @@ impl LiveEngine {
         self.deactivate()
     }
 
+    fn wait_teardown_mask_clear(&self, reg: u64, mask: u32) -> bool {
+        for _ in 0..50_000 {
+            let Some(value) = self.read_pri_register(reg as u32) else {
+                return false;
+            };
+            if value & mask == 0 {
+                return true;
+            }
+            unsafe { nv_rs_os_busy_us(1) };
+        }
+        false
+    }
+
     #[inline(never)]
     pub fn deactivate(&mut self) -> bool {
+        let verified = self.has_gp107_graphics();
+        let mut drained = true;
         self.scrub_ce.active = false;
         self.scrub_ce.retire_pending = false;
         self.scrub_ce.init_retry_pending = false;
@@ -7033,39 +7240,92 @@ impl LiveEngine {
         let gv100_bar1_clean = dyn_bar1_clean && ext_bar1_clean;
         self.disable_replayable_fault_buffer();
         self.disarm_pgraph_irq();
-        let mut runlist_clean = self.used_runlists == 0 || (self.active && !self.pci.is_null());
+        let mut runlist_clean = self.used_runlists == 0 || ((self.active || self.drain_pending) && !self.pci.is_null());
         let mut scheduler_clean = true;
         let mut channels_clean = self.tracked_channels.is_empty();
         let mut runlist_preempt_issued = false;
         let mut recovery_ran = false;
         let mut gr_idle_clean = true;
-        if self.active && !self.pci.is_null() {
+        if (self.active || self.drain_pending) && !self.pci.is_null() {
             // Exact `_nv028267rm` teardown order (0x20 -> 0x10 -> 0x08/0x04 -> 0x01):
             // 1. Disable all channels ever bound/enabled (`0x800004 + 8*ch |= 0x800`).
             for &ch in self.tracked_channels.as_slice() {
                 let reg = CCSR_BASE + 4 + 8 * u64::from(ch);
-                let cur = self.rd32(reg);
-                self.wr32(reg, cur | 0x800);
+                let cur = if verified {
+                    self.read_pri_register(reg as u32)
+                } else {
+                    Some(self.rd32(reg)).filter(|&value| value != u32::MAX)
+                };
+                drained &= cur.is_some_and(|value| {
+                    self.write_pascal_register(reg, value | 0x800).is_ok()
+                });
             }
             // 2. Preempt all TSGs ever scheduled (`_nv040364rm` + `_nv028338rm`:
             //    write `0x2634 = 0x0100_0000 | tsg`, poll `0x2634 & (1 << 20) == 0`).
             for &entry in self.tracked_tsgs.as_slice() {
+                let Some(command) = entry.preempt_command else { continue };
                 if !self.arch_mode.is_pascal() && matches!(entry.runlist, 1..=5) {
                     continue;
                 }
-                self.wr32(TSG_PREEMPT_REG, 0x0100_0000 | (entry.tsg_id & 0xfff));
-                for _ in 0..50_000 {
-                    let v = self.rd32(TSG_PREEMPT_REG);
-                    if v == u32::MAX || v & (1 << 20) == 0 {
-                        break;
-                    }
-                    unsafe { nv_rs_os_busy_us(1) };
-                }
+                drained &= self.write_pascal_register(
+                    TSG_PREEMPT_REG,
+                    command,
+                ).is_ok();
+                drained &= self.wait_teardown_mask_clear(TSG_PREEMPT_REG, 1 << 20);
             }
             // 3. Stop & drain all used runlists (`_nv028277rm` + `_nv028181rm` + `_nv028101rm`):
             //    disable scheduling (`0x2630`), submit empty runlists (`entries = 0`),
             //    runlist preempt (`0x2638 = mask`, poll `0x2638 & mask == 0`), re-enable `0x2630`.
             if self.used_runlists != 0 {
+                if verified {
+                if let Some(sched) = self.read_pci_checked(SCHED_DISABLE_REG).filter(|&value| value != u32::MAX && (!verified || value >> 20 != 0xbad)) {
+                    drained &= self.write_pascal_register(
+                        SCHED_DISABLE_REG,
+                        sched | self.used_runlists,
+                    ).is_ok();
+                    for rl in 0..MAX_RUNLISTS {
+                        if (self.used_runlists >> rl) & 1 != 0 {
+                            let status_reg = 0x2284 + 8 * rl as u64;
+                            if verified && !self.wait_teardown_mask_clear(status_reg, 1 << 20) {
+                                drained = false;
+                                continue;
+                            }
+                            let idx = usize::from(self.runlist_flip[rl]);
+                            let buf = self.runlist_bufs[rl][idx];
+                            let submitted = self.flush_bus_checked().is_ok() && self.write_pascal_register(
+                                RUNLIST_BASE_REG, (buf >> 12) as u32,
+                            ).is_ok() && self.write_pascal_register(
+                                RUNLIST_SUBMIT_REG, (rl as u32) << 20,
+                            ).is_ok();
+                            if submitted && (!verified || self.wait_teardown_mask_clear(
+                                status_reg, 1 << 20,
+                            )) {
+                                self.runlist_flip[rl] ^= 1;
+                            } else {
+                                drained = false;
+                            }
+                        }
+                    }
+                    drained &= self.write_pascal_register(
+                        RUNLIST_PREEMPT_REG, self.used_runlists,
+                    ).is_ok();
+                    drained &= self.wait_teardown_mask_clear(
+                        RUNLIST_PREEMPT_REG, self.used_runlists,
+                    );
+                    if let Some(sched) = self.read_pci_checked(SCHED_DISABLE_REG).filter(|&value| {
+                        value != u32::MAX && (!verified || drained && value >> 20 != 0xbad)
+                    }) {
+                        drained &= self.write_pascal_register(
+                            SCHED_DISABLE_REG, sched & !self.used_runlists,
+                        ).is_ok();
+                    } else {
+                        drained = false;
+                    }
+                } else {
+                    drained = false;
+                }
+                    runlist_clean &= drained;
+                } else {
                 match self.pci_read32_checked(SCHED_DISABLE_REG) {
                     Ok(sched) if sched != u32::MAX && (sched >> 20) != 0xbad => {
                         let mut submit_ok = self
@@ -7127,10 +7387,25 @@ impl LiveEngine {
                         runlist_clean = false;
                     }
                 }
+                }
+            }
+            if verified && !drained {
+                self.golden_shadow.clear_and_free();
+                self.active = false;
+                self.drain_pending = true;
+                self.pt_quiescence_unconfirmed = true;
+                return false;
             }
             // 4. Unbind all channels ever bound (`_nv027719rm`: `0x800000 + 8*ch = 0`).
             if runlist_clean && scheduler_clean {
                 channels_clean = self.unbind_tracked_channels();
+            }
+            if verified && !channels_clean {
+                self.golden_shadow.clear_and_free();
+                self.active = false;
+                self.drain_pending = true;
+                self.pt_quiescence_unconfirmed = true;
+                return false;
             }
             // If a replayable MMU fault (NV_PMC_INTR_0 bit 9 = 0x200) is pending, cancel
             // all stalled replayable faults globally (`REPLAY_CANCEL_GLOBAL` = 4 << 3) so
@@ -7394,13 +7669,13 @@ impl LiveEngine {
         self.rm_default_pdb = 0;
         self.last_map_unconfirmed = false;
         self.last_map_touched_ptes = false;
-        if !self.runtime_bar1_reserved && !self.has_retirement_work() {
-            self.gpu_id = 0;
-        }
         self.pci = core::ptr::null_mut();
         let retired = pt_clean && hw_clean && bar1_clean;
         if retired {
-            self.uvm_lifetime = 0;
+            self.clear_retired_runtime();
+        }
+        if !self.runtime_bar1_reserved && !self.has_retirement_work() {
+            self.gpu_id = 0;
         }
         retired
     }
@@ -7681,6 +7956,14 @@ impl LiveEngine {
         })
     }
 
+    fn runlist_status(&self, register: u64) -> u32 {
+        if self.has_gp107_graphics() {
+            self.read_pri_register(register as u32).unwrap_or(u32::MAX)
+        } else {
+            self.rd32(register)
+        }
+    }
+
     fn read_pci_checked(&self, reg: u64) -> Option<u32> {
         self.pci_read32_checked(reg).ok()
     }
@@ -7699,6 +7982,16 @@ impl LiveEngine {
             return result.map_err(|_| -5);
         }
         match unsafe { nv_rs_pci_write32(self.pci, reg, value) } {
+            0 => Ok(()),
+            error => Err(error),
+        }
+    }
+
+    fn fill_pascal_bar0(&self, reg: u64, value: u32, count: u32) -> Result<(), i32> {
+        if self.pci.is_null() {
+            return Err(-19);
+        }
+        match unsafe { nv_rs_pci_bar0_fill32(self.pci, reg, value, count) } {
             0 => Ok(()),
             error => Err(error),
         }
@@ -7726,22 +8019,55 @@ impl LiveEngine {
         (self.read_pri_register(PRAMIN_WIN_REG as u32) == Some(saved)).then_some(word).flatten()
     }
 
+    fn gp107_program_main_compute_preemption(&self, main: u64, mode: ComputePreemptMode) -> bool {
+        let effective = match mode {
+            ComputePreemptMode::Cilp => ComputePreemptMode::Cta,
+            other => other,
+        };
+        write_pramin_word_verified(
+            main + GP107_MAIN_COMPUTE_PREEMPTION_OFFSET,
+            effective as u32,
+            |reg| self.read_pci_checked(reg),
+            |reg, value| self.write_pascal_register(reg, value).is_ok(),
+            || self.flush_pascal_bar1().is_ok(),
+        )
+    }
+
     #[inline(never)]
-    fn pramin_zero_pascal_checked(&self, phys: u64, bytes: u64) -> Result<(), i32> {
+    fn copy_gp107_pramin_from_shadow(&self, dst: u64, words: &[u32]) -> Result<(), i32> {
+        use nv_rs_core::gpu::pramin_plan::{PraminWriteOp, PraminWritePlanner};
+
+        let planner = PraminWritePlanner::new(dst, words).map_err(|_| -22)?;
         let saved = self.read_pri_register(PRAMIN_WIN_REG as u32).ok_or(-5)?;
         let result = (|| {
-            let mut selected = None;
-            for offset in (0..bytes).step_by(4) {
-                let address = phys + offset;
-                let window = (address >> 16) as u32;
-                if selected != Some(window) {
-                    self.write_pascal_register(PRAMIN_WIN_REG, window)?;
-                    if self.read_pri_register(PRAMIN_WIN_REG as u32) != Some(window) {
-                        return Err(-5);
+            for op in planner {
+                match op {
+                    PraminWriteOp::SelectWindow(window) => {
+                        self.write_pascal_register(PRAMIN_WIN_REG, window)?;
+                        if self.read_pri_register(PRAMIN_WIN_REG as u32) != Some(window) {
+                            return Err(-5);
+                        }
                     }
-                    selected = Some(window);
+                    PraminWriteOp::ZeroRun {
+                        win_offset,
+                        word_count,
+                    } => {
+                        self.fill_pascal_bar0(PRAMIN_BASE + u64::from(win_offset), 0, word_count)?;
+                    }
+                    PraminWriteOp::WriteRun {
+                        win_offset,
+                        start_word,
+                        word_count,
+                    } => {
+                        let base = PRAMIN_BASE + u64::from(win_offset);
+                        for (index, &word) in words[start_word..start_word + word_count as usize]
+                            .iter()
+                            .enumerate()
+                        {
+                            self.write_pascal_register(base + (index as u64) * 4, word)?;
+                        }
+                    }
                 }
-                self.write_pascal_register(PRAMIN_BASE + (address & 0xffff), 0)?;
             }
             Ok(())
         })();
@@ -7750,6 +8076,96 @@ impl LiveEngine {
             return Err(-5);
         }
         result
+    }
+
+    #[inline(never)]
+    fn copy_gp107_pramin(&self, dst: u64, src: u64, bytes: u64) -> Result<(), i32> {
+        if (dst | src | bytes) & 3 != 0 {
+            return Err(-22);
+        }
+        if self.has_gp107_graphics() && self.gr_ctx_vram != 0 && src == self.gr_ctx_vram {
+            if let Some(words) = self.golden_shadow.words_for(src, bytes) {
+                return self.copy_gp107_pramin_from_shadow(dst, words);
+            }
+        }
+        let saved = self.read_pri_register(PRAMIN_WIN_REG as u32).ok_or(-5)?;
+        let select = |address: u64| -> Result<u64, i32> {
+            let window = u32::try_from(address >> 16).map_err(|_| -22)?;
+            self.write_pascal_register(PRAMIN_WIN_REG, window)?;
+            if self.read_pri_register(PRAMIN_WIN_REG as u32) != Some(window) {
+                return Err(-5);
+            }
+            Ok(PRAMIN_BASE + (address & 0xffff))
+        };
+        let result = (|| {
+            let mut buffer = [core::mem::MaybeUninit::<u32>::uninit(); 64];
+            let mut offset = 0;
+            while offset < bytes {
+                let source = src + offset;
+                let target = dst + offset;
+                let span = (bytes - offset)
+                    .min(0x1_0000 - (source & 0xffff))
+                    .min(0x1_0000 - (target & 0xffff))
+                    .min((buffer.len() * 4) as u64);
+                let words = &mut buffer[..(span / 4) as usize];
+                let source_reg = select(source)?;
+                for (index, word) in words.iter_mut().enumerate() {
+                    word.write(self.read_pci_checked(source_reg + index as u64 * 4).ok_or(-5)?);
+                }
+                let target_reg = select(target)?;
+                for (index, word) in words.iter().enumerate() {
+                    self.write_pascal_register(
+                        target_reg + index as u64 * 4,
+                        unsafe { word.assume_init() },
+                    )?;
+                }
+                offset += span;
+            }
+            Ok(())
+        })();
+        self.write_pascal_register(PRAMIN_WIN_REG, saved)?;
+        if self.read_pri_register(PRAMIN_WIN_REG as u32) != Some(saved) {
+            return Err(-5);
+        }
+        result
+    }
+
+    #[inline(never)]
+    fn pramin_zero_pascal_checked(&self, phys: u64, bytes: u64) -> Result<(), i32> {
+        use nv_rs_core::gpu::pramin_plan::PraminWindowSpanIter;
+
+        let spans = PraminWindowSpanIter::new(phys, bytes).map_err(|_| -22)?;
+        let saved = self.read_pri_register(PRAMIN_WIN_REG as u32).ok_or(-5)?;
+        let result = (|| {
+            for span in spans {
+                self.write_pascal_register(PRAMIN_WIN_REG, span.window)?;
+                if self.read_pri_register(PRAMIN_WIN_REG as u32) != Some(span.window) {
+                    return Err(-5);
+                }
+                self.fill_pascal_bar0(
+                    PRAMIN_BASE + u64::from(span.win_offset),
+                    0,
+                    span.word_count,
+                )?;
+            }
+            Ok(())
+        })();
+        self.write_pascal_register(PRAMIN_WIN_REG, saved)?;
+        if self.read_pri_register(PRAMIN_WIN_REG as u32) != Some(saved) {
+            return Err(-5);
+        }
+        result
+    }
+
+    #[inline(never)]
+    fn pramin_verify_zero_pascal_checked(&self, phys: u64, bytes: u64) -> Result<(), i32> {
+        nv_rs_core::gpu::pramin_plan::verify_zero_pascal_with(
+            phys,
+            bytes,
+            || self.read_pri_register(PRAMIN_WIN_REG as u32),
+            |window| self.write_pascal_register(PRAMIN_WIN_REG, window),
+            |win_offset| self.read_pci_checked(PRAMIN_BASE + u64::from(win_offset)),
+        )
     }
 
     /// Wait for usable MMU register state and bounded queue progress.
@@ -8029,6 +8445,7 @@ impl LiveEngine {
     /// Activates the live engine for a Maxwell (`GM107`–`GM206`) or Pascal (`GP100`–`GP108`)
     /// GPU using `nv_rs_core::gpu::legacy_hal`.
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     pub fn activate_legacy(
         &mut self,
         gpu_id: u32,
@@ -8037,12 +8454,15 @@ impl LiveEngine {
         main_ctx_size: u64,
         vram_bytes: u64,
         vram_probed: bool,
+        graphics: Option<&crate::gp107_firmware::Gp107RuntimeResources>,
+        golden_image: Option<&[u8]>,
     ) -> Result<(), i32> {
         if self.pt_quiescence_unconfirmed {
             self.active = false;
             self.pci = core::ptr::null_mut();
             return Err(-16);
         }
+        self.golden_shadow.clear_and_free();
         self.gpu_id = gpu_id;
         self.pci = pci;
         self.ptop_copy = None;
@@ -8062,19 +8482,38 @@ impl LiveEngine {
         self.num_channels = profile.max_channels;
         let (cursor, floor, _video_last) = nv_rs_core::mmu::vram::legacy_vram_window(vram_bytes);
         self.vram_floor = floor;
-        self.vram_cursor = cursor;
+        self.vram_cursor = graphics.map_or(cursor, |saved| cursor.min(saved.vram_limit));
+        if graphics.is_some() && self.vram_cursor <= floor {
+            self.pci = core::ptr::null_mut();
+            self.gpu_id = 0;
+            return Err(-12);
+        }
         if vram_probed {
             if let Err(error) = self.init_pascal_userd_bar1(profile.id) {
                 unsafe { nv_rs_bringup_note(pci, 0x4c47_0074, error as u32) };
                 // On an uncertain rollback, abort before publishing the engine.
-                if self.has_pascal_userd_bar1() {
-                    let _ = self.restore_pascal_userd_bar1();
+                if graphics.is_some() || self.has_pascal_userd_bar1() {
+                    self.bar1_restore_pending = self.restore_pascal_userd_bar1().is_err();
                     self.pci = core::ptr::null_mut();
                     if self.pascal_userd_bar1.is_none() {
                         self.gpu_id = 0;
                     }
                     return Err(error);
                 }
+            }
+        }
+        if graphics.is_some() {
+            let bytes = 0x1000 + 2 * MAX_RUNLISTS as u64 * RUNLIST_BYTES;
+            // Every allocation below is a whole number of pages. Account for all
+            // of them before publishing a graphics engine with missing queues.
+            let lowest = (self.vram_cursor & !0xfff).checked_sub(bytes);
+            if lowest.is_none_or(|address| address < self.vram_floor.max(0x1000)) {
+                self.bar1_restore_pending = self.restore_pascal_userd_bar1().is_err();
+                self.pci = core::ptr::null_mut();
+                if self.pascal_userd_bar1.is_none() {
+                    self.gpu_id = 0;
+                }
+                return Err(-12);
             }
         }
         self.reset_mig_and_pmu_defaults(true);
@@ -8143,7 +8582,17 @@ impl LiveEngine {
         self.bundle_cb_phys = 0;
         self.pagepool_phys = 0;
         self.attrib_cb_phys = 0;
-        if let Some(ctx_vram) = self.alloc_vram(main_sz, 0x1000) {
+        self.gp107_graphics = graphics.copied();
+        if let Some(saved) = graphics {
+            self.gr_ctx_vram = saved.template;
+            if let Some(bytes) = golden_image {
+                if bytes.len() as u64 == main_sz {
+                    let _ = self
+                        .golden_shadow
+                        .populate_from_bytes(saved.template, bytes);
+                }
+            }
+        } else if let Some(ctx_vram) = self.alloc_vram(main_sz, 0x1000) {
             self.pramin_zero(ctx_vram, main_sz);
             self.gr_ctx_vram = ctx_vram;
         }
@@ -8399,7 +8848,9 @@ impl LiveEngine {
             || (self.rd32(0x2640) & 0x8000_0000) != 0
         {
             let reset_rc = unsafe { nv_rs_runtime_request_gr_reset(self.pci) };
-            if reset_rc != 0 {
+            if reset_rc == 0 {
+                self.golden_shadow.clear_and_free();
+            } else {
                 for clk_reg in [0x40_988cu64, 0x41_a88c, 0x40_8a14] {
                     let v = self.rd32(clk_reg);
                     self.wr32(clk_reg, v | 0x10);
@@ -9003,6 +9454,28 @@ impl LiveEngine {
     }
 }
 
+fn write_pramin_word_verified(
+    phys: u64,
+    value: u32,
+    mut read: impl FnMut(u64) -> Option<u32>,
+    mut write: impl FnMut(u64, u32) -> bool,
+    mut flush: impl FnMut() -> bool,
+) -> bool {
+    let Some(saved) = read(PRAMIN_WIN_REG).filter(|&v| v != u32::MAX && v >> 20 != 0xbad) else {
+        return false;
+    };
+    let window = (phys >> 16) as u32;
+    let data = PRAMIN_BASE + (phys & 0xffff);
+    let verified = write(PRAMIN_WIN_REG, window)
+        && read(PRAMIN_WIN_REG) == Some(window)
+        && write(data, value)
+        && flush()
+        && read(PRAMIN_WIN_REG) == Some(window)
+        && read(data) == Some(value);
+    let restored = write(PRAMIN_WIN_REG, saved) && read(PRAMIN_WIN_REG) == Some(saved);
+    verified && restored
+}
+
 impl Engine for LiveEngine {
     fn present(&self, gpu: u32) -> bool {
         self.active && self.gpu_id == gpu
@@ -9028,6 +9501,9 @@ impl Engine for LiveEngine {
         match engine {
             // Maxwell: CE2 (engine 11) is GRCE and shares runlist 0 with GR0.
             11 if matches!(self.arch_mode, EngineArchMode::Maxwell(_)) => Some(0),
+            1 if self.has_gp107_graphics() => {
+                self.gp107_graphics.as_ref().map(|saved| saved.graphics_runlist)
+            }
             9..=17
                 if matches!(
                     self.arch_mode,
@@ -9040,6 +9516,9 @@ impl Engine for LiveEngine {
             1 | 9 | 10 => Some(0),
             11..=17 => Some(engine - 5),
             0x13 => Some(1),
+            // The signed GP107 CUDA path has no verified encoder runlist or
+            // firmware setup. Reject encoder allocation before submitting DMA.
+            0x1b..=0x1d if matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp107)) => None,
             0x1b => Some(2),
             0x26 => Some(3),
             0x1c => Some(4),
@@ -9344,7 +9823,14 @@ impl Engine for LiveEngine {
 
     fn instance_begin(&mut self, _gpu: u32, _instance: Instance, _phase: Phase) -> NvStatus {
         if self.pramin_depth == 0 {
-            self.saved_pramin = self.rd32(PRAMIN_WIN_REG);
+            self.saved_pramin = if self.has_gp107_graphics() {
+                let Some(saved) = self.read_pri_register(PRAMIN_WIN_REG as u32) else {
+                    return status::INVALID_STATE;
+                };
+                saved
+            } else {
+                self.rd32(PRAMIN_WIN_REG)
+            };
         }
         self.pramin_depth += 1;
         status::OK
@@ -9370,9 +9856,49 @@ impl Engine for LiveEngine {
     }
 
     fn instance_write(&mut self, _gpu: u32, instance: Instance, words: &[(u32, u32)]) -> NvStatus {
-        for &(offset, val) in words {
-            self.pramin_write32(instance.address + u64::from(offset), val);
+        if words.is_empty() {
+            return status::OK;
         }
+        if self.has_gp107_graphics() {
+            let Some(saved) = self.read_pri_register(PRAMIN_WIN_REG as u32) else {
+                return status::INVALID_STATE;
+            };
+            let written = (|| {
+                let mut current = None;
+                for &(offset, value) in words {
+                    let address = instance.address + u64::from(offset);
+                    let window = (address >> 16) as u32;
+                    if current != Some(window) {
+                        self.write_pascal_register(PRAMIN_WIN_REG, window)?;
+                        if self.read_pri_register(PRAMIN_WIN_REG as u32) != Some(window) {
+                            return Err(-5);
+                        }
+                        current = Some(window);
+                    }
+                    self.write_pascal_register(PRAMIN_BASE + (address & 0xffff), value)?;
+                }
+                Ok(())
+            })();
+            let restored = self.write_pascal_register(PRAMIN_WIN_REG, saved).is_ok()
+                && self.read_pri_register(PRAMIN_WIN_REG as u32) == Some(saved);
+            return if written.is_ok() && restored {
+                status::OK
+            } else {
+                status::INVALID_STATE
+            };
+        }
+        let saved = self.rd32(PRAMIN_WIN_REG);
+        let mut cur_win: Option<u32> = None;
+        for &(offset, val) in words {
+            let phys = instance.address + u64::from(offset);
+            let win = (phys >> 16) as u32;
+            if cur_win != Some(win) {
+                self.wr32(PRAMIN_WIN_REG, win);
+                cur_win = Some(win);
+            }
+            self.wr32(PRAMIN_BASE + (phys & 0xffff), val);
+        }
+        self.wr32(PRAMIN_WIN_REG, saved);
         status::OK
     }
 
@@ -9432,13 +9958,11 @@ impl Engine for LiveEngine {
         }
         if self.pramin_zero_pascal_checked(page, Span::PAGE).is_err()
             || self.flush_pascal_bar1().is_err()
+            || self
+                .pramin_verify_zero_pascal_checked(page, Span::PAGE)
+                .is_err()
         {
             return status::INVALID_STATE;
-        }
-        for offset in (0..Span::PAGE).step_by(4) {
-            if self.pramin_read32_checked(page + offset) != Some(0) {
-                return status::INVALID_STATE;
-            }
         }
         status::OK
     }
@@ -9467,14 +9991,39 @@ impl Engine for LiveEngine {
     }
 
     fn bind(&mut self, _gpu: u32, channel: u32, word: u32) -> NvStatus {
-        self.record_channel(channel);
-        self.wr32(CCSR_BASE + 8 * u64::from(channel), word);
+        if !self.record_channel(channel) && self.has_gp107_graphics() {
+            // GP107 teardown requires an entry for every programmed channel.
+            return status::NO_MEMORY;
+        }
+        let reg = CCSR_BASE + 8 * u64::from(channel);
+        if self.has_gp107_graphics() {
+            return match self.write_pascal_register(reg, word) {
+                Ok(()) => status::OK,
+                Err(_) => status::INVALID_STATE,
+            };
+        }
+        self.wr32(reg, word);
         status::OK
     }
 
     fn enable(&mut self, _gpu: u32, channel: u32) -> NvStatus {
-        self.record_channel(channel);
+        if !self.record_channel(channel) && self.has_gp107_graphics() {
+            // GP107 teardown requires an entry for every programmed channel.
+            return status::NO_MEMORY;
+        }
         let reg = CCSR_BASE + 4 + 8 * u64::from(channel);
+        if self.has_gp107_graphics() {
+            let Some(current) = self.read_pri_register(reg as u32) else {
+                return status::INVALID_STATE;
+            };
+            return if self.write_pascal_register(reg, current | 0x400).is_ok()
+                && self.read_pri_register(reg as u32).is_some()
+            {
+                status::OK
+            } else {
+                status::INVALID_STATE
+            };
+        }
         let cur = self.rd32(reg);
         if self.arch_mode.is_legacy_8b_runlist() && !self.arch_mode.is_pascal() {
             self.exec_legacy_mmio(legacy_fifo::ccsr_enable_mmio(channel, cur));
@@ -9487,6 +10036,16 @@ impl Engine for LiveEngine {
 
     fn disable(&mut self, _gpu: u32, channel: u32) -> NvStatus {
         let reg = CCSR_BASE + 4 + 8 * u64::from(channel);
+        if self.has_gp107_graphics() {
+            let Some(cur) = self.read_pri_register(reg as u32) else {
+                return status::INVALID_STATE;
+            };
+            return if self.write_pascal_register(reg, cur | 0x800).is_ok() {
+                status::OK
+            } else {
+                status::INVALID_STATE
+            };
+        }
         let cur = self.rd32(reg);
         if self.arch_mode.is_legacy_8b_runlist() {
             self.exec_legacy_mmio(legacy_fifo::ccsr_disable_mmio(channel, cur));
@@ -9499,7 +10058,14 @@ impl Engine for LiveEngine {
     fn channel_idle(&mut self, _gpu: u32, _channel: u32) {}
 
     fn unbind(&mut self, _gpu: u32, channel: u32) -> NvStatus {
-        if self.arch_mode.is_legacy_8b_runlist() {
+        if self.has_gp107_graphics() {
+            let reg = CCSR_BASE + 8 * u64::from(channel);
+            if self.write_pascal_register(reg, 0).is_err()
+                || self.read_pri_register(reg as u32) != Some(0)
+            {
+                return status::INVALID_STATE;
+            }
+        } else if self.arch_mode.is_legacy_8b_runlist() {
             self.exec_legacy_mmio(legacy_fifo::ccsr_unbind_mmio(channel));
         } else if self
             .pci_write32_checked(CCSR_BASE + 8 * u64::from(channel), 0)
@@ -9569,6 +10135,9 @@ impl Engine for LiveEngine {
             }
             self.runlist_pending[rl] = [false; 2];
         }
+        for entry in self.tracked_tsgs.iter_mut() {
+            entry.staged_command = None;
+        }
         self.runlist_active = runlist;
         self.runlist_write_pos = 0;
         self.runlist_entries = 0;
@@ -9622,7 +10191,10 @@ impl Engine for LiveEngine {
 
     fn runlist_group(&mut self, _gpu: u32, header: [u32; 4]) -> NvStatus {
         let tsg_id = header[2] & 0xfff;
-        let st = if self.arch_mode.is_legacy_8b_runlist() {
+        if !self.stage_tsg(tsg_id, self.runlist_active as u8, 0x0100_0000 | tsg_id) {
+            return status::NO_MEMORY;
+        }
+        if self.arch_mode.is_legacy_8b_runlist() {
             let tsg_len = (header[1] & 0xff) as u8;
             let ts_scale = ((header[0] >> 16) & 0xf) as u8;
             let ts_timeout = ((header[0] >> 24) & 0xff) as u8;
@@ -9637,11 +10209,7 @@ impl Engine for LiveEngine {
             self.write_runlist_entry(&words)
         } else {
             self.write_runlist_entry(&header)
-        };
-        if st == status::OK {
-            self.record_tsg(tsg_id, self.runlist_active as u8);
         }
-        st
     }
 
     fn runlist_channel(&mut self, _gpu: u32, entry: [u32; 4]) -> NvStatus {
@@ -9680,6 +10248,7 @@ impl Engine for LiveEngine {
         {
             return st;
         }
+        self.commit_staged_tsgs();
         self.runlist_flip[rl] ^= 1;
         // Wait for PFIFO to finish parsing the new runlist before CCSR unbind.
         let st = self.runlist_wait(gpu, runlist);
@@ -9750,7 +10319,26 @@ impl Engine for LiveEngine {
                 return status::OK;
             }
         }
-        self.wr32(TSG_PREEMPT_REG, 0x0100_0000 | (group & 0xfff));
+        let command = self.tracked_tsgs.iter().find(|entry| entry.tsg_id == group)
+            .and_then(|entry| entry.preempt_command).unwrap_or(0x0100_0000 | (group & 0xfff));
+        if self.has_gp107_graphics() {
+            if self.write_pascal_register(TSG_PREEMPT_REG, command).is_err() {
+                return status::INVALID_STATE;
+            }
+            if !wait {
+                return status::OK;
+            }
+            let result = preempt_wait_loop(
+                timeout_us,
+                || self.read_pri_register(TSG_PREEMPT_REG as u32).unwrap_or(u32::MAX),
+                || unsafe { nv_rs_os_busy_us(1) },
+            );
+            if result == status::OK && self.flush_pascal_bar1().is_err() {
+                return status::INVALID_STATE;
+            }
+            return result;
+        }
+        self.wr32(TSG_PREEMPT_REG, command);
         if wait {
             let st = preempt_wait_loop(
                 timeout_us,
@@ -9784,6 +10372,38 @@ impl Engine for LiveEngine {
         {
             false
         }
+    }
+
+    fn gp107_has_gr_main(&self, gpu: u32, group: u32) -> Result<bool, NvStatus> {
+        if !self.present(gpu) || !self.has_gp107_graphics() {
+            return Err(status::NOT_SUPPORTED);
+        }
+        Ok(self
+            .tsg_gr_ctxs
+            .iter()
+            .any(|ctx| ctx.active && ctx.group_id == group))
+    }
+
+    fn gp107_write_compute_preemption(
+        &mut self,
+        gpu: u32,
+        group: u32,
+        mode: ComputePreemptMode,
+    ) -> NvStatus {
+        if !self.present(gpu) || !self.has_gp107_graphics() {
+            return status::NOT_SUPPORTED;
+        }
+        let Some(ctx) = self
+            .tsg_gr_ctxs
+            .iter()
+            .find(|ctx| ctx.active && ctx.group_id == group)
+        else {
+            return status::INVALID_STATE;
+        };
+        if !self.gp107_program_main_compute_preemption(ctx.vram, mode) {
+            return status::INVALID_STATE;
+        }
+        status::OK
     }
 
     fn video_notify_begin(&mut self, _gpu: u32, _address: u64, _size: u64) -> NvStatus {
@@ -9909,6 +10529,12 @@ impl Engine for LiveEngine {
         _group: u32,
         buffers: &mut [ContextBuffer; CONTEXT_BUFFERS],
     ) -> Result<usize, NvStatus> {
+        if self.has_gp107_graphics() {
+            return Ok(nv_rs_core::rmapi::channel_image::gp107_context_buffers(
+                self.gr_ctx_sizes[0].size,
+                buffers,
+            ));
+        }
         let count = self.gr_ctx_count.min(CONTEXT_BUFFERS);
         for (dst, src) in buffers.iter_mut().zip(self.gr_ctx_sizes.iter()).take(count) {
             *dst = *src;
@@ -9946,8 +10572,28 @@ impl Engine for LiveEngine {
         // Disable channel and preempt its TSG BEFORE clearing NV_RAMIN_ENGINE_WFI_PTR
         // (instance + 0x210/0x214), so FECS cleanly saves/unloads any resident GR context
         // instead of faulting with NV_PGRAPH_INTR_FECS_ERROR (0x80000) on later preemption.
-        let _ = self.disable(gpu, channel);
-        let _ = self.preempt_group(gpu, group, true, None);
+        let disabled = self.disable(gpu, channel);
+        if self.has_gp107_graphics() && disabled != status::OK {
+            return disabled;
+        }
+        let preempted = self.preempt_group(gpu, group, true, None);
+        if self.has_gp107_graphics() {
+            if preempted != status::OK {
+                return preempted;
+            }
+            for (offset, value) in [(0x210, 4), (0x214, 0)] {
+                if !write_pramin_word_verified(
+                    instance.address + offset,
+                    value,
+                    |reg| self.read_pci_checked(reg),
+                    |reg, word| self.write_pascal_register(reg, word).is_ok(),
+                    || self.flush_pascal_bar1().is_ok(),
+                ) {
+                    return status::INVALID_STATE;
+                }
+            }
+            return status::OK;
+        }
         self.flush_bus();
         self.pramin_write32(instance.address + 0x210, 0x4);
         self.pramin_write32(instance.address + 0x214, 0);
@@ -10104,6 +10750,12 @@ impl LiveEnginePool {
         }
     }
 
+    pub fn has_unretired_gp107(&self, gpu_id: u32) -> bool {
+        self.engines.iter().any(|engine| {
+            engine.gpu_id == gpu_id && !engine.active && engine.has_gp107_graphics()
+        })
+    }
+
     pub fn any_fault_buffer_enabled(&self) -> bool {
         self.engines
             .iter()
@@ -10186,6 +10838,7 @@ impl LiveEnginePool {
     }
 
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     pub fn activate_legacy(
         &mut self,
         gpu_id: u32,
@@ -10194,11 +10847,13 @@ impl LiveEnginePool {
         main_ctx_size: u64,
         vram_bytes: u64,
         vram_probed: bool,
+        graphics: Option<&crate::gp107_firmware::Gp107RuntimeResources>,
+        golden_image: Option<&[u8]>,
     ) -> Result<(), i32> {
         if self.by_gpu(gpu_id).is_some() {
             return Ok(());
         }
-        if self.pt_quiescence_unconfirmed(gpu_id) {
+        if self.pt_quiescence_unconfirmed(gpu_id) || self.has_unretired_gp107(gpu_id) {
             return Err(-16);
         }
         // A failed retirement retains the binding and GPU identity, but no
@@ -10210,13 +10865,17 @@ impl LiveEnginePool {
             .find(|e| e.gpu_id == gpu_id && e.has_pascal_userd_bar1())
         {
             engine.pci = pci;
-            let restored =
-                engine.pascal_userd_registers_restored() && engine.flush_pascal_bar1().is_ok();
+            let restored = if engine.bar1_restore_pending {
+                engine.restore_pascal_userd_bar1().is_ok()
+            } else {
+                engine.pascal_userd_registers_restored() && engine.flush_pascal_bar1().is_ok()
+            };
             engine.pci = core::ptr::null_mut();
             if !restored {
                 return Err(-16);
             }
             engine.pascal_userd_bar1 = None;
+            engine.bar1_restore_pending = false;
             if core::mem::take(&mut engine.uvm_lifetime) != 0 {
                 #[cfg(all(not(nv_rs_edu_guest), not(feature = "host")))]
                 crate::uvm_interface_ffi::queue_backing_reclaim();
@@ -10228,7 +10887,16 @@ impl LiveEnginePool {
             .iter_mut()
             .find(|e| e.available())
             .ok_or(-28)?;
-        engine.activate_legacy(gpu_id, pci, profile, main_ctx_size, vram_bytes, vram_probed)
+        engine.activate_legacy(
+            gpu_id,
+            pci,
+            profile,
+            main_ctx_size,
+            vram_bytes,
+            vram_probed,
+            graphics,
+            golden_image,
+        )
     }
 
     /// Runs one dynamic PMU thermal/fan/power/P-state control tick across all active GPUs.
@@ -10322,7 +10990,10 @@ impl LiveEnginePool {
         }
         for eng in self.engines.iter_mut() {
             if eng.gpu_id == gpu_id && (eng.active || !eng.pci.is_null()) {
-                if !eng.deactivate() {
+                let pci = eng.pci;
+                if !eng.deactivate()
+                    && !(eng.drain_pending && !pci.is_null() && eng.retry_retirement(pci))
+                {
                     all_clean = false;
                 }
             }
@@ -10464,7 +11135,8 @@ impl LiveEnginePool {
             engine.bar1_ext_bytes = 0;
             engine.pascal_userd_bar1 = None;
             engine.pt_quiescence_unconfirmed = false;
-            engine.uvm_lifetime = 0;
+            engine.clear_retired_runtime();
+            engine.pci = core::ptr::null_mut();
             engine.removing_pci = core::ptr::null_mut();
             engine.gpu_id = 0;
         }
@@ -10561,6 +11233,12 @@ impl LiveEnginePool {
             }
         }
         has_matching_recovery
+    }
+
+    pub(crate) fn legacy_bar1_retained(&self, gpu_id: u32) -> bool {
+        self.engines.iter().any(|engine| {
+            engine.gpu_id == gpu_id && engine.has_pascal_userd_bar1()
+        })
     }
 
     /// Marks `gpu_id` as MINION-ready and automatically discovers & trains all GV100
@@ -11821,7 +12499,28 @@ impl Engine for LiveEnginePool {
     }
 
     fn uses_gp107_ramfc(&self, gpu: u32) -> bool {
-        self.by_gpu(gpu).is_some_and(|engine| engine.uses_gp107_ramfc(gpu))
+        self.by_gpu(gpu).map_or_else(
+            || self.has_unretired_gp107(gpu),
+            |engine| engine.uses_gp107_ramfc(gpu),
+        )
+    }
+
+    fn gp107_has_gr_main(&self, gpu: u32, group: u32) -> Result<bool, NvStatus> {
+        self.by_gpu(gpu)
+            .ok_or(status::NOT_SUPPORTED)?
+            .gp107_has_gr_main(gpu, group)
+    }
+
+    fn gp107_write_compute_preemption(
+        &mut self,
+        gpu: u32,
+        group: u32,
+        mode: ComputePreemptMode,
+    ) -> NvStatus {
+        self.by_gpu_mut(gpu)
+            .map_or(status::INVALID_STATE, |engine| {
+                engine.gp107_write_compute_preemption(gpu, group, mode)
+            })
     }
 
     fn ramfc_policy(&mut self, gpu: u32) -> RamfcPolicy {
@@ -13354,6 +14053,63 @@ mod tests {
 
     #[cfg(not(nv_rs_edu_guest))]
     #[test]
+    fn gp107_confirmed_pci_retirement_releases_engine_slot() {
+        let mock = MockPraminGuard::install();
+        let mut pool = LiveEnginePool::new();
+        let gpu = 7;
+        let engine = &mut pool.engines[0];
+        engine.gpu_id = gpu;
+        engine.pci_generation = 1;
+        engine.pci = mock.pci();
+        engine.gp107_graphics = Some(crate::gp107_firmware::Gp107RuntimeResources::retirement_fixture());
+        engine.drain_pending = true;
+        engine.pt_quiescence_unconfirmed = true;
+
+        assert!(pool.defer_pci_removal(gpu, 1, mock.pci()));
+        assert!(!pool.retire_removed_pci(gpu, |_| false));
+        assert!(pool.has_retained_recovery(gpu));
+        assert!(!pool.engines[0].available());
+        assert_eq!(pool.engines[0].pci, mock.pci());
+
+        assert!(pool.retire_removed_pci(gpu, |pci| pci == mock.pci()));
+        assert!(!pool.has_retained_recovery(gpu));
+        assert!(pool.engines[0].available());
+        assert!(pool.engines[0].pci.is_null());
+        assert!(!pool.engines[0].drain_pending);
+        assert_eq!(pool.reserve_runtime_bar1(gpu, 2), Ok(0));
+        assert!(mock.with(|m| m.ccsr_writes.is_empty() && m.bus_flushes == 0));
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn gp107_transient_unbind_failure_retries_confirmed_retirement() {
+        let mock = MockPraminGuard::install();
+        let mut pool = LiveEnginePool::new();
+        let gpu = 7;
+        let channel = 13;
+        let ccsr = CCSR_BASE + 8 * u64::from(channel);
+        let engine = &mut pool.engines[0];
+        engine.active = true;
+        engine.gpu_id = gpu;
+        engine.pci_generation = 1;
+        engine.pci = mock.pci();
+        engine.arch_mode = EngineArchMode::Pascal(ChipId::Gp107);
+        engine.gp107_graphics = Some(crate::gp107_firmware::Gp107RuntimeResources::retirement_fixture());
+        assert!(engine.record_channel(channel));
+        let (lifetime, _) = pool.uvm_engine(gpu).unwrap();
+        mock.with(|m| m.fail_ccsr_write = Some(ccsr));
+
+        let retired = pool.deactivate_gpu(gpu);
+        assert_eq!(mock.with(|m| m.ccsr_disables.len()), 2);
+        assert_eq!(mock.with(|m| m.ccsr_unbinds.clone()), [ccsr]);
+        assert!(retired);
+        assert!(!pool.has_retained_recovery(gpu));
+        assert!(pool.uvm_lifetime_retired(lifetime));
+        assert!(pool.engines[0].available());
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
     fn pci_remove_drops_deferred_bar1_only_after_matching_generation_and_dma_drain() {
         let mock = MockPraminGuard::install();
         let gpu = 7;
@@ -13428,6 +14184,70 @@ mod tests {
     }
 
     #[test]
+    fn gp107_pramin_verifies_zero_and_rejects_failed_transactions() {
+        let saved_window = 2;
+        let selected_window = 1;
+        let address = 0x1_0084;
+        let aperture = PRAMIN_BASE + 0x84;
+
+        for failure in 0..=10 {
+            let step = Cell::new(0);
+            let window = Cell::new(saved_window);
+            let data = Cell::new(2u32);
+            let data_writes = Cell::new(0);
+            let restore_attempts = Cell::new(0);
+            let advance = || {
+                let next = step.get() + 1;
+                step.set(next);
+                next
+            };
+            let verified = write_pramin_word_verified(
+                address,
+                0,
+                |reg| {
+                    if advance() == failure {
+                        return None;
+                    }
+                    match reg {
+                        PRAMIN_WIN_REG => Some(window.get()),
+                        _ if reg == aperture => Some(data.get()),
+                        _ => panic!("unexpected read"),
+                    }
+                },
+                |reg, value| {
+                    if reg == PRAMIN_WIN_REG && value == saved_window {
+                        restore_attempts.set(restore_attempts.get() + 1);
+                    }
+                    if advance() == failure {
+                        return false;
+                    }
+                    match reg {
+                        // Also model a posted selection write that reports success
+                        // but leaves the saved window selected.
+                        PRAMIN_WIN_REG if value == selected_window && failure == 10 => {}
+                        PRAMIN_WIN_REG => window.set(value),
+                        _ if reg == aperture => {
+                            assert_eq!(window.get(), selected_window);
+                            data_writes.set(data_writes.get() + 1);
+                            data.set(value);
+                        }
+                        _ => panic!("unexpected write"),
+                    }
+                    true
+                },
+                || advance() != failure,
+            );
+            assert_eq!(verified, failure == 0, "failed access {failure}");
+            assert_eq!(restore_attempts.get(), u32::from(failure != 1));
+            if matches!(failure, 0 | 5..=9) {
+                assert_eq!(data.get(), 0);
+            } else {
+                assert_eq!(data_writes.get(), 0);
+            }
+        }
+    }
+
+    #[test]
     fn preempt_wait_honors_manual_timeout_budget_and_default() {
         let mut sleeps = 0u32;
         let st_5ms = preempt_wait_loop(Some(5_000), || 1 << 20, || sleeps += 1);
@@ -13476,6 +14296,29 @@ mod tests {
             Err(status::INVALID_STATE)
         );
         assert_eq!(timeout_sleeps, 50_000);
+    }
+
+    #[test]
+    fn gp107_teardown_runlist_requires_checked_presubmit_flush() {
+        let mock = MockPraminGuard::install();
+        let mut engine = LiveEngine::new();
+        engine.active = true;
+        engine.gpu_id = 7;
+        engine.pci = mock.pci();
+        engine.arch_mode = EngineArchMode::Pascal(ChipId::Gp107);
+        engine.gp107_graphics = Some(crate::gp107_firmware::Gp107RuntimeResources::retirement_fixture());
+        engine.used_runlists = 1;
+        engine.runlist_bufs[0] = [0x4_0000, 0x6_0000];
+        mock.with(|m| m.fail_ccsr_write = Some(BUS_FLUSH_REG));
+
+        let retired = engine.deactivate();
+        assert!(mock.with(|m| m.fail_ccsr_write.is_none()));
+        assert!(mock.with(|m| m.runlist_writes.is_empty()));
+        assert!(!retired);
+        assert_eq!(engine.runlist_flip[0], 0);
+        assert!(engine.drain_pending);
+        assert!(engine.retry_retirement(mock.pci()));
+        assert_eq!(mock.with(|m| m.runlist_writes.clone()), [(RUNLIST_BASE_REG, 0x40), (RUNLIST_SUBMIT_REG, 0)]);
     }
 
     #[test]
@@ -15936,7 +16779,7 @@ mod tests {
         });
 
         mock.with(|m| m.bar1_block = 0x8000_0004);
-        let activate = |pool: &mut LiveEnginePool| pool.activate_legacy(GPU, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false);
+        let activate = |pool: &mut LiveEnginePool| pool.activate_legacy(GPU, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false, None, None);
         assert_eq!(activate(&mut pool), Err(-16));
         assert_eq!(pool.engines[0].gpu_id, GPU);
         assert!(!pool.uvm_lifetime_retired(old_lifetime));
@@ -16110,7 +16953,7 @@ mod tests {
         assert_eq!(crate::rmapi_node::check_runtime_recovery(&mut pool, gpu_id, replacement.pci(), 2), Ok(false));
         assert!(replacement.with(|m| m.tlb_commands.is_empty() && m.bar1_block == 0 && m.bus_flushes == 0));
         let profile = legacy_hal::chip::profile_for_chip(ChipId::Gp100);
-        assert_eq!(pool.activate_legacy(gpu_id, replacement.pci(), profile, 0x1000, 0x1_0000_0000, false), Ok(()));
+        assert_eq!(pool.activate_legacy(gpu_id, replacement.pci(), profile, 0x1000, 0x1_0000_0000, false, None, None), Ok(()));
         assert_ne!(pool.uvm_engine(gpu_id).unwrap().0, lifetime);
         pool.clear_and_free();
     }
@@ -16355,7 +17198,7 @@ mod tests {
         assert_eq!(eng.vram_floor, floor_at_deactivate);
         assert!(!eng.unresolved_pt_detaches.is_empty());
         assert_eq!(
-            eng.activate_legacy(7, mock.pci(), gp100, 0x1000, 0x1000_0000, false),
+            eng.activate_legacy(7, mock.pci(), gp100, 0x1000, 0x1000_0000, false, None, None),
             Err(-16)
         );
         assert!(!eng.active);
@@ -16370,7 +17213,7 @@ mod tests {
 
         let mut pool = LiveEnginePool::new();
         assert_eq!(
-            pool.activate_legacy(7, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false),
+            pool.activate_legacy(7, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false, None, None),
             Ok(())
         );
         let pool_eng = pool.by_gpu_mut(7).unwrap();
@@ -16391,12 +17234,12 @@ mod tests {
 
         mock.with(|m| m.fail_tlb_flush = false);
         assert_eq!(
-            pool.activate_legacy(7, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false),
+            pool.activate_legacy(7, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false, None, None),
             Err(-16)
         );
         // A different GPU still activates in another pool slot.
         assert_eq!(
-            pool.activate_legacy(8, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false),
+            pool.activate_legacy(8, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false, None, None),
             Ok(())
         );
         assert!(pool.deactivate_gpu(8));
@@ -16412,7 +17255,7 @@ mod tests {
         let gpu = 7;
         let generation = 1;
         let activate = |pool: &mut LiveEnginePool| {
-            pool.activate_legacy(gpu, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false)
+            pool.activate_legacy(gpu, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false, None, None)
         };
 
         assert_eq!(activate(&mut pool), Ok(()));
@@ -19053,6 +19896,50 @@ mod tests {
 
     #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
     #[test]
+    fn gp107_first_open_notifies_uvm_only_after_confirmed_retirement() {
+        use crate::rmapi_node::recover_pci_runtime_locked;
+        use crate::uvm_interface_ffi::{nv_rs_uvm_iface_stop_channel, test_iface_registry};
+
+        let mock = MockPraminGuard::install();
+        let fixture = UvmFfiFixture::new();
+        let gpu = UvmFfiFixture::GPU_ID;
+        let pool = fixture.pool;
+        unsafe {
+            let engine = &mut (*pool).engines[0];
+            engine.active = true;
+            engine.gpu_id = gpu;
+            engine.pci_generation = 1;
+            engine.pci = mock.pci();
+            engine.arch_mode = EngineArchMode::Pascal(ChipId::Gp107);
+            engine.gp107_graphics = Some(crate::gp107_firmware::Gp107RuntimeResources::retirement_fixture());
+            engine.used_runlists = 1;
+            engine.runlist_bufs[0] = [0x4_0000, 0x6_0000];
+            assert!(engine.record_channel(13));
+        }
+        let vas = fixture.create_vas(0, 0);
+        let retained = unsafe { test_iface_registry().retain_channel(vas, 1, 2).unwrap() };
+
+        mock.with(|m| m.fail_runlist_write = Some(RUNLIST_SUBMIT_REG));
+        assert!(!unsafe { (*pool).deactivate_gpu(gpu) });
+        assert_eq!(unsafe { recover_pci_runtime_locked(gpu, mock.pci(), 1) }, Err(-16));
+        assert!(!unsafe { test_iface_registry().retained_channel_device_retired(retained) });
+
+        mock.with(|m| m.fail_runlist_write = None);
+        assert_eq!(unsafe { recover_pci_runtime_locked(gpu, mock.pci(), 2) }, Err(-16));
+        assert!(!unsafe { test_iface_registry().retained_channel_device_retired(retained) });
+
+        assert_eq!(unsafe { recover_pci_runtime_locked(gpu, mock.pci(), 1) }, Ok(()));
+        assert!(!unsafe { (*pool).has_retained_recovery(gpu) });
+        assert!(unsafe { test_iface_registry().retained_channel_device_retired(retained) });
+        assert_eq!(unsafe { nv_rs_uvm_iface_stop_channel(retained, false) }, status::OK.0);
+        assert_eq!(
+            unsafe { test_iface_registry().bind_channel_resources(retained, 1) },
+            status::INVALID_STATE
+        );
+    }
+
+    #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
+    #[test]
     fn uvm_page_directory_ffi_keeps_dma_backing_when_teardown_wins_before_reclaim() {
         use crate::rmapi_node::{test_after_next_node_unlock, test_engine_pool};
         use crate::uvm_interface_ffi::{
@@ -21278,7 +22165,7 @@ mod tests {
             assert_eq!(eng.bar1_ext_dir_end, 5);
             assert_eq!(eng.bar1_ext_bytes, 0x8000_0000);
             assert_eq!(
-                pool.activate_legacy(7, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false),
+                pool.activate_legacy(7, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false, None, None),
                 Err(-16)
             );
         }
@@ -22166,7 +23053,7 @@ mod tests {
         // Seed stale runlist_bufs to verify failed reuse clears them and restores vram_cursor.
         let mut legacy = LiveEngine::new();
         legacy.runlist_bufs = [[0xdead_0000; 2]; MAX_RUNLISTS];
-        let err = legacy.activate_legacy(70, mock.pci(), gp100, 0x1000, 32 * 1024 * 1024, false);
+        let err = legacy.activate_legacy(70, mock.pci(), gp100, 0x1000, 32 * 1024 * 1024, false, None, None);
         assert_eq!(err, Err(-12));
         assert!(!legacy.active);
         assert!(legacy.pci.is_null());

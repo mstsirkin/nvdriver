@@ -121,10 +121,6 @@ pub unsafe extern "C" fn vm_gpu_registry_removed(key: *const gpu_registry::Key) 
     unsafe { gpu_registry_test::removed(ptr::read(key)) }
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn vm_os_event(lease: *const gpu::GpuLease) -> i32 {
-    unsafe { timer_event_test::run(&*lease) }
-}
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn vm_nano_timer(lease: *const gpu::GpuLease) -> i32 {
     unsafe { nano_timer_test::run(&*lease) }
 }
