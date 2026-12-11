@@ -126,6 +126,73 @@ pub(crate) struct PreparedFirmware {
     unload_boot: FirmwareBytes,
 }
 
+struct EncoderFirmware {
+    image: Firmware,
+    sections: [(u32, u32); 2],
+}
+
+impl EncoderFirmware {
+    unsafe fn request(pci: *mut c_void) -> Result<Self, i32> {
+        let loaded = unsafe { LoadedPack::request_named(pci, b"nvidia-rs/580.178.04/gp107-nvenc.fw\0") }
+            .map_err(|error| match error {
+                firmware_pack::Error::Request(errno) => errno,
+                firmware_pack::Error::Format(_) => -22,
+            })?;
+        let pack = loaded.pack().map_err(|_| -22)?;
+        let image = decode_firmware_record(&pack, 0x114aca0)?;
+        let layout = decode_firmware_record(&pack, 0x114add8)?;
+        let bytes = layout.bytes().filter(|bytes| bytes.len() >= 16).ok_or(-22)?;
+        let sections = [(get_word(bytes), get_word(&bytes[4..])),
+                        (get_word(&bytes[8..]), get_word(&bytes[12..]))];
+        let size = image.bytes().ok_or(-22)?.len();
+        // The PRAMIN upload and readback both operate on complete words.
+        if !size.is_multiple_of(4) {
+            return Err(-22);
+        }
+        for (offset, count) in sections {
+            if count == 0 || (offset | count) & 255 != 0
+                || offset.checked_add(count).ok_or(-22)? as usize > size {
+                return Err(-22);
+            }
+        }
+        Ok(Self { image, sections })
+    }
+
+    fn start(&self, aperture: &mut Aperture<'_>, address: u64) -> Result<(), i32> {
+        const BASE: u32 = 0x1c8000;
+        let bytes = self.image.bytes().ok_or(-22)?;
+        write_image(aperture, address, bytes)?;
+        check_image(aperture, address, bytes)?;
+        let regs = &mut *aperture.guard;
+        reset_falcon(regs, BASE)?;
+        // The GP107 OBJMSENC boot path leaves FBIF policy in place. It sets
+        // context-required DMA before loading the resident Falcon code.
+        regs.write(BASE + 0x10, 0xfff2)?;
+        regs.write(BASE + 0x1c, 0xfff2)?;
+        regs.write(BASE + 0x40, 0)?;
+        masked_write(regs, BASE + 0x818, 7, 4)?;
+        regs.write(BASE + 0x10c, 1)?;
+        wait_register(regs, BASE + 0x118, |v| v & 1 == 0)?;
+        regs.write(BASE + 0x110, (address >> 8) as u32)?;
+        regs.write(BASE + 0x128, (address >> 40) as u32)?;
+        // The resident loader takes one DMEM page. Its own transfers fetch
+        // the overlays from the remaining firmware image.
+        let boot_data = (self.sections[1].0, 256);
+        for (section, command) in [(boot_data, 0x6600), (self.sections[0], 0x6610)] {
+            for offset in (0..section.1).step_by(256) {
+                regs.write(BASE + 0x114, offset)?;
+                regs.write(BASE + 0x11c, section.0 + offset)?;
+                regs.write(BASE + 0x118, command)?;
+                wait_register(regs, BASE + 0x118, |v| v & 2 != 0)?;
+            }
+        }
+        regs.write(BASE + 0x104, 0)?;
+        let start = if read_pri_status(regs, BASE + 0x100)? & 0x40 != 0 { 0x130 } else { 0x100 };
+        regs.write(BASE + start, 2)?;
+        masked_write(regs, BASE + 0x48, 3, 3)
+    }
+}
+
 const SIGNED_ACR_RECORDS: [(u32, usize); 6] = [
     (0x114fcb0, 0x4300),
     (0x114fcc8, 0x24),
@@ -612,6 +679,7 @@ struct Aperture<'a> {
     guard: &'a mut LockedGpuRegisters,
     original: u32,
     window: Option<u32>,
+    original_wpr_selector: Option<u32>,
 }
 
 impl<'a> Aperture<'a> {
@@ -621,6 +689,7 @@ impl<'a> Aperture<'a> {
             guard,
             original,
             window: None,
+            original_wpr_selector: None,
         })
     }
 
@@ -853,21 +922,13 @@ fn instance_image(
     Ok(())
 }
 
-fn avoid_protected(guard: &mut LockedGpuRegisters, start: u64, end: u64) -> Result<(), i32> {
-    let selector = read_pri_status(guard, WPR_INDEX)? & 0xf;
-    let result = (|| {
-        for index in [2, 4] {
-            guard.write(WPR_INDEX, index)?;
-            let lo = wpr_address(read_pri_status(guard, WPR_INDEX)?);
-            guard.write(WPR_INDEX, index + 1)?;
-            let hi = wpr_address(read_pri_status(guard, WPR_INDEX)?);
-            if hi >= lo && start < hi + 0x20000 && lo < end {
-                return Err(-16);
-            }
+fn avoid_protected(aperture: &mut Aperture<'_>, start: u64, end: u64) -> Result<(), i32> {
+    for (lo, hi) in wpr_bounds_with_restore(aperture.guard, &mut aperture.original_wpr_selector)? {
+        if hi >= lo && start < hi + 0x20000 && lo < end {
+            return Err(-16);
         }
-        Ok(())
-    })();
-    guard.write(WPR_INDEX, selector).and(result)
+    }
+    Ok(())
 }
 
 impl PreparedFirmware {}
@@ -912,20 +973,36 @@ fn run_falcon_bootloader(
     Err(-110)
 }
 
+fn select_wpr(guard: &mut LockedGpuRegisters, selector: u32) -> Result<u32, i32> {
+    guard.write(WPR_INDEX, selector)?;
+    let raw = read_pri_status(guard, WPR_INDEX)?;
+    if raw & 0xf != selector {
+        return Err(-5);
+    }
+    Ok(raw)
+}
+
 fn wpr_bounds(guard: &mut LockedGpuRegisters) -> Result<[(u64, u64); 2], i32> {
+    wpr_bounds_with_restore(guard, &mut None)
+}
+
+fn wpr_bounds_with_restore(
+    guard: &mut LockedGpuRegisters,
+    saved_selector: &mut Option<u32>,
+) -> Result<[(u64, u64); 2], i32> {
     let original = read_pri_status(guard, WPR_INDEX)? & 0xf;
+    *saved_selector = Some(original);
     let result = (|| {
         let mut bounds = [(0, 0); 2];
         for (offset, (lo, hi)) in bounds.iter_mut().enumerate() {
             let selector = 2 + 2 * offset as u32;
-            guard.write(WPR_INDEX, selector)?;
-            *lo = wpr_address(read_pri_status(guard, WPR_INDEX)?);
-            guard.write(WPR_INDEX, selector + 1)?;
-            *hi = wpr_address(read_pri_status(guard, WPR_INDEX)?);
+            *lo = wpr_address(select_wpr(guard, selector)?);
+            *hi = wpr_address(select_wpr(guard, selector + 1)?);
         }
         Ok(bounds)
     })();
-    guard.write(WPR_INDEX, original)?;
+    select_wpr(guard, original).or_else(|_| select_wpr(guard, original))?;
+    *saved_selector = None;
     result
 }
 
@@ -1867,11 +1944,14 @@ struct FirmwareSlot {
     bdf: Option<(u16, u8, u8, u8)>,
     retained: *mut u8,
     original_selector: Option<u32>,
+    original_wpr_selector: Option<u32>,
 }
 
 impl FirmwareSlot {
     fn quarantined(&self) -> bool {
-        !self.retained.is_null() || self.original_selector.is_some()
+        !self.retained.is_null()
+            || self.original_selector.is_some()
+            || self.original_wpr_selector.is_some()
     }
 }
 
@@ -1879,6 +1959,7 @@ const EMPTY_SLOT: FirmwareSlot = FirmwareSlot {
     bdf: None,
     retained: core::ptr::null_mut(),
     original_selector: None,
+    original_wpr_selector: None,
 };
 
 static FIRMWARE_RESERVATIONS: FirmwareReservations =
@@ -1932,6 +2013,10 @@ impl FirmwareReservation {
         // Preparation has no active client yet, but its selector is already
         // owned by the reservation. Keep the module pin on an unverified restore.
         with_reservations(|slots| slots[self.0].original_selector = Some(original));
+    }
+
+    fn retain_wpr_selector(&self, original: u32) {
+        with_reservations(|slots| slots[self.0].original_wpr_selector = Some(original));
     }
 
     fn retain(&self, allocation: ImageBuffer) {
@@ -2141,6 +2226,15 @@ impl PreparedFirmware {
         let reservation = FirmwareReservation::claim(pci).map_err(Fatal)?;
         let allocation =
             ImageBuffer::allocate(core::mem::size_of::<ActiveAcrCycle>()).map_err(Fatal)?;
+        let encoder = match unsafe { EncoderFirmware::request(pci) } {
+            Ok(encoder) => Some(encoder),
+            Err(-2) => None,
+            Err(error) => {
+                unsafe { nv_rs_bringup_note(pci, 0x4c47_01d0, error as u32) };
+                None
+            }
+        };
+        let encoder_bytes = encoder.as_ref().and_then(|fw| fw.image.bytes()).map_or(0, <[u8]>::len);
         let owner = allocation.ptr.cast::<ActiveAcrCycle>().as_ptr();
         let mut guard = unsafe { lease.lock_register_io() }.map_err(Fatal)?;
         let pmu_baseline = if board.is_some() {
@@ -2156,11 +2250,15 @@ impl PreparedFirmware {
                 &mut aperture,
                 shadow,
                 fb_bytes,
+                encoder_bytes,
                 owner_lease,
                 pmu_baseline,
             )
         } {
             let original = aperture.original;
+            if let Some(selector) = aperture.original_wpr_selector {
+                reservation.retain_wpr_selector(selector);
+            }
             if let Err(close_error) = aperture.close() {
                 reservation.retain_selector(original);
                 return Err(Fatal(close_error));
@@ -2169,7 +2267,7 @@ impl PreparedFirmware {
         }
         let cycle = unsafe { &mut *owner };
 
-        let started = cycle.start(&mut aperture, graphics, board);
+        let started = cycle.start(&mut aperture, graphics, board, encoder.as_ref());
         let early_failure = match started {
             Ok(()) => None,
             Err(pmu::StartError::Init(error)) => Some(
@@ -2232,12 +2330,89 @@ impl PreparedFirmware {
     }
 }
 
+fn acr_framebuffer_end(
+    shadow: u64,
+    scratch: u64,
+    fb_bytes: u64,
+    encoder_bytes: usize,
+) -> Result<(Option<u64>, u64), i32> {
+    let scratch_end = scratch.checked_add(SCRATCH_BYTES as u64).ok_or(-22)?;
+    if shadow & u64::from(REGION_BYTES - 1) != 0 || scratch_end > fb_bytes {
+        return Err(-22);
+    }
+
+    // Reserve backing for the optional encoder only if its whole image fits.
+    if encoder_bytes != 0 {
+        let encoder_range = scratch_end.checked_add(255).and_then(|aligned_end| {
+            let address = aligned_end & !255;
+            let end = address.checked_add(encoder_bytes as u64)?;
+            Some((address, end))
+        });
+        if let Some((address, end)) = encoder_range {
+            if end <= fb_bytes {
+                return Ok((Some(address), end));
+            }
+        }
+    }
+    Ok((None, scratch_end))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SHADOW: u64 = 0x40_0000;
+    const SCRATCH: u64 = 0x80_0000;
+    const ENCODER_BYTES: usize = 0x4000;
+    const SCRATCH_END: u64 = SCRATCH + SCRATCH_BYTES as u64;
+    const ENCODER_ADDRESS: u64 = (SCRATCH_END + 255) & !255;
+    const ENCODER_END: u64 = ENCODER_ADDRESS + ENCODER_BYTES as u64;
+
+    #[test]
+    fn gp107_optional_encoder_out_of_framebuffer_keeps_graphics() {
+        assert_eq!(
+            acr_framebuffer_end(SHADOW, SCRATCH, ENCODER_END - 4, ENCODER_BYTES),
+            Ok((None, SCRATCH_END)),
+        );
+        assert_eq!(
+            acr_framebuffer_end(SHADOW, SCRATCH, SCRATCH_END, ENCODER_BYTES),
+            Ok((None, SCRATCH_END)),
+        );
+        assert_eq!(
+            acr_framebuffer_end(SHADOW, SCRATCH, SCRATCH_END, usize::MAX),
+            Ok((None, SCRATCH_END)),
+        );
+    }
+
+    #[test]
+    fn gp107_framebuffer_layout_preserves_required_range_and_encoder_alignment() {
+        assert_eq!(
+            acr_framebuffer_end(SHADOW, SCRATCH, SCRATCH_END, 0),
+            Ok((None, SCRATCH_END)),
+        );
+        assert_eq!(
+            acr_framebuffer_end(SHADOW, SCRATCH, ENCODER_END, ENCODER_BYTES),
+            Ok((Some(ENCODER_ADDRESS), ENCODER_END)),
+        );
+        assert_eq!(
+            acr_framebuffer_end(SHADOW, SCRATCH, SCRATCH_END - 4, ENCODER_BYTES),
+            Err(-22),
+        );
+        assert_eq!(
+            acr_framebuffer_end(SHADOW + 4, SCRATCH, ENCODER_END, ENCODER_BYTES),
+            Err(-22),
+        );
+    }
+}
+
 struct ActiveAcrCycle {
     firmware: PreparedFirmware,
     shadow: u64,
     code: u64,
     instance: u64,
     scratch: u64,
+    encoder_address: Option<u64>,
+    encoder_touched: bool,
     unload_image: ImageBuffer,
     page_tables: ImageBuffer,
     original: ImageBuffer,
@@ -2262,6 +2437,7 @@ impl ActiveAcrCycle {
         aperture: &mut Aperture<'_>,
         shadow: u64,
         fb_bytes: u64,
+        encoder_bytes: usize,
         owner_lease: GpuLease,
         pmu_baseline: Option<[u32; 10]>,
     ) -> Result<(), Gp107ClockRunError> {
@@ -2270,6 +2446,7 @@ impl ActiveAcrCycle {
             aperture,
             shadow,
             fb_bytes,
+            encoder_bytes,
             owner_lease,
             pmu_baseline,
         ));
@@ -2301,6 +2478,7 @@ impl ActiveAcrCycle {
         aperture: &mut Aperture<'_>,
         shadow: u64,
         fb_bytes: u64,
+        encoder_bytes: usize,
         owner_lease: GpuLease,
         pmu_baseline: Option<[u32; 10]>,
     ) -> Result<Self, Gp107ClockRunError> {
@@ -2325,19 +2503,17 @@ impl ActiveAcrCycle {
         let scratch = framebuffer
             .as_ref()
             .map_or(firmware_end, |allocation| allocation.end);
-        let end = scratch.checked_add(SCRATCH_BYTES as u64).ok_or(-22)?;
-        if shadow & u64::from(REGION_BYTES - 1) != 0 || end > fb_bytes {
-            return Err(Gp107ClockRunError::Fatal(-22));
-        }
+        let (mut encoder_address, end) =
+            acr_framebuffer_end(shadow, scratch, fb_bytes, encoder_bytes)?;
 
-        let before = wpr_bounds(aperture.guard)?;
+        let before = wpr_bounds_with_restore(aperture.guard, &mut aperture.original_wpr_selector)?;
         if before
             .iter()
             .any(|&(lo, hi)| hi >= lo && (hi != 0 || lo != 0))
         {
             return Err(Gp107ClockRunError::Fatal(-16));
         }
-        avoid_protected(aperture.guard, shadow, end)?;
+        avoid_protected(aperture, shadow, end)?;
         let sec2_mask = engine_pmc_mask(aperture.guard, 0x0d)?;
         let sec2_pmc = read_pri_status(aperture.guard, PMC_ENABLE)?;
         let pmu_debug = read_pri_status(aperture.guard, PMU + 0xc08)? & (1 << 20) != 0;
@@ -2357,13 +2533,23 @@ impl ActiveAcrCycle {
             0,
             page_tables.bytes_mut(),
         )?;
-        let mut original = ImageBuffer::allocate((end - shadow) as usize).map_err(|error| {
-            if with_pmu {
-                Gp107ClockRunError::Fallback(error)
-            } else {
-                Gp107ClockRunError::Fatal(error)
-            }
-        })?;
+        let mut original = ImageBuffer::allocate((end - shadow) as usize)
+            .or_else(|error| {
+                // The encoder is optional. Snapshot only the graphics range
+                // if the larger CPU backup cannot be allocated.
+                if encoder_address.take().is_none() {
+                    return Err(error);
+                }
+                let graphics_end = scratch + SCRATCH_BYTES as u64;
+                ImageBuffer::allocate((graphics_end - shadow) as usize)
+            })
+            .map_err(|error| {
+                if with_pmu {
+                    Gp107ClockRunError::Fallback(error)
+                } else {
+                    Gp107ClockRunError::Fatal(error)
+                }
+            })?;
         read_snapshot(aperture, shadow, original.bytes_mut())?;
         let pmu = framebuffer
             .map(pmu::SessionStorage::allocate)
@@ -2376,6 +2562,8 @@ impl ActiveAcrCycle {
             code,
             instance,
             scratch,
+            encoder_address,
+            encoder_touched: false,
             unload_image,
             page_tables,
             original,
@@ -2399,6 +2587,7 @@ impl ActiveAcrCycle {
         aperture: &mut Aperture<'_>,
         graphics: &NonContextInit,
         board: Option<&RuntimeClockBoard>,
+        encoder: Option<&EncoderFirmware>,
     ) -> Result<(), pmu::StartError> {
         self.load_acr(aperture).map_err(pmu::StartError::Init)?;
         let session = if let Some(board) = board {
@@ -2415,8 +2604,40 @@ impl ActiveAcrCycle {
         if self.state.context_bytes == 0 || self.state.channel.is_none() {
             return Err(pmu::StartError::Init(-5));
         }
-        self.detach_scratch(aperture.guard)
-            .map_err(pmu::StartError::Init)
+        self.detach_scratch(aperture.guard).map_err(pmu::StartError::Init)?;
+        if let Some((encoder, address)) = encoder.zip(self.encoder_address) {
+            let prepare = engine_pmc_mask(aperture.guard, 0xe).and_then(|mask| {
+                read_pri_status(aperture.guard, PMC_ENABLE).map(|enabled| (mask, enabled))
+            });
+            let result = match prepare {
+                Ok((mask, enabled)) => {
+                    let previous = enabled & mask;
+                    self.encoder_touched = true;
+                    let started = aperture
+                        .guard
+                        .write(PMC_ENABLE, enabled | mask)
+                        .and_then(|()| encoder.start(aperture, address));
+                    if started.is_err() {
+                        // Keep GR only after the Falcon is idle and its enable bit is restored.
+                        reset_falcon(aperture.guard, 0x1c8000).map_err(pmu::StartError::Stop)?;
+                        masked_write(aperture.guard, PMC_ENABLE, mask, previous)
+                            .map_err(pmu::StartError::Stop)?;
+                        if read_pri_status(aperture.guard, PMC_ENABLE).map_err(pmu::StartError::Stop)?
+                            & mask != previous
+                        {
+                            return Err(pmu::StartError::Stop(-5));
+                        }
+                        self.encoder_touched = false;
+                    }
+                    started
+                }
+                Err(error) => Err(error),
+            };
+            if let Err(error) = result {
+                unsafe { nv_rs_bringup_note(aperture.guard.pci_token(), 0x4c47_01d1, error as u32) };
+            }
+        }
+        Ok(())
     }
 
     #[inline(never)]
@@ -2466,6 +2687,7 @@ impl ActiveAcrCycle {
             template: channel.data + CONTEXT_PREFIX as u64,
             template_bytes: self.state.context_bytes as u64,
             globals: channel.data + GOLDEN_BUFFER_OFFSET as u64,
+            encoder_ready: self.encoder_touched,
             graphics_runlist: channel.runlist,
             floorsweeping: self.state.floorsweeping.ok_or(-5)?,
             pes_masks: self.state.pes_masks.ok_or(-5)?,
@@ -2493,6 +2715,10 @@ impl ActiveAcrCycle {
     #[inline(never)]
     fn restore(&mut self, aperture: &mut Aperture<'_>) -> Result<(), i32> {
         self.detach_scratch(aperture.guard)?;
+        if self.encoder_touched {
+            reset_falcon(aperture.guard, 0x1c8000)?;
+            self.encoder_touched = false;
+        }
         if self.pmu_running {
             let session = self.pmu.as_mut().ok_or(-5)?.get();
             if let Some(clock) = self.clock.as_mut() {
@@ -2564,6 +2790,7 @@ pub(crate) struct Gp107RuntimeResources {
     pub(crate) template: u64,
     pub(crate) template_bytes: u64,
     globals: u64,
+    pub(crate) encoder_ready: bool,
     pub(crate) graphics_runlist: u32,
     pub(crate) floorsweeping: nv_rs_core::rmapi::gpu::GrFloorsweeping,
     pub(crate) pes_masks: nv_rs_core::gpu::pascal_sm_order::PesMasks,
@@ -2577,6 +2804,7 @@ impl Gp107RuntimeResources {
             template: 0,
             template_bytes: 0,
             globals: 0,
+            encoder_ready: false,
             graphics_runlist: 0,
             floorsweeping: nv_rs_core::rmapi::gpu::GrFloorsweeping::from_registers(&[0; 9]),
             pes_masks: nv_rs_core::gpu::pascal_sm_order::PesMasks {

@@ -444,18 +444,18 @@ pub fn engines_for_arch(arch: [u32; 3], stage: Stage, params: &mut [u8]) -> NvSt
 }
 
 /// Engine list returned by the NVIDIA driver on the Quadro P2000 Mobile, GTX 1050 Ti and Quadro P620.
-pub(crate) fn gp107_four_copy_engine_list(params: &mut [u8]) -> NvStatus {
+pub(crate) fn gp107_four_copy_engine_list(params: &mut [u8], encoder_ready: bool) -> NvStatus {
     const ENGINES: [u32; 9] = [1, 9, 10, 11, 12, 0x13, 0x1b, 0x22, 0x26];
     if params.len() < ENGINES_BYTES {
         return status::INVALID_PARAM_STRUCT;
     }
-    params[..4].copy_from_slice(&(ENGINES.len() as u32).to_le_bytes());
-    for (word, &engine) in params[4..]
-        .as_chunks_mut::<4>()
-        .0
-        .iter_mut()
-        .zip(ENGINES.iter())
-    {
+    let count = ENGINES.len() - usize::from(!encoder_ready);
+    params[..4].copy_from_slice(&(count as u32).to_le_bytes());
+    for (word, &engine) in params[4..].as_chunks_mut::<4>().0.iter_mut().zip(
+        ENGINES
+            .iter()
+            .filter(|&&engine| encoder_ready || engine != 0x1b),
+    ) {
         *word = core::hint::black_box(engine).to_le_bytes();
     }
     status::OK

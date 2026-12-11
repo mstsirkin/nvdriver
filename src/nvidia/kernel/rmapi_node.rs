@@ -2027,9 +2027,6 @@ pub(crate) unsafe fn bind_channel_context(
         let Some(info) = node.classes.channels.channel_info(client, handle) else {
             return (nv_rs_core::rmapi::status::INVALID_CHANNEL, 0);
         };
-        node.classes
-            .channels
-            .set_context_bound(client, handle, true);
         if let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(info.gpu) {
             if eng.active && !resources.is_empty() {
                 use nv_rs_core::rmapi::channel::{Engine, PromoteEntry};
@@ -2055,9 +2052,12 @@ pub(crate) unsafe fn bind_channel_context(
                     info.instance,
                     &entries[..count],
                 );
-                return (st, info.gpu);
+                if st != nv_rs_core::rmapi::status::OK {
+                    return (st, info.gpu);
+                }
             }
         }
+        node.classes.channels.set_context_bound(client, handle, true);
         (nv_rs_core::rmapi::status::OK, info.gpu)
     }
 }
@@ -3037,6 +3037,9 @@ pub(crate) unsafe fn deactivate_runtime_checked(
                 return Err(if lost { -19 } else { -5 });
             }
             crate::uvm_interface_ffi::reclaim_retired_engine_backings();
+            if gp107 {
+                crate::uvm_interface_ffi::retire_gpu_channels_locked(gpu_id);
+            }
             return Ok(());
         }
         Err(-19)

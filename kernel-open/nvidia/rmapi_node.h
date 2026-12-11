@@ -69,6 +69,12 @@ void nv_rs_rmapi_retire_pci_dma(struct nv_rs_pci *pci);
 bool nv_rs_rmapi_defer_pci_dma_unmap(struct nv_rs_pci *pci);
 #endif
 bool nv_rs_rmapi_gp104_ce_config(u32 gpu_id, u32 *value);
+#ifdef NV_RS_PCI_TEST_EDU
+/* The EDU module does not link the UVM interface registry. */
+static inline void nv_rs_uvm_iface_gpu_dma_retired(u32 gpu_id) { }
+#else
+void nv_rs_uvm_iface_gpu_dma_retired(u32 gpu_id);
+#endif
 void nv_rs_rmapi_revoke_runtime_userd(u32 gpu_id, bool pm_lost);
 void nv_rs_rmapi_runtime_userd_ready(u32 gpu_id, bool verified_pm_resume);
 struct device *nv_rs_rmapi_gpu_device_get(u32 gpu_id);

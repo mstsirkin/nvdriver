@@ -1527,6 +1527,8 @@ bool nv_rs_gpu_owner_gp107_suspend_runtime(struct nv_rs_gpu_owner *owner, u32 gp
             nv_rs_rmapi_revoke_runtime_userd(gpu_id, false);
     }
     mutex_unlock(&owner->runtime_lock);
+    if (stopped && *lost)
+        nv_rs_uvm_iface_gpu_dma_retired(gpu_id);
     return stopped;
 }
 

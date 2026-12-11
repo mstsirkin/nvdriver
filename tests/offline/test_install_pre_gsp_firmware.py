@@ -6,7 +6,7 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
-PACKS = ("gv100.fw", "gm20x.fw", "gp100.fw", "gp10x.fw", "gp107-acr.fw", "gp107-pmu.fw")
+PACKS = ("gv100.fw", "gm20x.fw", "gp100.fw", "gp10x.fw", "gp107-acr.fw", "gp107-pmu.fw", "gp107-nvenc.fw")
 FIRMWARE = Path("nvidia-rs/580.178.04")
 STAGED = Path("target/firmware") / FIRMWARE
 RM_OBJECT = Path("nvidia-580.178.04/nvidia/nv-kernel.o_binary")
@@ -28,6 +28,8 @@ sudo() {
         tee:/etc/modprobe.d/nvdriver.conf) cat > /work/modprobe.conf ;;
         tee:/etc/modules-load.d/nvdriver.conf|tee:/etc/systemd/system/nvdriver-devnodes.service)
             cat >/dev/null ;;
+        bash:--list-bound)
+            [ "$#" = 3 ] && [ "$2" = tools/bind_dev_nodes.sh ] ;;
         install:*|systemctl:*|depmod:*|bash:--bind) return 0 ;;
         *) echo "unexpected sudo command: $*" >&2; return 98 ;;
     esac
@@ -50,7 +52,7 @@ class InstallPreGspFirmware(unittest.TestCase):
         if probe.returncode:
             raise unittest.SkipTest("requires unprivileged user namespaces")
 
-    def exercise(self, staged, extract="1", **settings):
+    def exercise(self, staged, extract="1", *, bulk_fails=False, **settings):
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
             shutil.copyfile(ROOT / "install.sh", work / "install.sh")
@@ -58,7 +60,8 @@ class InstallPreGspFirmware(unittest.TestCase):
             (work / "sys/module/nvidia_rs").mkdir(parents=True)
             (work / "sys/module/nvidia_rs/srcversion").write_text("fixture\n")
             (work / "firmware").mkdir()
-            obj = work / "src" / RM_OBJECT
+            object_path = Path("nvidia-local/nvidia/nv-kernel.o_binary") if bulk_fails else RM_OBJECT
+            obj = work / "src" / object_path
             obj.parent.mkdir(parents=True)
             obj.touch()
             if staged:
@@ -75,6 +78,9 @@ with Path("extract-args").open("a") as log:
 family = sys.argv[-1].removeprefix("--")
 stage = Path({str(STAGED)!r})
 stage.mkdir(parents=True, exist_ok=True)
+if family == "all" and {bulk_fails!r}:
+    (stage / "gv100.fw").write_bytes(b"extracted")
+    raise PermissionError("reports directory is read-only")
 for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
     (stage / name).write_bytes(b"extracted")
 """)
@@ -121,10 +127,19 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 )
 
     def test_extracts_maxwell_and_pascal_when_only_volta_is_staged(self):
-        self.assert_extracts_missing_packs(["gv100.fw"], ["gm20x", "gp100", "gp10x", "gp107-acr", "gp107-pmu"])
+        self.assert_extracts_missing_packs(["gv100.fw"], ["gm20x", "gp100", "gp10x", "gp107-acr", "gp107-pmu", "gp107-nvenc"])
 
     def test_extracts_with_no_staging_directory(self):
         self.assert_extracts_missing_packs([], ["all"])
+
+    def test_retries_missing_packs_against_same_object_after_partial_bulk_failure(self):
+        args, installed, _, _ = self.exercise([], bulk_fails=True)
+        prefix = "--rm-object /usr/src/nvidia-local/nvidia/nv-kernel.o_binary "
+        self.assertEqual(args, [prefix + selection for selection in (
+            "--family all", "--family gm20x", "--family gp100", "--family gp10x",
+            "--gp107-acr", "--gp107-pmu", "--gp107-nvenc",
+        )])
+        self.assertEqual(installed, dict.fromkeys(PACKS, b"extracted"))
 
     def test_skips_extraction_when_all_packs_are_staged(self):
         args, installed, _, _ = self.exercise(PACKS)
