@@ -9232,6 +9232,111 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         result
     }
 
+    // Topology enumeration can build a temporary Pascal CE map.
+    #[inline(never)]
+    fn control_ce_caps(
+        os: &mut dyn OsMemory,
+        gpu: &GpuFacts,
+        gpu_id: u32,
+        params: &mut [u8],
+    ) -> NvStatus {
+        if let Some(topology) = gpu.gp104_topology {
+            let Some(reply) = params.get_mut(..136) else {
+                return status::INVALID_PARAM_STRUCT;
+            };
+            // Stock reads 0x104034 for each present CE. Publish after all reads succeed.
+            let mut caps = [0u8; 12];
+            for (instance, slot) in caps.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                if topology.present & (1 << instance) != 0 {
+                    let Some(config) = os
+                        .gp104_ce_config(gpu_id)
+                        .filter(|&word| !kernel_ce::register_unreadable(word))
+                    else {
+                        return status::NOT_SUPPORTED;
+                    };
+                    slot.copy_from_slice(&topology.caps(instance as u32, config).to_le_bytes());
+                }
+            }
+            clear(&mut reply[caps.len()..]);
+            reply[..caps.len()].copy_from_slice(&caps);
+            reply[0x80] = topology.present;
+            return status::OK;
+        }
+        if gpu.swept && gpu.has_gp107_four_copy_engines() {
+            if !gpu.gp107_copy_report_ready() {
+                return status::NOT_SUPPORTED;
+            }
+            clear(params);
+            // NVIDIA reports two shared graphics CEs and two bidirectional async CEs.
+            put(params, 0, 0x03e3_03e3);
+            put(params, 4, 0x03e0_03e0);
+            put(params, 0x80, 0x0f);
+            return status::OK;
+        }
+        match gpu.ce {
+            CeState::Loaded(mapping) => ce_all_caps_for_gpu(
+                gpu.arch(),
+                gpu.pci_device_id,
+                gpu.active_nvlink_mask,
+                &mapping,
+                params,
+            ),
+            CeState::Unknown => match CeMapping::default_for_arch(gpu.arch()) {
+                Some(mapping) => ce_all_caps_for_gpu(
+                    gpu.arch(),
+                    gpu.pci_device_id,
+                    gpu.active_nvlink_mask,
+                    &mapping,
+                    params,
+                ),
+                None => status::NOT_SUPPORTED,
+            },
+            CeState::NotLoaded => status::NOT_SUPPORTED,
+            CeState::Invalidated => status::INVALID_STATE,
+        }
+    }
+
+    // Keep the link snapshots out of the shared RM control stack frame.
+    #[inline(never)]
+    fn nvlink_status(&mut self, gpu_id: u32, params: &mut [u8]) -> NvStatus {
+        let Some(gpu) = self.gpus.facts_mut(gpu_id) else {
+            return status::INVALID_STATE;
+        };
+        let local_pci = gpu.pci_device_id;
+        let links = gpu.nvlink_links;
+        let mut remote_pcis = [local_pci; 6];
+        for (i, link) in links.iter().enumerate() {
+            if link.active && link.remote_gpu_id != 0 {
+                if let Some(rf) = self.gpus.facts_mut(link.remote_gpu_id) {
+                    if rf.pci_device_id != 0 {
+                        remote_pcis[i] = rf.pci_device_id;
+                    }
+                }
+            }
+        }
+        let st = crate::gpu::nvlink::encode_status_gv100_with_pci(
+            gpu_id,
+            local_pci,
+            &links,
+            &remote_pcis,
+            params,
+        );
+        if st == status::OK && params.len() == crate::rmapi::r620_translate::SIZE_595_NVLINK_STATUS
+        {
+            let mut i = links.len();
+            while i > 0 {
+                i -= 1;
+                let src = 0x20 + i * 208;
+                let dst = 0x20 + i * 216;
+                if i > 0 {
+                    crate::le::idx::copy_within(params, src, 208, dst);
+                }
+                crate::le::idx::zero(&mut params[dst + 208..dst + 216]);
+            }
+        }
+        st
+    }
+
     /// Controls of the channel classes and the two device and subdevice commands that
     /// read channel state.
     #[inline(never)]
@@ -11670,42 +11775,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 let link_mask = (1u64 << profile.max_links) - 1;
                 crate::gpu::nvlink::encode_caps(profile, link_mask, link_mask, params)
             }
-            CMD_NVLINK_STATUS => {
-                let local_pci = gpu.pci_device_id;
-                let links = gpu.nvlink_links;
-                let mut remote_pcis = [local_pci; 6];
-                for (i, link) in links.iter().enumerate() {
-                    if link.active && link.remote_gpu_id != 0 {
-                        if let Some(rf) = self.gpus.facts_mut(link.remote_gpu_id) {
-                            if rf.pci_device_id != 0 {
-                                remote_pcis[i] = rf.pci_device_id;
-                            }
-                        }
-                    }
-                }
-                let st = crate::gpu::nvlink::encode_status_gv100_with_pci(
-                    entry.gpu_id,
-                    local_pci,
-                    &links,
-                    &remote_pcis,
-                    params,
-                );
-                if st == status::OK
-                    && params.len() == crate::rmapi::r620_translate::SIZE_595_NVLINK_STATUS
-                {
-                    let mut i = links.len();
-                    while i > 0 {
-                        i -= 1;
-                        let src = 0x20 + i * 208;
-                        let dst = 0x20 + i * 216;
-                        if i > 0 {
-                            crate::le::idx::copy_within(params, src, 208, dst);
-                        }
-                        crate::le::idx::zero(&mut params[dst + 208..dst + 216]);
-                    }
-                }
-                st
-            }
+            CMD_NVLINK_STATUS => self.nvlink_status(entry.gpu_id, params),
             // 0x20809001 `_nv057541rm` [A][O]: NV2080_CTRL_CMD_CLK_GET_DOMAINS (8 bytes).
             CMD_CLK_GET_DOMAINS => {
                 if params.len() < 8 {
@@ -11941,29 +12011,6 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 );
                 status::OK
             }
-            CMD_CE_ALL_CAPS if let Some(topology) = gpu.gp104_topology => {
-                let Some(reply) = params.get_mut(..136) else {
-                    return status::INVALID_PARAM_STRUCT;
-                };
-                // Stock reads 0x104034 for each present CE. Publish after all reads succeed.
-                let mut caps = [0u8; 12];
-                for (instance, slot) in caps.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-                    if topology.present & (1 << instance) != 0 {
-                        let Some(config) = self
-                            .os
-                            .gp104_ce_config(entry.gpu_id)
-                            .filter(|&word| !kernel_ce::register_unreadable(word))
-                        else {
-                            return status::NOT_SUPPORTED;
-                        };
-                        slot.copy_from_slice(&topology.caps(instance as u32, config).to_le_bytes());
-                    }
-                }
-                clear(&mut reply[caps.len()..]);
-                reply[..caps.len()].copy_from_slice(&caps);
-                reply[0x80] = topology.present;
-                status::OK
-            }
             ctrl_ext3::CMD_CE_2A02 if gpu.ce == CeState::Invalidated => status::INVALID_STATE,
             ctrl_ext3::CMD_CE_2A02 if let CeState::Loaded(mapping) = gpu.ce => {
                 if params.len() < 8 {
@@ -11981,38 +12028,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 put(params, 4, mask);
                 status::OK
             }
-            CMD_CE_ALL_CAPS if gpu.swept && gpu.has_gp107_four_copy_engines() => {
-                if !gpu.gp107_copy_report_ready() {
-                    return status::NOT_SUPPORTED;
-                }
-                clear(params);
-                // NVIDIA reports two shared graphics CEs and two bidirectional async CEs.
-                put(params, 0, 0x03e3_03e3);
-                put(params, 4, 0x03e0_03e0);
-                put(params, 0x80, 0x0f);
-                status::OK
-            }
-            CMD_CE_ALL_CAPS => match gpu.ce {
-                CeState::Loaded(mapping) => ce_all_caps_for_gpu(
-                    gpu.arch(),
-                    gpu.pci_device_id,
-                    gpu.active_nvlink_mask,
-                    &mapping,
-                    params,
-                ),
-                CeState::Unknown => match CeMapping::default_for_arch(gpu.arch()) {
-                    Some(mapping) => ce_all_caps_for_gpu(
-                        gpu.arch(),
-                        gpu.pci_device_id,
-                        gpu.active_nvlink_mask,
-                        &mapping,
-                        params,
-                    ),
-                    None => status::NOT_SUPPORTED,
-                },
-                CeState::NotLoaded => status::NOT_SUPPORTED,
-                CeState::Invalidated => status::INVALID_STATE,
-            },
+            CMD_CE_ALL_CAPS => Self::control_ce_caps(self.os, gpu, entry.gpu_id, params),
             // 0x20800406 `_nv058659rm` [A]: NV2080_CTRL_CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO
             // (264 bytes). `source` at +0 (u8), `count` at +1 (u8 <= 16), pairs `(cpu, gpu)` at
             // +0x08 + 16*i and +0x10 + 16*i.
