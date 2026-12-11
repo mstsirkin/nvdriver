@@ -85,6 +85,11 @@ ccflags-y += -DNV_RS_HAVE_DRM_FBDEV_TTM_H
 endif
 ifeq ($(shell test -f $(srctree)/include/drm/drm_fbdev_generic.h && echo y),y)
 ccflags-y += -DNV_RS_HAVE_DRM_FBDEV_GENERIC_H
+else ifeq ($(shell grep -qs "void drm_fbdev_generic_setup" $(srctree)/include/drm/drm_fb_helper.h && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DRM_FB_HELPER_GENERIC_SETUP
+endif
+ifneq ($(shell grep -F '(*gem_prime_mmap)' $(srctree)/include/drm/drm_drv.h 2>/dev/null),)
+ccflags-y += -DNV_RS_HAVE_GEM_PRIME_MMAP
 endif
 NV_RS_DRM_MODE_CFG_H := $(srctree)/include/drm/drm_mode_config.h
 ifeq ($(shell grep -A4 '\*fb_create' $(NV_RS_DRM_MODE_CFG_H) 2>/dev/null | grep -q 'drm_format_info' && echo y),y)
