@@ -1233,6 +1233,8 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_address_space_create(
             return NvStatus::INVALID_ARGUMENT.0;
         }
         let _guard = LockGuard::acquire();
+        #[cfg(not(nv_rs_edu_guest))]
+        let _node_guard = NodeLockGuard::acquire();
         let iface = iface_mut();
         match iface.address_space_create(device, va_base, va_size, enable_ats) {
             Ok((handle, info)) => {
@@ -1468,6 +1470,8 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
             return NvStatus::INVALID_ARGUMENT.0;
         }
         let _guard = LockGuard::acquire();
+        #[cfg(not(nv_rs_edu_guest))]
+        let _node_guard = NodeLockGuard::acquire();
         let iface = iface_mut();
         if let Err(st) = iface.check_address_space_active(va_space) {
             return st.0;
@@ -1548,6 +1552,8 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
 pub unsafe extern "C" fn nv_rs_uvm_iface_unset_page_directory(va_space: u64) -> u32 {
     unsafe {
         let _guard = LockGuard::acquire();
+        #[cfg(not(nv_rs_edu_guest))]
+        let _node_guard = NodeLockGuard::acquire();
         let iface = iface_mut();
         if let Some((user_client, user_va_space)) = iface.vas_user_handles(va_space) {
             #[cfg(not(nv_rs_edu_guest))]
@@ -1698,6 +1704,8 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
             return st.0;
         }
         let _guard = LockGuard::acquire();
+        #[cfg(not(nv_rs_edu_guest))]
+        let _node_guard = NodeLockGuard::acquire();
         let iface = iface_mut();
         let bind = userd_phys != 0 && gpfifo_phys != 0 && gpfifo_bytes != 0;
         let tsg_hw = iface.tsg_hw_info(tsg);

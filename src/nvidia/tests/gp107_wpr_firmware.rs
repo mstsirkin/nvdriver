@@ -297,12 +297,10 @@ fn installed_acr_image_uses_the_correct_segments_and_regions() {
     unload.prepare_unload(false, &mut output).unwrap();
     let mut debug_output = vec![0u8; unload.image_size()];
     unload.prepare_unload(true, &mut debug_output).unwrap();
-    let signature_bytes = output
-        .iter()
-        .zip(&debug_output)
-        .filter(|(production, debug)| production != debug)
-        .count();
-    assert!((1..=16).contains(&signature_bytes));
+    // The signed unload container places its debug and production signatures
+    // at 0x120 and 0x130, with one patch at offset 0xa00 in the image.
+    assert_eq!(&output[0xa00..0xa10], &unload_blob[0x130..0x140]);
+    assert_eq!(&debug_output[0xa00..0xa10], &unload_blob[0x120..0x130]);
     assert_eq!(
         unload.prepare_unload(false, &mut output[..64]),
         Err(Error::Output)

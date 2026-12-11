@@ -46,6 +46,11 @@ impl CommandMemory {
         })
     }
 
+    /// The FBQ command header can address only the first 64 KiB of DMEM.
+    pub(super) fn fits_fbq_address(&self) -> bool {
+        self.base <= (u32::from(u16::MAX) + 1) - self.block_count as u32 * BLOCK_BYTES
+    }
+
     pub fn largest_free_bytes(&self) -> u32 {
         self.largest_run as u32 * BLOCK_BYTES
     }

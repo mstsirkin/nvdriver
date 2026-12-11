@@ -1441,6 +1441,11 @@ pub mod pre_gsp_boot {
         ]
     }
 
+    /// Byte address in a self-indexed WPR_INFO word, excluding its selector.
+    pub const fn wpr_address(raw: u32) -> u64 {
+        ((raw >> 4) as u64) << 12
+    }
+
     /// Decodes `(start, end_inclusive)` bytes from raw `NV_PFB_PRI_MMU_WPR_INFO` (`0x100cd4`)
     /// `ADDR_LO` (`index=2`) and `ADDR_HI` (`index=3`) words (`_nv016745rm`).
     pub const fn decode_wpr_bounds(lo_raw: u32, hi_raw: u32) -> Option<(u64, u64)> {
@@ -1449,8 +1454,8 @@ pub mod pre_gsp_boot {
         {
             return None;
         }
-        let start = ((lo_raw >> 4) as u64) << 12;
-        let last_base = ((hi_raw >> 4) as u64) << 12;
+        let start = wpr_address(lo_raw);
+        let last_base = wpr_address(hi_raw);
         if start == 0 || last_base < start {
             return None;
         }

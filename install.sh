@@ -353,31 +353,30 @@ echo "== install =="
 # 580.178.04 nv-kernel.o_binary when present, so first-open bring-up works out of the box.
 if [ "$EXTRACT_FIRMWARE" = "1" ] && [ -f tools/extract_gv100_firmware.py ]; then
   pre_gsp_dir=target/firmware/nvidia-rs/580.178.04
-  pre_gsp_families=(gv100 gm20x gp100 gp10x)
-  missing_families=()
-  for family in "${pre_gsp_families[@]}"; do
-    if [ ! -f "$pre_gsp_dir/$family.fw" ]; then
-      missing_families+=("$family")
-    fi
-  done
-  if [ "${#missing_families[@]}" -eq "${#pre_gsp_families[@]}" ]; then
-    missing_families=(all)
-  fi
-  if [ "${#missing_families[@]}" -gt 0 ]; then
-    for cand in \
-      /usr/src/nvidia-srv-580.178.04/nvidia/nv-kernel.o_binary \
-      /usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary \
-      /usr/src/nvidia*/nvidia/nv-kernel.o_binary; do
-      if [ -r "$cand" ]; then
-        for family in "${missing_families[@]}"; do
-          echo "Extracting pre-GSP firmware ($family) from $cand ..."
-          python3 tools/extract_gv100_firmware.py --rm-object "$cand" --family "$family" || \
-            echo "WARN: pre-GSP firmware extraction ($family) from $cand failed; continuing." >&2
-        done
-        break
-      fi
+  pre_gsp_families=(gv100 gm20x gp100 gp10x gp107-acr gp107-pmu)
+  for cand in \
+    /usr/src/nvidia-srv-580.178.04/nvidia/nv-kernel.o_binary \
+    /usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary \
+    /usr/src/nvidia*/nvidia/nv-kernel.o_binary; do
+    [ -r "$cand" ] || continue
+    missing_families=()
+    for family in "${pre_gsp_families[@]}"; do
+      [ -f "$pre_gsp_dir/$family.fw" ] || missing_families+=("$family")
     done
-  fi
+    [ "${#missing_families[@]}" -gt 0 ] || break
+    if [ "${#missing_families[@]}" -eq "${#pre_gsp_families[@]}" ]; then
+      missing_families=(all)
+    fi
+    for family in "${missing_families[@]}"; do
+      case "$family" in
+        gp107-*) selection=("--$family") ;;
+        *) selection=(--family "$family") ;;
+      esac
+      echo "Extracting pre-GSP firmware ($family) from $cand ..."
+      python3 tools/extract_gv100_firmware.py --rm-object "$cand" "${selection[@]}" ||
+        echo "WARN: pre-GSP firmware extraction ($family) from $cand failed; continuing." >&2
+    done
+  done
 fi
 # Install any extracted ROM/firmware packs (tools/extract_gv100_firmware.py writes
 # under target/firmware) so first-open PMU/SEC2 bring-up finds them.

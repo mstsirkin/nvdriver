@@ -2379,6 +2379,7 @@ pub extern "C" fn nv_rs_gp107_runtime_quarantined(_pci: *mut core::ffi::c_void) 
 #[inline(never)]
 fn park_legacy_runtime(
     pci: *mut core::ffi::c_void,
+    mut clock: Option<&mut crate::gp107_firmware::RuntimeClockControl<'_, '_>>,
 ) -> Result<bool, i32> {
     unsafe extern "C" {
         fn nv_rs_runtime_park_wait(pci: *mut core::ffi::c_void) -> i32;
@@ -2386,8 +2387,16 @@ fn park_legacy_runtime(
         fn nv_rs_runtime_hshub_complete(pci: *mut core::ffi::c_void, rc: i32);
         fn nv_rs_rmapi_node_trylock() -> i32;
         fn nv_rs_rmapi_node_unlock();
+        fn nv_rs_runtime_stop_from_worker(pci: *mut core::ffi::c_void);
+        fn nv_rs_runtime_set_clock_available(pci: *mut core::ffi::c_void, available: bool);
+        fn nv_rs_runtime_clock_tick_due(pci: *mut core::ffi::c_void) -> bool;
+        fn nv_rs_runtime_get_clock_request(pci: *mut core::ffi::c_void, args: *mut u32) -> bool;
+        fn nv_rs_runtime_complete_clock_request(pci: *mut core::ffi::c_void, status: u32);
     }
     unsafe {
+        if clock.is_some() {
+            nv_rs_runtime_set_clock_available(pci, true);
+        }
         loop {
             match nv_rs_runtime_park_wait(pci) {
                 1 => nv_rs_runtime_gr_reset_complete(pci, -95),
@@ -2398,11 +2407,44 @@ fn park_legacy_runtime(
                     }
                 }
                 3 => nv_rs_runtime_hshub_complete(pci, -95),
+                4 => {
+                    let mut args = [0; 5];
+                    let status = match clock.as_deref_mut() {
+                        Some(clock) if nv_rs_runtime_get_clock_request(pci, args.as_mut_ptr()) => {
+                            let status = clock.service(Some(args));
+                            // The submitting ioctl still owns the node lock
+                            // until completion. A stream of requests must not
+                            // keep an expired tick waiting for an idle ioctl.
+                            if nv_rs_runtime_clock_tick_due(pci) {
+                                let _ = clock.service(None);
+                            }
+                            status
+                        }
+                        _ => 0x56,
+                    };
+                    nv_rs_runtime_complete_clock_request(pci, status);
+                }
                 5 => return Ok(false),
                 rc if rc < 0 => return Err(rc),
                 _ => return Ok(true),
             }
-
+            if let Some(clock) = clock.as_deref_mut() {
+                // The node mutex also protects the PRAMIN window used by RM and UVM.
+                // An ioctl can hold it while waiting for its clock request, so a
+                // periodic tick must leave the deadline pending when the node is busy.
+                if nv_rs_rmapi_node_trylock() != 0 {
+                    if nv_rs_runtime_clock_tick_due(pci) {
+                        let _ = clock.service(None);
+                    }
+                    nv_rs_rmapi_node_unlock();
+                }
+                if clock.service_requires_retirement() {
+                    // Teardown owns any saved selector or operating point
+                    // still waiting for restoration. Cancel queued requests
+                    // before park_wait reacquires the RM lock.
+                    nv_rs_runtime_stop_from_worker(pci);
+                }
+            }
         }
     }
 }
@@ -2415,6 +2457,7 @@ fn serve_gp107_runtime(
     fb_bytes: u64,
     resources: &crate::gp107_firmware::Gp107RuntimeResources,
     golden: Option<crate::gp107_firmware::ImageBuffer>,
+    clock: Option<&mut crate::gp107_firmware::RuntimeClockControl<'_, '_>>,
 ) -> Result<(), crate::gp107_firmware::Gp107RuntimeError> {
     use crate::gp107_firmware::Gp107RuntimeError;
 
@@ -2437,7 +2480,7 @@ fn serve_gp107_runtime(
         }
         drop(golden);
         nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
-        let stopped = park_legacy_runtime(pci);
+        let stopped = park_legacy_runtime(pci, clock);
         crate::rmapi_node::deactivate_runtime_checked(pci, stopped == Ok(false))
             .map_err(Gp107RuntimeError::Uncertain)?;
         stopped.map(|_| ()).map_err(Gp107RuntimeError::Clean)
@@ -2464,6 +2507,51 @@ fn note_gp107_retirement(pci: *mut core::ffi::c_void) {
     unsafe { nv_rs_bringup_note(pci, 0x4c47_0035, u32::from(!retained)) };
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn try_gp107_runtime_clock(
+    lease: &GpuLease,
+    profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
+    graphics: &crate::gp107_gr::NonContextInit,
+    shadow: u64,
+    fb_bytes: u64,
+) -> Result<bool, i32> {
+    use crate::gp107_firmware::{self, Gp107ClockRunError};
+    unsafe extern "C" {
+        fn nv_rs_gp107_pmu_runtime_clock_control() -> bool;
+    }
+    if !unsafe { nv_rs_gp107_pmu_runtime_clock_control() } {
+        return Ok(false);
+    }
+    let pci = lease.pci_token();
+    let (firmware, board) = match gp107_firmware::prepare_runtime_clock(lease, shadow) {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_01b5, error as u32) };
+            return Ok(false);
+        }
+    };
+    note_gp107_firmware(pci, &firmware)?;
+    let result = firmware.run_runtime_with_clock(
+        lease,
+        shadow,
+        fb_bytes,
+        graphics,
+        &board,
+        |resources, golden, clock| {
+            serve_gp107_runtime(pci, profile, fb_bytes, resources, golden, Some(clock))
+        },
+    );
+    note_gp107_retirement(pci);
+    match result {
+        Ok(()) => Ok(true),
+        Err(Gp107ClockRunError::Fallback(error)) => {
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_01b5, error as u32) };
+            Ok(false)
+        }
+        Err(Gp107ClockRunError::Fatal(error)) => Err(error),
+    }
+}
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
@@ -2511,6 +2599,9 @@ fn try_gp107_signed_runtime(
         Err(-2) => return Ok(false),
         Err(error) => return Err(error),
     };
+    if try_gp107_runtime_clock(lease, profile, &graphics, shadow, fb_bytes)? {
+        return Ok(true);
+    }
     let firmware = match unsafe { gp107_firmware::prepare(pci, shadow, protected, debug) } {
         Ok(firmware) => firmware,
         Err(-2) => return Ok(false),
@@ -2518,7 +2609,7 @@ fn try_gp107_signed_runtime(
     };
     note_gp107_firmware(pci, &firmware)?;
     let result = firmware.run_runtime(lease, shadow, fb_bytes, &graphics, |resources, golden| {
-        serve_gp107_runtime(pci, profile, fb_bytes, resources, golden)
+        serve_gp107_runtime(pci, profile, fb_bytes, resources, golden, None)
     });
     note_gp107_retirement(pci);
     result.map(|()| true)
@@ -2834,7 +2925,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             )?;
             crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
             nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
-            let park_result = park_legacy_runtime(pci);
+            let park_result = park_legacy_runtime(pci, None);
             if park_result == Ok(false) {
                 return crate::rmapi_node::deactivate_runtime_checked(pci, true);
             }
