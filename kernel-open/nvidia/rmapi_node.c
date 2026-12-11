@@ -10429,9 +10429,10 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         atomic64_set(&node->idle_pstate_total_secs, 0);
         atomic64_set(&node->power_cap_mw, 0);
         atomic_set(&node->tensor_fp32_rate, 0);
-        /* GP100/GP104 use a dedicated BAR1 root in the opt-in legacy runtime. */
+        /* GP100, GP104 and GP107 use a dedicated BAR1 root in the legacy runtime. */
         node->pascal_userd_gpu = (desc->boot0 >> 20 & 0x1ff) == 0x130 ||
-                                (desc->boot0 >> 20 & 0x1ff) == 0x134;
+                                (desc->boot0 >> 20 & 0x1ff) == 0x134 ||
+                                (desc->boot0 >> 20 & 0x1ff) == 0x137;
         node->userd_runtime_live = false;
         node->userd_pm_lost = false;
         node->dyn_bar1_runtime_live = false;
