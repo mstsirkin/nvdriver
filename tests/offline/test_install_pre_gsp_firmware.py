@@ -220,6 +220,8 @@ class InstallPreGspFirmware(unittest.TestCase):
             bwrap, "--unshare-all", "--die-with-parent", "--cap-drop", "ALL",
             "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
             "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
+            # On Debian, /usr/bin/awk goes through /etc/alternatives/awk.
+            "--ro-bind-try", "/etc/alternatives/awk", "/etc/alternatives/awk",
         ]
         probe = subprocess.run([*cls.sandbox, "/usr/bin/true"], capture_output=True, timeout=15)
         if probe.returncode:
